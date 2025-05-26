@@ -89,7 +89,7 @@ def get_topk_maxinput_weights(large_activations, n_topk_weights):
                 layer_name=la.layer_name,
                 idx=idx,
                 activation_value=float(la.value),
-                weight_value=la.weights[idx[1]],
+                weight_value=la.weights[idx_k].clone(),
             )
         )
     return topk_weights
@@ -110,7 +110,7 @@ def get_topk_influential_weights(large_activations, n_topk_weights):
                 layer_name=la.layer_name,
                 idx=idx,
                 activation_value=float(la.value),
-                weight_value=float(la.weights[idx[1]]),
+                weight_value=la.weights[idx_k].clone(),
                 influence=float(v),
             )
             all_influential_weights.append(weight_info)
@@ -118,6 +118,28 @@ def get_topk_influential_weights(large_activations, n_topk_weights):
     all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
     topk_influential_weights = all_influential_weights[:n_topk_weights]
     return topk_influential_weights
+
+
+# massive weights is the whole weight row,
+# so we need to return W.shape[1] * n_topk_weights weights
+def get_topk_massive_weights(large_activations, n_topk_activations):
+    res = []
+    for la in large_activations[:n_topk_activations]:
+        weights = []
+        for idx_k in range(int(la.weights.shape[0])):
+            idx_j = la.idx[-1]
+            idx = (idx_k, idx_j)
+            if la.weights_transposed:
+                idx = (idx_j, idx_k)
+            w = WeightInfo(
+                layer_name=la.layer_name,
+                idx=idx,
+                activation_value=float(la.value),
+                weight_value=la.weights[idx_k].clone(),
+            )
+            weights.append(w)
+        res.extend(weights)
+    return res
 
 
 def get_topk_activations(
@@ -169,7 +191,16 @@ def get_topk_activations(
             max_diff_with_computed = torch.abs(
                 out_computed.flatten() - activations.flatten()
             ).max()
-            out_top_K = torch.topk(out_abs.flatten(), k=n_topk_weights)
+            # topk works for k under ~500
+            # argsort works for any K but it's complexity is O(n log n)
+            # out_top_K = torch.topk(out_abs.flatten(), k=n_topk_weights)
+            # out_top_K_idxs = out_top_K.indices
+            # out_top_K_vals = out_top_K.values
+
+            out_top_K_idxs = torch.argsort(out_abs.flatten(), descending=True)[
+                :n_topk_weights
+            ]
+            out_top_K_vals = out_abs.flatten()[out_top_K_idxs]
             print(
                 f"{name} acitvation vals (min, max, mean, median): ",
                 out_abs.min(),
@@ -177,10 +208,10 @@ def get_topk_activations(
                 out_abs.mean(),
                 out_abs.median(),
             )
-            print(f"{name} top K vals: ", out_top_K.values)
-            print(f"{name} top K idxs: ", out_top_K.indices)
+            print(f"{name} top K vals: ", out_top_K_vals)
+            print(f"{name} top K idxs: ", out_top_K_idxs)
             out_max_idxs = torch.stack(
-                torch.unravel_index(out_top_K.indices, out_abs.shape), dim=1
+                torch.unravel_index(out_top_K_idxs, out_abs.shape), dim=1
             )
             print(f"out_max_idxs: {out_max_idxs}")
 
@@ -192,11 +223,11 @@ def get_topk_activations(
                 print("weights_transposed: ", weights_transposed)
 
                 if weights_transposed:
-                    cur_weights = weights[idx[-1], :]
+                    cur_weights = weights[idx[-1], :].clone()
                 else:
-                    cur_weights = weights[:, idx[-1]]
+                    cur_weights = weights[:, idx[-1]].clone()
 
-                cur_inputs = inputs[tuple(idx[:-1])]
+                cur_inputs = inputs[tuple(idx[:-1])].clone()
 
                 # np.save(f"{DUMP_DIR}/{name}_weights_{idx[-1]}.npy", cur_weights.numpy())
                 # np.save(f"{DUMP_DIR}/{name}_inputs_{idx[-1]}.npy", cur_inputs.numpy())
@@ -339,7 +370,7 @@ def get_topk_activations(
     return topk_activations_sorted
 
 
-def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
+def transform_weights(model, weightinfo_arr: list[WeightInfo], transform_fn):
     # Get the correct blocks based on model architecture
     # Handle different model wrapping cases
     if hasattr(model, "module"):  # Handle DataParallel
@@ -363,7 +394,7 @@ def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
         raise ValueError("Unsupported model architecture")
 
     for weightinfo in weightinfo_arr:
-        print("removing weight: ", weightinfo)
+        # print("transforming weight: ", weightinfo)
         # Parse the layer name to get block index and attributes
         # Expected format: "block_0.mlp.c_proj" or "block_0.fc2"
         parts = weightinfo.layer_name.split(".")
@@ -377,8 +408,28 @@ def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
 
         # Zero out the specified weight
         with torch.no_grad():
-            print("weight shape: ", layer.weight.shape)
-            print("weight idx: ", weightinfo.idx)
-            layer.weight[weightinfo.idx] = 0
+            # WARNING: check that the weight values are the same at the first transformation
+            # print("model weight value: ", layer.weight[weightinfo.idx])
+            # print("weight value: ", weightinfo.weight_value)
+            # print("transformed weight value: ", transform_fn(weightinfo.weight_value))
+            layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
 
     return model
+
+
+def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
+    print(f"removing {len(weightinfo_arr)} weights from model")
+
+    def transform_fn(x):
+        return 0
+
+    return transform_weights(model, weightinfo_arr, transform_fn)
+
+
+def restore_weights_to_model(model, weightinfo_arr: list[WeightInfo]):
+    print(f"restoring {len(weightinfo_arr)} weights to model")
+
+    def transform_fn(x):
+        return x
+
+    return transform_weights(model, weightinfo_arr, transform_fn)
