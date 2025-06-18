@@ -112,13 +112,15 @@ class InferenceInfo:
     cumulative_time_taken: float
     weights_removed: list[WeightInfo]
     # max_activation: float
-    # activation_info: ActivationInfo
-    max_activation: SingleLargeActivationInfo
+    activation_info: ActivationInfo
+    # max_activation: SingleLargeActivationInfo
 
 
 def compute_maxactivation_dynamics(
-    model, model_inputs, get_activations_fn, get_weights_fn, eval_fn, n_iterations=100
+    model, model_inputs, get_activation_info_fn, get_weights_fn, eval_fn, n_iterations=100
 ):
+    print("model_inputs: ", model_inputs)
+
     inference_infos = []
     cumulative_time_taken = 0
     start_time = time.time()
@@ -127,23 +129,23 @@ def compute_maxactivation_dynamics(
         perplexity = eval_fn(model, model_inputs)
         print("perplexity: ", perplexity)
 
-    large_activations = get_activations_fn(model, model_inputs)
+    activation_info = get_activation_info_fn(model, model_inputs)
     inference_infos.append(
         InferenceInfo(
             iteration=0,
             perplexity=perplexity,
             cumulative_time_taken=0,
             weights_removed=[],
-            max_activation=large_activations[0],
+            activation_info=activation_info,
         )
     )
     for i in range(1, n_iterations + 1):
         print(f"========== Iteration {i} ==========")
-        large_activations = get_activations_fn(model, model_inputs)
+        activation_info = get_activation_info_fn(model, model_inputs)
 
         # WARNING: we assume that the first large activation is the max activation
-        print("largest activation: ", large_activations[0])
-        new_weights_to_remove = get_weights_fn(large_activations)
+        print("largest activation: ", activation_info.large_activations[0])
+        new_weights_to_remove = get_weights_fn(activation_info.large_activations)
 
         remove_weights_from_model(model, new_weights_to_remove)
         perplexity = None
@@ -158,7 +160,7 @@ def compute_maxactivation_dynamics(
                 perplexity=perplexity,
                 cumulative_time_taken=cumulative_time_taken,
                 weights_removed=new_weights_to_remove,
-                max_activation=large_activations[0],
+                activation_info=activation_info,
             )
         )
     print("computed inference_infos")
@@ -174,7 +176,7 @@ def get_activation_dynamics_topk_weights(
     def get_influential_weights_fn(large_activations):
         return get_topk_influential_weights(large_activations, k_per_iteration)
 
-    inference_infos = compute_maxactivation_dynamics(
+    return compute_maxactivation_dynamics(
         model,
         model_inputs,
         get_activations_fn,
@@ -182,7 +184,6 @@ def get_activation_dynamics_topk_weights(
         eval_fn,
         n_iterations,
     )
-    return inference_infos
 
 
 def get_activation_dynamics_topkglobal_weights(
@@ -194,7 +195,7 @@ def get_activation_dynamics_topkglobal_weights(
     def get_influential_weights_fn(large_activations):
         return get_topk_influential_weights_global(large_activations, k_per_iteration)
 
-    inference_infos = compute_maxactivation_dynamics(
+    return compute_maxactivation_dynamics(
         model,
         model_inputs,
         get_activations_fn,
@@ -202,7 +203,6 @@ def get_activation_dynamics_topkglobal_weights(
         eval_fn,
         n_iterations,
     )
-    return inference_infos
 
 
 def get_activation_dynamics_massive_weights(
@@ -214,7 +214,7 @@ def get_activation_dynamics_massive_weights(
     def get_massive_weights_fn(large_activations):
         return get_topk_massive_weights(large_activations, k_per_iteration)
 
-    inference_infos = compute_maxactivation_dynamics(
+    return compute_maxactivation_dynamics(
         model,
         model_inputs,
         get_activations_fn,
@@ -222,7 +222,6 @@ def get_activation_dynamics_massive_weights(
         eval_fn,
         n_iterations,
     )
-    return inference_infos
 
 
 def get_activation_dynamics_maxinput_weights(
@@ -234,7 +233,7 @@ def get_activation_dynamics_maxinput_weights(
     def get_maxinput_weights_fn(large_activations):
         return get_topk_maxinput_weights(large_activations, k_per_iteration)
 
-    inference_infos = compute_maxactivation_dynamics(
+    return compute_maxactivation_dynamics(
         model,
         model_inputs,
         get_activations_fn,
@@ -242,8 +241,6 @@ def get_activation_dynamics_maxinput_weights(
         eval_fn,
         n_iterations,
     )
-    return inference_infos
-
 
 def get_activation_dynamics_maxinputglobal_weights(
     model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
@@ -254,7 +251,7 @@ def get_activation_dynamics_maxinputglobal_weights(
     def get_maxinput_weights_fn(large_activations):
         return get_topk_maxinput_weights_global(large_activations, k_per_iteration)
 
-    inference_infos = compute_maxactivation_dynamics(
+    return compute_maxactivation_dynamics(
         model,
         model_inputs,
         get_activations_fn,
@@ -262,8 +259,6 @@ def get_activation_dynamics_maxinputglobal_weights(
         eval_fn,
         n_iterations,
     )
-    return inference_infos
-
 
 def get_topk_maxinput_weights(
     large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
@@ -473,29 +468,27 @@ def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
     return res
 
 
-#############################################
-
-
 def get_topk_activations(model, model_inputs, n_topk):
     def get_activations_idxs_fn(activations):
         # topk works for k under ~500
         # argsort works for any K but it's complexity is O(n log n)
-        # out_top_K = torch.topk(out_abs.flatten(), k=n_topk_weights)
-        # out_top_K_idxs = out_top_K.indices
-        # out_top_K_vals = out_top_K.values
         out_abs = activations.abs()
-        print("model_inputs: ", model_inputs, "n_topk: ", n_topk)
-        out_top_K_idxs = torch.argsort(out_abs.flatten(), descending=True)[:n_topk]
+        if n_topk < 500:
+            out_top_K = torch.topk(out_abs.flatten(), k=n_topk)
+            out_top_K_idxs = out_top_K.indices
+            # out_top_K_vals = out_top_K.values
+        else:
+            out_top_K_idxs = torch.argsort(out_abs.flatten(), descending=True)[:n_topk]
         # print(f"====out_top_K_idxs: {out_top_K_idxs}")
         return out_top_K_idxs
 
-    large_activations = get_large_activations(
+    activations_info = get_activations_info(
         model, model_inputs, get_activations_idxs_fn
     )
-    activations_sorted = sorted(
-        large_activations, key=lambda x: torch.abs(x.value), reverse=True
-    )
-    return activations_sorted[:n_topk]
+
+    activations_info.large_activations = activations_info.large_activations[:n_topk]
+
+    return activations_info
 
 
 def get_activations_over_threshold(model, model_inputs, threshold=2.0):
@@ -506,16 +499,14 @@ def get_activations_over_threshold(model, model_inputs, threshold=2.0):
         # print(f"====out_i: {out_i}")
         return out_i
 
-    large_activations = get_large_activations(
+    activations_info = get_activations_info(
         model, model_inputs, get_activations_idxs_fn
     )
-    activations_sorted = sorted(
-        large_activations, key=lambda x: torch.abs(x.value), reverse=True
-    )
-    return activations_sorted
+
+    return activations_info
 
 
-def get_large_activations(
+def get_activations_info(
     model,
     model_inputs,
     get_activations_idxs_fn,
@@ -713,10 +704,13 @@ def get_large_activations(
     for h in hooks:
         h.remove()
 
-    return large_activations
-    # return ActivationInfo(
-    #     large_activations=large_activations, all_activations=activations_by_layers
-    # )
+    large_activations_sorted = sorted(
+        large_activations, key=lambda x: torch.abs(x.value), reverse=True
+    )
+
+    return ActivationInfo(
+        large_activations=large_activations_sorted, all_activations=activations_by_layers
+    )
 
 
 def transform_weights(model, weightinfo_arr: list[WeightInfo], transform_fn):
