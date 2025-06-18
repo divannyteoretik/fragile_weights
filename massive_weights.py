@@ -405,58 +405,6 @@ def get_topk_influential_weights(
     return topk_influential_weights
 
 
-# def get_topk_influential_weights_iterative(
-#     model,
-#     model_inputs,
-#     n_topk_weights,
-# ):
-#     removed_weights = []
-#     for _ in range(n_topk_weights):
-#         top1_activations = get_topk_activations(model, model_inputs, 1)
-#         top1_weights = get_topk_influential_weights(top1_activations, 1)
-#         remove_weights_from_model(model, top1_weights)
-#         removed_weights.extend(top1_weights)
-#     restore_weights_to_model(model, removed_weights)
-
-#     return removed_weights
-
-
-# def get_influential_weights_iterative(
-#     model,
-#     model_inputs,
-#     rest_activation_threshold=0,
-# ):
-#     removed_weights = []
-#     for _ in range(500):
-#         activations = get_activations_over_threshold(
-#             model, model_inputs, rest_activation_threshold
-#         )
-#         weights_to_remove = get_influential_weights(
-#             activations, rest_activation_threshold
-#         )
-#         remove_weights_from_model(model, weights_to_remove)
-#         removed_weights.extend(weights_to_remove)
-#     restore_weights_to_model(model, removed_weights)
-
-#     return removed_weights
-
-
-# def get_topk_maxinput_weights_iterative(
-#     model,
-#     model_inputs,
-#     n_topk_weights,
-# ):
-#     removed_weights = []
-#     for _ in range(n_topk_weights):
-#         top1_activations = get_topk_activations(model, model_inputs, 1)
-#         top1_weights = get_topk_maxinput_weights(top1_activations, 1)
-#         remove_weights_from_model(model, top1_weights)
-#         removed_weights.extend(top1_weights)
-#     restore_weights_to_model(model, removed_weights)
-
-#     return removed_weights
-
-
 def get_influential_weights(
     large_activations,
     rest_activation_threshold=0,
