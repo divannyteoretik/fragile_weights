@@ -7,6 +7,7 @@ import torch
 import msgpack
 from util import convert_to_primitive
 from functools import partial
+import lz4.frame
 
 from massive_weights import (
     get_activation_dynamics_topk_weights,
@@ -31,14 +32,14 @@ MODEL_LIST = [
 ]
 
 dataset = load_dataset("codeparrot/codeparrot-clean-valid")["train"]
-dataset_for_eval = dataset.train_test_split(test_size=10, seed=42)["test"]
+dataset_for_eval = dataset.train_test_split(test_size=100, seed=42)["test"]
 
 
 def get_maxactivation_dynamics(checkpoint, getinfo_fn, experiment_name):
     # TODO: make it a function parameter
 
     checkpoint_name = checkpoint.replace("/", "_")
-    result_fname = f"inference_infos_{checkpoint_name}__{experiment_name}.msgpack"
+    result_fname = f"inference_infos_{checkpoint_name}__{experiment_name}.msgpack.lz4"
     if os.path.exists(result_fname):
         print(f"Skipping {checkpoint} because {result_fname} already exists")
         return
@@ -80,11 +81,11 @@ def get_maxactivation_dynamics(checkpoint, getinfo_fn, experiment_name):
     inference_infos_dict = convert_to_primitive(inference_infos)
 
     print(f"Saving results to {result_fname}")
+    # TODO: pack experiment params with the experiment info
     with open(result_fname, "wb") as f:
-        msg_to_save = msgpack.packb(inference_infos_dict)
-        f.write(msg_to_save)
-    # with open(result_fname, "wb") as f:
-    #     pickle.dump(inference_infos_dict, f)
+        msg_packed = msgpack.packb(inference_infos_dict)
+        msg_compressed = lz4.frame.compress(msg_packed)
+        f.write(msg_compressed)
 
 
 if __name__ == "__main__":

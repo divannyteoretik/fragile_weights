@@ -6,10 +6,12 @@ import gc
 
 
 def convert_to_primitive(obj, chunk_size=100):
-    if isinstance(obj, (torch.Tensor, np.ndarray)):
-        if torch.is_tensor(obj) and obj.is_cuda:
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
             obj = obj.cpu()
         return obj.item() if obj.numel() == 1 else obj.tolist()
+    elif isinstance(obj, np.ndarray):
+        return obj.item() if obj.size == 1 else obj.tolist()
     elif isinstance(obj, (list, tuple)):
         result = []
         # Process list in chunks

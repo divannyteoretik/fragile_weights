@@ -117,7 +117,12 @@ class InferenceInfo:
 
 
 def compute_maxactivation_dynamics(
-    model, model_inputs, get_activation_info_fn, get_weights_fn, eval_fn, n_iterations=100
+    model,
+    model_inputs,
+    get_activation_info_fn,
+    get_weights_fn,
+    eval_fn,
+    n_iterations=100,
 ):
     print("model_inputs: ", model_inputs)
 
@@ -242,6 +247,7 @@ def get_activation_dynamics_maxinput_weights(
         n_iterations,
     )
 
+
 def get_activation_dynamics_maxinputglobal_weights(
     model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
 ):
@@ -259,6 +265,7 @@ def get_activation_dynamics_maxinputglobal_weights(
         eval_fn,
         n_iterations,
     )
+
 
 def get_topk_maxinput_weights(
     large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
@@ -537,7 +544,7 @@ def get_activations_info(
             inputs = input[0].detach().cpu()
             weights = module.weight.detach().cpu()
 
-            all_activations_vals[name] = activations.flatten()
+            all_activations_vals[name] = activations.squeeze()
 
             # np.save(f"{DUMP_DIR}/activations_{name}.npy", activations.cpu().numpy())
             # np.save(f"{DUMP_DIR}/weights_{name}.npy", weights.cpu().numpy())
@@ -549,13 +556,13 @@ def get_activations_info(
             print("output shape: ", activations.shape)
             weights_transposed = not (weights.shape[0] == inputs.shape[-1])
             print("weights_transposed: ", weights_transposed)
-            if weights_transposed:
-                out_computed = inputs @ weights.T
-            else:
-                out_computed = inputs @ weights
-            max_diff_with_computed = torch.abs(
-                out_computed.flatten() - activations.flatten()
-            ).max()
+            # if weights_transposed:
+            #     out_computed = inputs @ weights.T
+            # else:
+            #     out_computed = inputs @ weights
+            # max_diff_with_computed = torch.abs(
+            #     out_computed.flatten() - activations.flatten()
+            # ).max()
 
             activation_idxs = get_activations_idxs_fn(activations)
             out_max_idxs = torch.stack(
@@ -579,7 +586,7 @@ def get_activations_info(
 
                 # np.save(f"{DUMP_DIR}/{name}_weights_{idx[-1]}.npy", cur_weights.numpy())
                 # np.save(f"{DUMP_DIR}/{name}_inputs_{idx[-1]}.npy", cur_inputs.numpy())
-                cur_activation = activations[tuple(idx)]
+                cur_activation = activations[tuple(idx)].detach().cpu()
                 # cur_computed_activation = cur_weights.flatten() @ cur_inputs.flatten()
 
                 # it's useful for checking correctness during implementation,
@@ -709,7 +716,8 @@ def get_activations_info(
     )
 
     return ActivationInfo(
-        large_activations=large_activations_sorted, all_activations=activations_by_layers
+        large_activations=large_activations_sorted,
+        all_activations=activations_by_layers,
     )
 
 
