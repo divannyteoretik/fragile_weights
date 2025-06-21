@@ -173,10 +173,17 @@ def compute_maxactivation_dynamics(
 
 
 def get_activation_dynamics_topk_weights(
-    model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
 ):
     def get_activations_fn(model, model_inputs):
-        return get_topk_activations(model, model_inputs, k_per_iteration)
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
 
     def get_influential_weights_fn(large_activations):
         return get_topk_influential_weights(large_activations, k_per_iteration)
@@ -192,10 +199,17 @@ def get_activation_dynamics_topk_weights(
 
 
 def get_activation_dynamics_topkglobal_weights(
-    model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
 ):
     def get_activations_fn(model, model_inputs):
-        return get_topk_activations(model, model_inputs, k_per_iteration)
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
 
     def get_influential_weights_fn(large_activations):
         return get_topk_influential_weights_global(large_activations, k_per_iteration)
@@ -210,11 +224,44 @@ def get_activation_dynamics_topkglobal_weights(
     )
 
 
-def get_activation_dynamics_massive_weights(
-    model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
+def get_activation_dynamics_zeroing_topkactivations_weights(
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
 ):
     def get_activations_fn(model, model_inputs):
-        return get_topk_activations(model, model_inputs, k_per_iteration)
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
+
+    def get_influential_weights_fn(large_activations):
+        return get_zeroing_weights_global(large_activations)
+
+    return compute_maxactivation_dynamics(
+        model,
+        model_inputs,
+        get_activations_fn,
+        get_influential_weights_fn,
+        eval_fn,
+        n_iterations,
+    )
+
+
+def get_activation_dynamics_massive_weights(
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
+):
+    def get_activations_fn(model, model_inputs):
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
 
     def get_massive_weights_fn(large_activations):
         return get_topk_massive_weights(large_activations, k_per_iteration)
@@ -230,10 +277,17 @@ def get_activation_dynamics_massive_weights(
 
 
 def get_activation_dynamics_maxinput_weights(
-    model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
 ):
     def get_activations_fn(model, model_inputs):
-        return get_topk_activations(model, model_inputs, k_per_iteration)
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
 
     def get_maxinput_weights_fn(large_activations):
         return get_topk_maxinput_weights(large_activations, k_per_iteration)
@@ -249,10 +303,17 @@ def get_activation_dynamics_maxinput_weights(
 
 
 def get_activation_dynamics_maxinputglobal_weights(
-    model, model_inputs, k_per_iteration=1, eval_fn=None, n_iterations=100
+    model,
+    model_inputs,
+    k_per_iteration=1,
+    eval_fn=None,
+    n_iterations=100,
+    skip_last_layers=0,
 ):
     def get_activations_fn(model, model_inputs):
-        return get_topk_activations(model, model_inputs, k_per_iteration)
+        return get_topk_activations(
+            model, model_inputs, k_per_iteration, skip_last_layers
+        )
 
     def get_maxinput_weights_fn(large_activations):
         return get_topk_maxinput_weights_global(large_activations, k_per_iteration)
@@ -341,6 +402,29 @@ def get_topk_maxinput_weights_global(
         n_weights_added += 1
     print("topk_weights: ", topk_weights)
     return topk_weights
+
+
+def get_zeroing_weights_global(large_activations: list[SingleLargeActivationInfo]):
+    all_influential_weights = []
+    for la in large_activations:
+        influence = get_weights_influence(la.inputs, la.weights)
+        for k, v in influence.items():
+            idx_j = la.idx[-1]
+            idx_k = int(k)
+            idx = (idx_k, idx_j)
+            if la.weights_transposed:
+                idx = (idx_j, idx_k)
+            weight_info = WeightInfo(
+                layer_name=la.layer_name,
+                idx=idx,
+                activation_value=float(la.value),
+                weight_value=la.weights[idx_k].detach().cpu(),
+                influence=float(v),
+            )
+            all_influential_weights.append(weight_info)
+
+    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
+    return all_influential_weights
 
 
 def get_topk_influential_weights_global(
@@ -475,7 +559,7 @@ def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
     return res
 
 
-def get_topk_activations(model, model_inputs, n_topk):
+def get_topk_activations(model, model_inputs, n_topk, skip_last_layers_ratio=0):
     def get_activations_idxs_fn(activations):
         # topk works for k under ~500
         # argsort works for any K but it's complexity is O(n log n)
@@ -490,7 +574,7 @@ def get_topk_activations(model, model_inputs, n_topk):
         return out_top_K_idxs
 
     activations_info = get_activations_info(
-        model, model_inputs, get_activations_idxs_fn
+        model, model_inputs, get_activations_idxs_fn, skip_last_layers_ratio
     )
 
     activations_info.large_activations = activations_info.large_activations[:n_topk]
@@ -517,6 +601,7 @@ def get_activations_info(
     model,
     model_inputs,
     get_activations_idxs_fn,
+    skip_last_layers=0,
 ):
     model.eval()
     all_activations_vals = {}
@@ -699,6 +784,20 @@ def get_activations_info(
         print(
             f"name: {name}, shape: {activations.shape}, max abs: {activations.abs().max()}"
         )
+    layer_names_as_in_exec = [*all_activations_vals.keys()]
+    n_layers_to_skip = 0
+    print("skip_last_layers: ", skip_last_layers)
+    if skip_last_layers > 1:
+        n_layers_to_skip = int(skip_last_layers)
+    elif skip_last_layers > 0:
+        n_layers_to_skip = int(len(layer_names_as_in_exec) * skip_last_layers)
+    if n_layers_to_skip > 0:
+        layers_to_skip = layer_names_as_in_exec[-n_layers_to_skip:]
+        print("skipping layers: ", layers_to_skip)
+        large_activations = [
+            la for la in large_activations if la.layer_name not in layers_to_skip
+        ]
+
     activations_by_layers = np.array(activations_by_layers)
     print(f"activations_by_layers: {get_array_info(activations_by_layers)}")
     print(

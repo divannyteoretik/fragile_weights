@@ -15,11 +15,13 @@ from massive_weights import (
     get_activation_dynamics_maxinput_weights,
     get_activation_dynamics_maxinputglobal_weights,
     get_activation_dynamics_topkglobal_weights,
+    get_activation_dynamics_zeroing_topkactivations_weights,
 )
 
 from util import get_collate_fn_codeparrot, compute_perplexity
 
 MODEL_LIST = [
+    "facebook/opt-1.3b",
     "HuggingFaceTB/SmolLM2-135M",
     "HuggingFaceTB/SmolLM2-1.7B",
     "facebook/opt-125m",
@@ -35,8 +37,12 @@ dataset = load_dataset("codeparrot/codeparrot-clean-valid")["train"]
 dataset_for_eval = dataset.train_test_split(test_size=100, seed=42)["test"]
 
 
-def get_maxactivation_dynamics(checkpoint, getinfo_fn, experiment_name):
+def get_maxactivation_dynamics(checkpoint, experiment_info):
+    print(experiment_info)
     # TODO: make it a function parameter
+    experiment_name = experiment_info["experiment_name"]
+    getinfo_fn = experiment_info["getinfo_fn"]
+    getinfo_fn_args = experiment_info["getinfo_fn_args"]
 
     checkpoint_name = checkpoint.replace("/", "_")
     result_fname = f"inference_infos_{checkpoint_name}__{experiment_name}.msgpack.lz4"
@@ -75,15 +81,20 @@ def get_maxactivation_dynamics(checkpoint, getinfo_fn, experiment_name):
         )
 
     inference_infos = getinfo_fn(
-        model=model, model_inputs=model_inputs, eval_fn=eval_fn
+        model=model, model_inputs=model_inputs, eval_fn=eval_fn, **getinfo_fn_args
     )
     print("converting inference infos to primitive types")
-    inference_infos_dict = convert_to_primitive(inference_infos)
+    inference_infos = convert_to_primitive(inference_infos)
+
+    experiment_res = {}
+    del experiment_info["getinfo_fn"]
+    experiment_res["info"] = experiment_info
+    experiment_res["inference_infos"] = inference_infos
 
     print(f"Saving results to {result_fname}")
     # TODO: pack experiment params with the experiment info
     with open(result_fname, "wb") as f:
-        msg_packed = msgpack.packb(inference_infos_dict)
+        msg_packed = msgpack.packb(experiment_res)
         msg_compressed = lz4.frame.compress(msg_packed)
         f.write(msg_compressed)
 
@@ -101,44 +112,48 @@ if __name__ == "__main__":
         1,
         # 2, 3
     ]
-    experiments = {}
+    experiments = []
 
-    for k_per_iter in topk_k_per_iter_arr:
-        topk_experiment_name = f"topk___{k_per_iter}_per_iter___{n_iterations}_iter"
-        experiments[topk_experiment_name] = partial(
-            get_activation_dynamics_topk_weights,
-            k_per_iteration=k_per_iter,
-            n_iterations=n_iterations,
-        )
+    skip_last_layers_arr = [7, 0.1, 0]
 
-        topk_global_experiment_name = (
-            f"topk_global___{k_per_iter}_per_iter___{n_iterations}_iter"
-        )
-        experiments[topk_global_experiment_name] = partial(
-            get_activation_dynamics_topkglobal_weights,
-            k_per_iteration=k_per_iter,
-            n_iterations=n_iterations,
-        )
+    topk_fn_dict = {
+        "topk": get_activation_dynamics_topk_weights,
+        "topk_global": get_activation_dynamics_topkglobal_weights,
+        "maxinput": get_activation_dynamics_maxinput_weights,
+        "zeroing_topkactivations": get_activation_dynamics_zeroing_topkactivations_weights,
+        # "maxinput_global": get_activation_dynamics_maxinputglobal_weights,
+    }
+    for exp_type, topk_function in topk_fn_dict.items():
+        for skip_last_layers in skip_last_layers_arr:
+            for k_per_iter in topk_k_per_iter_arr:
+                experiment_name = f"{exp_type}__{k_per_iter}_per_iter__{n_iterations}_iter__skip_{skip_last_layers}"
+                experiment_info = {
+                    "experiment_name": experiment_name,
+                    "getinfo_fn": topk_function,
+                    "getinfo_fn_args": {
+                        "k_per_iteration": k_per_iter,
+                        "n_iterations": n_iterations,
+                        "skip_last_layers": skip_last_layers,
+                    },
+                }
+                experiments.append(experiment_info)
 
-        maxinput_experiment_name = (
-            f"maxinput___{k_per_iter}_per_iter___{n_iterations}_iter"
-        )
-        experiments[maxinput_experiment_name] = partial(
-            get_activation_dynamics_maxinput_weights,
-            k_per_iteration=k_per_iter,
-            n_iterations=n_iterations,
-        )
-
-    for k_per_iter in massive_weights_k_per_iter_arr:
-        massive_weights_experiment_name = (
-            f"massive___{k_per_iter}_per_iter___{n_iterations}_iter"
-        )
-        experiments[massive_weights_experiment_name] = partial(
-            get_activation_dynamics_massive_weights,
-            k_per_iteration=k_per_iter,
-            n_iterations=n_iterations,
-        )
+    massive_weights_fn_arr = [get_activation_dynamics_massive_weights]
+    for massive_weights_fn in massive_weights_fn_arr:
+        for skip_last_layers in skip_last_layers_arr:
+            for k_per_iter in massive_weights_k_per_iter_arr:
+                experiment_name = f"massive__{k_per_iter}_per_iter__{n_iterations}_iter__skip_{skip_last_layers}"
+                experiment_info = {
+                    "experiment_name": experiment_name,
+                    "getinfo_fn": massive_weights_fn,
+                    "getinfo_fn_args": {
+                        "k_per_iteration": k_per_iter,
+                        "n_iterations": n_iterations,
+                        "skip_last_layers": skip_last_layers,
+                    },
+                }
+                experiments.append(experiment_info)
 
     for checkpoint in MODEL_LIST:
-        for experiment_name, getinfo_fn in experiments.items():
-            get_maxactivation_dynamics(checkpoint, getinfo_fn, experiment_name)
+        for experiment_info in experiments:
+            get_maxactivation_dynamics(checkpoint, experiment_info)
