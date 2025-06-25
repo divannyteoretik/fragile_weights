@@ -1,15 +1,49 @@
 import os
 import numpy as np
+import enum
 
 import time
 import torch
 import torch.nn as nn
 from dataclasses import dataclass
-from enum import Enum
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 DUMP_DIR = "INFERENCE_DUMP"
+
+INCLUDE_GATE_IN_UP_PROJ = True
+
+
+# It would be nice to have an arbitrary function (as an argument)
+# that would return a list of layer idxs or layer names to process
+# but, for now, let's simplify the problem and set layers explicitly instead.
+class LALayerType(enum.Flag):
+    MLP_DOWN_PROJ = enum.auto()
+    MLP_UP_PROJ = enum.auto()
+    # GATE_PROJ = enum.auto()
+    ATTN_OUT_PROJ = enum.auto()
+
+
+# skip - don't work with that layer
+# hook - work with that layer
+class LALayerSelectionType(enum.Enum):
+    SKIP = enum.auto()
+    HOOK = enum.auto()
+
+
+# idxs might be negative, in which case we take layers from the end of the model
+# this class represent 'blocks' that we iterate over in the get_activations_info
+# function.
+@dataclass
+class LALayerSelection:
+    idxs: list[int]
+    type: LALayerSelectionType | None = None
+
+
+@dataclass
+class LALayersConfig:
+    layer_type: LALayerType
+    layer_selection: LALayerSelection
 
 
 # examples:
@@ -67,9 +101,9 @@ def get_weights_influence(inputs, weights, rest_activation_threshold=0):
 class SingleLargeActivationInfo:
     layer_name: str
     idx: list[int]
-    weights: torch.Tensor
-    inputs: torch.Tensor
     value: float
+    weights: torch.Tensor | None = None
+    inputs: torch.Tensor | None = None
     weights_transposed: bool = True  # false for gpt2
 
     def __str__(self):
@@ -83,8 +117,11 @@ class SingleLargeActivationInfo:
 class ActivationInfo:
     large_activations: list[SingleLargeActivationInfo]
 
+    # max activations across ALL layers (even layers we don't remove weights from)
+    maxabs_all_layers_activations: dict[str, float]
+
     # TODO: should it be a dict for different types of layers (up/down projection, etc.)?
-    all_activations: np.ndarray
+    all_activations: dict[str, np.ndarray]
 
 
 @dataclass
@@ -103,17 +140,14 @@ class WeightInfo:
 # We get an aray of InferenceInfo as a result of one experiment
 # If we remove weights once during an experiment, we get an array with a single InferenceInfo element
 # We keep only (new) weights removed in this iteration, without weights removed in previous iterations
-# TODO: keep max_activation as LargeActivationInfo
-# TODO?: keep all activations across all layers as an array
 @dataclass
 class InferenceInfo:
-    iteration: int
+    input_tokens: list[int]
     perplexity: float
     cumulative_time_taken: float
     weights_removed: list[WeightInfo]
-    # max_activation: float
     activation_info: ActivationInfo
-    # max_activation: SingleLargeActivationInfo
+    iteration: int | None = None
 
 
 def compute_maxactivation_dynamics(
@@ -135,9 +169,12 @@ def compute_maxactivation_dynamics(
         print("perplexity: ", perplexity)
 
     activation_info = get_activation_info_fn(model, model_inputs)
+    input_tokens_as_list = model_inputs["input_ids"][0].tolist()
+
     inference_infos.append(
         InferenceInfo(
             iteration=0,
+            input_tokens=input_tokens_as_list,
             perplexity=perplexity,
             cumulative_time_taken=0,
             weights_removed=[],
@@ -162,6 +199,7 @@ def compute_maxactivation_dynamics(
         inference_infos.append(
             InferenceInfo(
                 iteration=i,
+                input_tokens=input_tokens_as_list,
                 perplexity=perplexity,
                 cumulative_time_taken=cumulative_time_taken,
                 weights_removed=new_weights_to_remove,
@@ -178,11 +216,11 @@ def get_activation_dynamics_topk_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
@@ -204,11 +242,11 @@ def get_activation_dynamics_topkglobal_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
@@ -230,11 +268,11 @@ def get_activation_dynamics_zeroing_topkactivations_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
@@ -256,11 +294,11 @@ def get_activation_dynamics_massive_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_massive_weights_fn(large_activations):
@@ -282,11 +320,11 @@ def get_activation_dynamics_maxinput_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_maxinput_weights_fn(large_activations):
@@ -308,11 +346,11 @@ def get_activation_dynamics_maxinputglobal_weights(
     k_per_iteration=1,
     eval_fn=None,
     n_iterations=100,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, skip_last_layers
+            model, model_inputs, k_per_iteration, la_layers_config
         )
 
     def get_maxinput_weights_fn(large_activations):
@@ -471,6 +509,7 @@ def get_topk_influential_weights(
             idx = (idx_k, idx_j)
             if la.weights_transposed:
                 idx = (idx_j, idx_k)
+
             weight_info = WeightInfo(
                 layer_name=la.layer_name,
                 idx=idx,
@@ -478,6 +517,7 @@ def get_topk_influential_weights(
                 weight_value=la.weights[idx_k].detach().cpu(),
                 influence=float(v),
             )
+            # print(f"got weight info: {weight_info}")
             topk_influential_weights.append(weight_info)
             if len(topk_influential_weights) >= n_topk_weights:
                 break
@@ -485,7 +525,7 @@ def get_topk_influential_weights(
         if len(topk_influential_weights) >= n_topk_weights:
             break
 
-    print("topk_influential_weights: ", topk_influential_weights)
+    # print("topk_influential_weights: ", topk_influential_weights)
 
     topk_influential_weights.sort(key=lambda x: x.influence, reverse=True)
     return topk_influential_weights
@@ -559,7 +599,9 @@ def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
     return res
 
 
-def get_topk_activations(model, model_inputs, n_topk, skip_last_layers_ratio=0):
+def get_topk_activations(
+    model, model_inputs, n_topk, la_layers_config: LALayersConfig | None = None
+):
     def get_activations_idxs_fn(activations):
         # topk works for k under ~500
         # argsort works for any K but it's complexity is O(n log n)
@@ -574,7 +616,7 @@ def get_topk_activations(model, model_inputs, n_topk, skip_last_layers_ratio=0):
         return out_top_K_idxs
 
     activations_info = get_activations_info(
-        model, model_inputs, get_activations_idxs_fn, skip_last_layers_ratio
+        model, model_inputs, get_activations_idxs_fn, la_layers_config
     )
 
     activations_info.large_activations = activations_info.large_activations[:n_topk]
@@ -601,7 +643,7 @@ def get_activations_info(
     model,
     model_inputs,
     get_activations_idxs_fn,
-    skip_last_layers=0,
+    la_layers_config: LALayersConfig | None = None,
 ):
     model.eval()
     all_activations_vals = {}
@@ -612,7 +654,20 @@ def get_activations_info(
     weights_transposed = True  # false for gpt2
     hooked_layers = []
 
-    def get_hook(name):
+    maxabs_all_layers_activations = {}
+
+    def get_maxabs_all_layers_hook(name):
+        def hook_fn(module, input, output):
+            hooked_layers.append(name)
+            nonlocal weights_transposed
+            device = next(module.parameters()).device
+            # print("Module device:", device)
+            activations = output.detach().cpu()
+            maxabs_all_layers_activations[name] = activations.abs().max()
+
+        return hook_fn
+
+    def get_large_activations_hook(name):
         def hook_fn(module, input, output):
             hooked_layers.append(name)
 
@@ -669,6 +724,9 @@ def get_activations_info(
 
                 cur_inputs = inputs[tuple(idx[:-1])].detach().cpu()
 
+                # print(f"cur_weights.shape: {cur_weights.shape}")
+                # print(f"cur_inputs.shape: {cur_inputs.shape}")
+
                 # np.save(f"{DUMP_DIR}/{name}_weights_{idx[-1]}.npy", cur_weights.numpy())
                 # np.save(f"{DUMP_DIR}/{name}_inputs_{idx[-1]}.npy", cur_inputs.numpy())
                 cur_activation = activations[tuple(idx)].detach().cpu()
@@ -680,6 +738,10 @@ def get_activations_info(
                 # assert_info = f"activation: {cur_activation}, computed activation: {cur_computed_activation}, diff: {diff}, max_diff_with_computed: {max_diff_with_computed}"
                 # assert diff < max_diff_with_computed + 1e-2, assert_info
 
+                # TODO: save all activations, and get large activations outside of the hook
+                # If we want to compute activations for up/gate proj layers, we have to
+                # multiply them first, and to multiply them, we need to store them somewhere
+                # and then compute activations
                 large_activations.append(
                     SingleLargeActivationInfo(
                         layer_name=name,
@@ -719,23 +781,40 @@ def get_activations_info(
         model = model._original_module
 
     print("Base model type:", type(model))
-    print("Base model attributes:", dir(model))
+    # print("Base model attributes:", dir(model))
+
+    # attn_out_attr = "out_proj" # TODO: add this
+
+    should_add_gate_proj = False
+    # TODO: add support for attention out projection:
+    # block_23.self_attn.out_proj = 111.12895965576172
+
+    # TODO: handle `LALayerType.ATTN_OUT_PROJ **in** la_layers_config.layer_type`
+    mlp_attr = "mlp"
+    if la_layers_config.layer_type == LALayerType.ATTN_OUT_PROJ:
+        mlp_attr = "self_attn"
+        attn_out_proj_attr = "out_proj"
 
     if hasattr(model, "transformer"):  # GPT-2 style
-        print("Detected GPT-2 style architecture")
+        print("Detected GPT-2 style architecture?")
         blocks = model.transformer.h
-        mlp_attr = "mlp"
-        proj_attr = "c_proj"
+        mlp_down_proj_attr = "c_proj"
+        if la_layers_config.layer_type == LALayerType.ATTN_OUT_PROJ:
+            mlp_attr = "attn"
+            attn_out_proj_attr = "c_proj"
     elif hasattr(model, "model") and hasattr(model.model, "layers"):  # Llama style
         print("Detected Llama style architecture")
         blocks = model.model.layers
-        mlp_attr = "mlp"
-        proj_attr = "down_proj"
+        mlp_down_proj_attr = "down_proj"
+        mlp_up_proj_attr = "up_proj"
+        if INCLUDE_GATE_IN_UP_PROJ:
+            should_add_gate_proj = True
     elif hasattr(model, "model") and hasattr(model.model, "decoder"):  # OPT style
         print("Detected OPT style architecture")
         blocks = model.model.decoder.layers
-        mlp_attr = "fc2"
-        proj_attr = ""  # OPT's fc2 is already the projection layer we want to hook
+        mlp_up_proj_attr = "fc1"
+        mlp_down_proj_attr = "fc2"
+        mlp_attr = ""  # OPT's fc2 is already the projection layer we want to hook
     else:
         print("Model structure:")
         if hasattr(model, "model"):
@@ -744,31 +823,74 @@ def get_activations_info(
             print("  - model attributes:", dir(model.model))
         raise ValueError("Unsupported model architecture")
 
-    # Register hooks
+    n_blocks = len(blocks)
+    blocks_to_hook = set(range(n_blocks))
+    blocks_to_skip = set()
+
+    def maybe_convert_idx_to_positive(idx):
+        if idx < 0:
+            return idx + n_blocks
+        return idx
+
+    if la_layers_config is None:
+        la_layers_config = LALayersConfig(layer_type=LALayerType.MLP_UP_PROJ)
+    else:
+        idxs = la_layers_config.layer_selection.idxs
+        idxs = [*map(maybe_convert_idx_to_positive, idxs)]
+        la_layers_config.layer_selection.idxs = idxs
+    if la_layers_config.layer_selection.type == LALayerSelectionType.SKIP:
+        blocks_to_skip = set(la_layers_config.layer_selection.idxs)
+    if la_layers_config.layer_selection.type == LALayerSelectionType.HOOK:
+        blocks_to_hook = set(la_layers_config.layer_selection.idxs)
+
+    blocks_to_hook = blocks_to_hook - blocks_to_skip
+    layer_attrs_to_hook = []
+    if LALayerType.MLP_UP_PROJ in la_layers_config.layer_type:
+        layer_attrs_to_hook.append(mlp_up_proj_attr)
+        if should_add_gate_proj:
+            layer_attrs_to_hook.append("gate_proj")
+    if LALayerType.MLP_DOWN_PROJ in la_layers_config.layer_type:
+        layer_attrs_to_hook.append(mlp_down_proj_attr)
+
+    # register hooks
     for i, block in enumerate(blocks):
-        if proj_attr:  # For models with nested projection layers
-            mlp = getattr(block, mlp_attr)
-            proj = getattr(mlp, proj_attr)
-            # Only hook if the layer is actually used (not meta)
-            if not proj.weight.is_meta:
+        layer_name = f"block_{i}"
+
+        for sublayer_name, sublayer in block.named_modules():
+            # I'm not sure if it's possible to also compute large activations
+            # inside of the attention mechanism without writing a lot of code
+            if isinstance(sublayer, nn.Linear):
+                full_layer_name = f"{layer_name}.{sublayer_name}"
                 hooks.append(
-                    proj.register_forward_hook(
-                        get_hook(f"block_{i}.{mlp_attr}.{proj_attr}")
+                    sublayer.register_forward_hook(
+                        get_maxabs_all_layers_hook(full_layer_name)
                     )
                 )
-            else:
-                print(
-                    f"Skipping hook for block_{i}.{mlp_attr}.{proj_attr} - meta tensor detected"
-                )
-        else:  # For OPT models where fc2 is directly the projection layer
-            proj = getattr(block, mlp_attr)
+
+        mlp = block
+        if mlp_attr:
+            layer_name += f".{mlp_attr}"
+            mlp = getattr(block, mlp_attr)
+
+        if i not in blocks_to_hook:
+            continue
+
+        for proj_attr in layer_attrs_to_hook:
+            proj = getattr(mlp, proj_attr)
             # Only hook if the layer is actually used (not meta)
-            if not proj.weight.is_meta:
+            if proj.weight.is_meta:
+                print("META TENSOR DETECTED")
+            if not proj.weight.is_meta or True:
+                print(f"registering hook for {layer_name}.{proj_attr}")
                 hooks.append(
-                    proj.register_forward_hook(get_hook(f"block_{i}.{mlp_attr}"))
+                    proj.register_forward_hook(
+                        get_large_activations_hook(f"{layer_name}.{proj_attr}")
+                    )
                 )
-            else:
-                print(f"Skipping hook for block_{i}.{mlp_attr} - meta tensor detected")
+            # else:
+            #     print(
+            #         f"Skipping hook for {layer_name}.{proj_attr} - meta tensor detected"
+            #     )
 
     print("inferencing with inputs: ", model_inputs)
 
@@ -784,27 +906,12 @@ def get_activations_info(
         print(
             f"name: {name}, shape: {activations.shape}, max abs: {activations.abs().max()}"
         )
-    layer_names_as_in_exec = [*all_activations_vals.keys()]
-    n_layers_to_skip = 0
-    print("skip_last_layers: ", skip_last_layers)
-    if skip_last_layers > 1:
-        n_layers_to_skip = int(skip_last_layers)
-    elif skip_last_layers > 0:
-        n_layers_to_skip = int(len(layer_names_as_in_exec) * skip_last_layers)
-    if n_layers_to_skip > 0:
-        layers_to_skip = layer_names_as_in_exec[-n_layers_to_skip:]
-        print("skipping layers: ", layers_to_skip)
-        large_activations = [
-            la for la in large_activations if la.layer_name not in layers_to_skip
-        ]
 
     activations_by_layers = np.array(activations_by_layers)
     print(f"activations_by_layers: {get_array_info(activations_by_layers)}")
     print(
         f"activations_by_layers (abs): {get_array_info(np.abs(activations_by_layers))}"
     )
-
-    # np.save(f"{DUMP_DIR}/activations_by_layers.npy", activations_by_layers)
 
     # Remove hooks
     for h in hooks:
@@ -813,10 +920,14 @@ def get_activations_info(
     large_activations_sorted = sorted(
         large_activations, key=lambda x: torch.abs(x.value), reverse=True
     )
-
+    max_a_layer_name, max_a_all_layers = max(
+        maxabs_all_layers_activations.items(), key=lambda x: x[1]
+    )
+    print(f"max activation across ALL layers: {max_a_layer_name} = {max_a_all_layers}")
     return ActivationInfo(
         large_activations=large_activations_sorted,
-        all_activations=activations_by_layers,
+        all_activations=all_activations_vals,
+        maxabs_all_layers_activations=maxabs_all_layers_activations,
     )
 
 
@@ -830,16 +941,10 @@ def transform_weights(model, weightinfo_arr: list[WeightInfo], transform_fn):
 
     if hasattr(model, "transformer"):  # GPT-2 style
         blocks = model.transformer.h
-        mlp_attr = "mlp"
-        proj_attr = "c_proj"
     elif hasattr(model, "model") and hasattr(model.model, "layers"):  # Llama style
         blocks = model.model.layers
-        mlp_attr = "mlp"
-        proj_attr = "down_proj"
     elif hasattr(model, "model") and hasattr(model.model, "decoder"):  # OPT style
         blocks = model.model.decoder.layers
-        mlp_attr = "fc2"
-        proj_attr = ""  # OPT's fc2 is already the projection layer
     else:
         raise ValueError("Unsupported model architecture")
 
@@ -848,13 +953,18 @@ def transform_weights(model, weightinfo_arr: list[WeightInfo], transform_fn):
         # Parse the layer name to get block index and attributes
         # Expected format: "block_0.mlp.c_proj" or "block_0.fc2"
         parts = weightinfo.layer_name.split(".")
-        block_idx = int(parts[0].split("_")[1])
 
-        # Get the correct layer based on architecture
-        if proj_attr:  # For GPT-2 and Llama
-            layer = getattr(getattr(blocks[block_idx], mlp_attr), proj_attr)
-        else:  # For OPT
-            layer = getattr(blocks[block_idx], mlp_attr)
+        block_idx = int(parts[0].split("_")[1])
+        mlp = blocks[block_idx]
+        if "mlp" in parts:
+            mlp = blocks[block_idx].mlp
+
+        proj_attr = parts[-1]
+        layer = getattr(mlp, proj_attr)
+
+        # print(f"layer: {layer}")
+        # print(f"layer.weight.shape: {layer.weight.shape}")
+        # print(f"weightinfo.idx: {weightinfo.idx}")
 
         with torch.no_grad():
             # WARNING: check that the weight values are the same at the first transformation
