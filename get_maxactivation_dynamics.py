@@ -1,13 +1,17 @@
 import dataclasses
 import os
 
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
 from datasets import load_dataset
 import torch
 import msgpack
 from util import convert_to_primitive
 from functools import partial
 import lz4.frame
+
+import dotenv
+
+dotenv.load_dotenv()
 
 from massive_weights import (
     LALayerType,
@@ -20,17 +24,19 @@ from massive_weights import (
     get_activation_dynamics_maxinputglobal_weights,
     get_activation_dynamics_topkglobal_weights,
     get_activation_dynamics_zeroing_topkactivations_weights,
+    compute_random_dynamics,
 )
 
 from util import get_collate_fn_codeparrot, compute_perplexity
 
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
-N_SAMPLES = 50
+N_SAMPLES = 10
 N_ITERATIONS = 10
+CPU_ONLY = False
 
 MODEL_LIST = [
-    "facebook/opt-1.3b",
+    # "facebook/opt-1.3b",
     # "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
     # "facebook/opt-125m",
@@ -40,6 +46,14 @@ MODEL_LIST = [
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
     # "microsoft/Phi-3-mini-4k-instruct",
+    # # require license
+    # "meta-llama/Llama-3.2-1B",
+    # "mistralai/Mistral-7B-v0.1",
+    # "mistralai/Mixtral-8x7B-v0.1",
+    # "google/gemma-7b",
+    "google/gemma-3-1b-it",
+    # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
+    # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
 
 dataset = load_dataset("codeparrot/codeparrot-clean-valid")["train"]
@@ -54,7 +68,6 @@ def remove_la_weights_and_inputs(inference_info):
 
 def get_maxactivation_dynamics(checkpoint, experiment_info):
     print(experiment_info)
-    # TODO: make it a function parameter
     experiment_name = experiment_info["experiment_name"]
     getinfo_fn = experiment_info["getinfo_fn"]
     getinfo_fn_args = experiment_info["getinfo_fn_args"]
@@ -66,20 +79,49 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
         return
 
     print(f"Processing {checkpoint}")
+    if CPU_ONLY:
+        device_map = "cpu"
+    else:
+        device_map = "auto"
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-    model = AutoModelForCausalLM.from_pretrained(
-        checkpoint,
-        # torch_dtype=torch.float16,
-        device_map="auto",
-    )
 
-    model.eval()
-    model.requires_grad_(False)
+    def load_model(checkpoint):
+        if "gemma-3" in checkpoint:
+            model = Gemma3ForCausalLM.from_pretrained(
+                checkpoint,
+                torch_dtype=torch.float16,
+                device_map=device_map,
+            )
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                checkpoint,
+                # torch_dtype=torch.float16,
+                device_map=device_map,
+            )
+        model.eval()
+        model.requires_grad_(False)
+        return model
 
-    if (
-        "gpt2" in checkpoint.lower() or "smol" in checkpoint.lower()
-    ) and not tokenizer.pad_token:
-        print("Setting GPT2 pad_token to eos_token")
+    def eval_fn(model):
+        return compute_perplexity(
+            model, dataset_for_eval, get_collate_fn_codeparrot(tokenizer)
+        )
+
+    model = load_model(checkpoint)
+
+    models_without_pad_token_arr = [
+        "gpt2",
+        "smol",
+        "mistral",
+        "llama",
+    ]
+    should_add_pad_token = False
+    for model_name in models_without_pad_token_arr:
+        if model_name in checkpoint.lower():
+            should_add_pad_token = True
+            break
+    if should_add_pad_token and not tokenizer.pad_token:
+        print(f"Setting pad_token to eos_token ({tokenizer.eos_token})")
         tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = model.config.eos_token_id
 
@@ -87,10 +129,12 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
 
     bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
     input_tokens = [bos_or_eos_or_0] + [*range(20)]
+    # input_tokens = [bos_or_eos_or_0]
+
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
 
-    def eval_fn(model, model_inputs):
+    def eval_fn(model):
         print("Computing perplexity")
         return compute_perplexity(
             model, dataset_for_eval, get_collate_fn_codeparrot(tokenizer)
@@ -99,18 +143,56 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
     inference_infos = getinfo_fn(
         model=model, model_inputs=model_inputs, eval_fn=eval_fn, **getinfo_fn_args
     )
+
+    random_inference_infos = {}
+    model = load_model(checkpoint)
+    rand_iinfo = compute_random_dynamics(
+        model,
+        model_inputs,
+        inference_infos,
+        eval_fn,
+        seed=0,
+        randomize_first_dim=True,
+        randomize_second_dim=False,
+    )
+    random_inference_infos["rand_activations_same_weights"] = rand_iinfo
+
+    rand_iinfo = compute_random_dynamics(
+        model,
+        model_inputs,
+        inference_infos,
+        eval_fn,
+        seed=0,
+        randomize_first_dim=False,
+        randomize_second_dim=True,
+    )
+    random_inference_infos["rand_weights_same_activations"] = rand_iinfo
+
+    rand_iinfo = compute_random_dynamics(
+        model,
+        model_inputs,
+        inference_infos,
+        eval_fn,
+        seed=0,
+        randomize_first_dim=True,
+        randomize_second_dim=True,
+    )
+    random_inference_infos["rand_activations_rand_weights"] = rand_iinfo
+
     if not SAVE_LA_INPUTS_AND_WEIGHTS:
         print("removing weights and inputs")
         for iinfo in inference_infos:
             remove_la_weights_and_inputs(iinfo)
 
     print("converting inference infos to primitive types")
-    inference_infos = convert_to_primitive(inference_infos)
 
     experiment_res = {}
     del experiment_info["getinfo_fn"]
     experiment_res["info"] = convert_to_primitive(experiment_info)
-    experiment_res["inference_infos"] = inference_infos
+    experiment_res["inference_infos"] = convert_to_primitive(inference_infos)
+    experiment_res["random_inference_infos"] = convert_to_primitive(
+        random_inference_infos
+    )
     experiment_res["n_samples"] = N_SAMPLES
     experiment_res["n_iterations"] = N_ITERATIONS
 
@@ -155,7 +237,12 @@ if __name__ == "__main__":
         type=LALayerSelectionType.HOOK, idxs=[-3, -2, -1]
     )
 
-    layer_type = LALayerType.MLP_DOWN_PROJ
+    layer_selection_all_layers = None
+
+    # layer_type = LALayerType.MLP_DOWN_PROJ
+    layer_type = LALayerType.ATTN_OUT_PROJ
+    # layer_type = LALayerType.ATTN_V_PROJ
+    # layer_type = LALayerType.ATTN_KQVO_MLP_UP_DOWN_INDEPENDENT
 
     la_layers_selection_dict = {
         "the_first_layer": layer_selection_the_first_layer,
@@ -164,16 +251,18 @@ if __name__ == "__main__":
         "5_first_layers": layer_selection_5_first_layers,
         "3_last_layers": layer_selection_3_last_layers,
         "all_but_3_last_layers": layer_selection_3_last_layers,
+        "all_layers": layer_selection_all_layers,
     }
 
     topk_fn_dict = {
+        "zeroing_topkactivations": get_activation_dynamics_zeroing_topkactivations_weights,
         "topk": get_activation_dynamics_topk_weights,
         "topk_global": get_activation_dynamics_topkglobal_weights,
         "maxinput": get_activation_dynamics_maxinput_weights,
-        "zeroing_topkactivations": get_activation_dynamics_zeroing_topkactivations_weights,
+        "massive": get_activation_dynamics_massive_weights,
         # "maxinput_global": get_activation_dynamics_maxinputglobal_weights,
     }
-    for exp_type, topk_function in topk_fn_dict.items():
+    for exp_type, get_dynamics_function in topk_fn_dict.items():
         for lc_name, layer_selection in la_layers_selection_dict.items():
             layer_config = LALayersConfig(
                 layer_type=layer_type, layer_selection=layer_selection
@@ -184,7 +273,7 @@ if __name__ == "__main__":
                 )
                 experiment_info = {
                     "experiment_name": experiment_name,
-                    "getinfo_fn": topk_function,
+                    "getinfo_fn": get_dynamics_function,
                     "getinfo_fn_args": {
                         "k_per_iteration": k_per_iter,
                         "n_iterations": n_iterations,
@@ -193,26 +282,26 @@ if __name__ == "__main__":
                 }
                 experiments.append(experiment_info)
 
-    massive_weights_fn_arr = [get_activation_dynamics_massive_weights]
-    for massive_weights_fn in massive_weights_fn_arr:
-        for lc_name, layer_selection in la_layers_selection_dict.items():
-            layer_config = LALayersConfig(
-                layer_type=layer_type, layer_selection=layer_selection
-            )
-            for k_per_iter in massive_weights_k_per_iter_arr:
-                experiment_name = (
-                    f"massive__{k_per_iter}_per_iter__{n_iterations}_iter__{lc_name}"
-                )
-                experiment_info = {
-                    "experiment_name": experiment_name,
-                    "getinfo_fn": massive_weights_fn,
-                    "getinfo_fn_args": {
-                        "k_per_iteration": k_per_iter,
-                        "n_iterations": n_iterations,
-                        "la_layers_config": layer_config,
-                    },
-                }
-                experiments.append(experiment_info)
+    # massive_weights_fn_arr = [get_activation_dynamics_massive_weights]
+    # for massive_weights_fn in massive_weights_fn_arr:
+    #     for lc_name, layer_selection in la_layers_selection_dict.items():
+    #         layer_config = LALayersConfig(
+    #             layer_type=layer_type, layer_selection=layer_selection
+    #         )
+    #         for k_per_iter in massive_weights_k_per_iter_arr:
+    #             experiment_name = (
+    #                 f"massive__{k_per_iter}_per_iter__{n_iterations}_iter__{lc_name}"
+    #             )
+    #             experiment_info = {
+    #                 "experiment_name": experiment_name,
+    #                 "getinfo_fn": massive_weights_fn,
+    #                 "getinfo_fn_args": {
+    #                     "k_per_iteration": k_per_iter,
+    #                     "n_iterations": n_iterations,
+    #                     "la_layers_config": layer_config,
+    #                 },
+    #             }
+    #             experiments.append(experiment_info)
 
     for checkpoint in MODEL_LIST:
         for experiment_info in experiments:

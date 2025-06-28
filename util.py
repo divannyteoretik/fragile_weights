@@ -2,19 +2,32 @@ from torch.utils.data import DataLoader
 import torch
 import numpy as np
 import dataclasses
-import gc
+import os
+import enum
+
+import logging
+
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
+
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s %(levelname)s %(module)s %(funcName)s %(message)s",
+)
+log = logging.getLogger(__name__)
 
 
 def convert_to_primitive(obj, chunk_size=100):
-    if isinstance(obj, torch.Tensor):
+    if isinstance(obj, (enum.Enum, enum.Flag)):
+        return obj.value  # TODO: use str() instead?
+    elif isinstance(obj, torch.Tensor):
         if obj.is_cuda:
             obj = obj.cpu()
         return obj.item() if obj.numel() == 1 else obj.tolist()
     elif isinstance(obj, np.ndarray):
         return obj.item() if obj.size == 1 else obj.tolist()
+    # process lists and dicts in chunks
     elif isinstance(obj, (list, tuple)):
         result = []
-        # Process list in chunks
         for i in range(0, len(obj), chunk_size):
             chunk = obj[i : i + chunk_size]
             for x in chunk:
@@ -23,7 +36,6 @@ def convert_to_primitive(obj, chunk_size=100):
         return result
     elif isinstance(obj, dict):
         result = {}
-        # Process dict in chunks
         items = list(obj.items())
         for i in range(0, len(items), chunk_size):
             chunk = items[i : i + chunk_size]
@@ -32,7 +44,7 @@ def convert_to_primitive(obj, chunk_size=100):
             del chunk
         return result
     elif dataclasses.is_dataclass(obj):
-        # to_dict() comsumes a lot of memory, so we process it manually
+        # to_dict() comsumes **a lot** of memory (it takes it all), so we process it manually
         result = {}
         fields = dataclasses.fields(obj)
         for i in range(0, len(fields), chunk_size):
@@ -84,8 +96,10 @@ def compute_perplexity(model, dataset, collate_fn):
             # Approximate: batch loss is averaged per example, multiply by # tokens
             total_loss += loss.item() * batch["input_ids"].size(0)
             total_tokens += batch["input_ids"].size(0)
+            log.debug(f"Batch loss: {loss.item()}")
 
     avg_loss = total_loss / total_tokens
+    log.debug(f"Average loss: {avg_loss}")
     perplexity = np.exp(avg_loss)
 
     return perplexity
