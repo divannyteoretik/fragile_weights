@@ -9,6 +9,7 @@ import torch.nn as nn
 from dataclasses import dataclass
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import pytorch_utils
 
 from util import log
 
@@ -66,6 +67,8 @@ class ModelWrapper:
     # TODO: add v-proj to all models
     NET_LAYER_MAP = {
         "gpt2": {
+            # attn k/q/v are joined into one layer?
+            # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/modeling_gpt2.py
             "mlp": "mlp",
             "mlp_up": "c_fc",
             "mlp_down": "c_proj",
@@ -146,17 +149,14 @@ class ModelWrapper:
         model_type = self.model_type
         res = {}
         res["mlp"] = self.NET_LAYER_MAP[model_type]["mlp"]
-        res["mlp_up_proj"] = self.NET_LAYER_MAP[model_type]["mlp_up"]
-        res["mlp_down_proj"] = self.NET_LAYER_MAP[model_type]["mlp_down"]
-        res["attn"] = self.NET_LAYER_MAP[model_type]["attn"]
-        res["attn_out_proj"] = self.NET_LAYER_MAP[model_type]["attn_out_proj"]
-        res["attn_v_proj"] = self.NET_LAYER_MAP[model_type]["attn_v_proj"]
-        res["attn_k_proj"] = self.NET_LAYER_MAP[model_type]["attn_k_proj"]
-        res["attn_q_proj"] = self.NET_LAYER_MAP[model_type]["attn_q_proj"]
-        if "mlp_gate" in self.NET_LAYER_MAP[model_type]:
-            res["mlp_gate"] = self.NET_LAYER_MAP[model_type]["mlp_gate"]
-        else:
-            res["mlp_gate"] = None
+        res["mlp_up_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_up", None)
+        res["mlp_down_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_down", None)
+        res["attn"] = self.NET_LAYER_MAP[model_type].get("attn", None)
+        res["attn_out_proj"] = self.NET_LAYER_MAP[model_type].get("attn_out_proj", None)
+        res["attn_v_proj"] = self.NET_LAYER_MAP[model_type].get("attn_v_proj", None)
+        res["attn_k_proj"] = self.NET_LAYER_MAP[model_type].get("attn_k_proj", None)
+        res["attn_q_proj"] = self.NET_LAYER_MAP[model_type].get("attn_q_proj", None)
+        res["mlp_gate"] = self.NET_LAYER_MAP[model_type].get("mlp_gate", None)
         return res
 
     def get_layer_by_name(self, layer_name: str, base_block=None):
@@ -203,9 +203,12 @@ class LALayersConfig:
 
     def get_layers_to_hook(self, model_wrapper: ModelWrapper):
         def get_layer_name(layer: str, sublayer: str) -> str:
+            if sublayer is None:
+                return None
             if layer:
                 return f"{layer}.{sublayer}"
-            return sublayer
+            else:
+                return sublayer
 
         m_attrs = model_wrapper.model_layer_attrs
         res = []
@@ -296,22 +299,19 @@ class SingleLargeActivationInfo:
         log.info(f"bias has same sign as output: {bias_has_same_sign_as_output}")
         if out_with_bias < 0:
             out_summands = -out_summands
-            # if not bias_has_same_sign_as_output:
-            #     bias = -bias
 
         out_summands_idxs = torch.argsort(out_summands)
         out_summands_sorted = out_summands[out_summands_idxs]
         # print("out_summands_sorted: ", out_summands_sorted[-10:])
 
-        if True or (bias and bias_has_same_sign_as_output) or not bias:
-            cur_out_sum = 0
-            for i, summand in enumerate(out_summands_sorted):
-                if cur_out_sum + summand > 0:
-                    if cur_out_sum < 0:
-                        weights_influence[out_summands_idxs[i]] = cur_out_sum + summand
-                    else:
-                        weights_influence[out_summands_idxs[i]] = summand
-                cur_out_sum += summand
+        cur_out_sum = 0
+        for i, summand in enumerate(out_summands_sorted):
+            if cur_out_sum + summand > 0:
+                if cur_out_sum < 0:
+                    weights_influence[out_summands_idxs[i]] = cur_out_sum + summand
+                else:
+                    weights_influence[out_summands_idxs[i]] = summand
+            cur_out_sum += summand
 
         weights_influence = {int(k): float(v) for k, v in weights_influence.items()}
         res = []
@@ -340,8 +340,9 @@ class SingleLargeActivationInfo:
 
         res.sort(key=lambda x: x.influence, reverse=True)
         # TODO: add filtering out weights with small influences, or leaving some
-        # small total influence (i.e., if we remove weights, we still have some value up to X)
-        # maybe it's better to have a separate function for this, so we can combine it with
+        # small total influence (i.e., if we remove weights, the activation still has some small
+        # nonzero value).
+        # Maybe it's better to have a separate function for this, so we can combine it with
         # selection algorithms (topk/zeroing)
         # res = [x for x in res if x.influence > 0.05]
         return res
@@ -690,11 +691,7 @@ def get_topk_maxinput_weights(
         idx_j = int(la.idx[-1])
         idx_k_arr = torch.argsort(torch.abs(la.inputs), descending=True)
         for idx_k in idx_k_arr:
-            idx_k = int(idx_k)
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
-
+            idx = la.get_full_weight_index(idx_k)
             weight_val = la.weights[idx_k]
             if weight_val != 0:
                 break
@@ -717,6 +714,7 @@ def get_topk_maxinput_weights_global(
     topk_weights = []
 
     topk_inputs = []
+    # some weights might be zero, so we need to take more inputs to be sure
     n_topk_inputs_to_take = max(2 * n_topk_weights, 20)
     for la_idx, la in enumerate(large_activations):
         la_topk_inputs = torch.argsort(torch.abs(la.inputs), descending=True)[
@@ -734,9 +732,7 @@ def get_topk_maxinput_weights_global(
 
         la = large_activations[la_idx]
         idx_k = int(inp_idx)
-        idx = (idx_k, la.idx[-1])
-        if la.weights_transposed:
-            idx = (la.idx[-1], idx_k)
+        idx = la.get_full_weight_index(idx_k)
         weight_val = la.weights[idx_k].detach().cpu()
         if weight_val == 0:
             continue
@@ -911,14 +907,28 @@ def get_activations_over_threshold(model, model_inputs, threshold=2.0):
     return activations_info
 
 
-def get_large_activation(name, activations, inputs, weights, biases, idx):
+# TODO?: move it to ModelWrapper
+def get_large_activation(name, la_hook_dict, idx, model_type=None):
+    activations = la_hook_dict["activations"][name]
+    inputs = la_hook_dict["inputs"][name]
+    weights = la_hook_dict["weights"][name]
+    biases = la_hook_dict["biases"][name]
+
     weights_transposed = not (weights.shape[0] == inputs.shape[-1])
     if weights.shape[0] == weights.shape[1]:
         log.info(
             f"WARNING: {name} weights are square, not sure whether they are transposed"
         )
         weights_transposed = True
+        if model_type == "gpt2":
+            weights_transposed = False
 
+    # here is how we get the indexes:
+    # massive_activation_ij = np.sum(input_row_i * weight_row_j)
+    # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
+    # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
+    # to find superweights, we need to find k=argmax(abs(input_row_i))
+    # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
     if weights_transposed:
         la_weights = weights[idx[-1], :].detach().cpu()
     else:
@@ -931,13 +941,7 @@ def get_large_activation(name, activations, inputs, weights, biases, idx):
     )
     la_value = activations[tuple(idx)].detach().cpu()
     idx = idx.detach().cpu()
-    la_bias = biases[idx[-1]].detach().cpu()
-    # massive_activation_ij = np.sum(input_row_i * weight_row_j)
-    # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
-    # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
-    # to find superweights, we need to find k=argmax(abs(input_row_i))
-    # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
-    # massive_weights_idxs[name] = out_max_idxs
+    la_bias = biases[idx[-1]].detach().cpu() if biases is not None else None
 
     # it's useful for checking correctness during implementation,
     # computed_la_value = la_weights.flatten() @ la_inputs.flatten()
@@ -953,7 +957,6 @@ def get_large_activation(name, activations, inputs, weights, biases, idx):
         inputs=la_inputs,
         value=la_value,
         weights_transposed=weights_transposed,
-        # full_weight_shape=weights.shape,
     )
     # log.info(f"created la: {res}")
     if np.any(np.array(la_weights) == 0):
@@ -968,6 +971,7 @@ def get_activations_info(
     model_inputs,
     get_activations_idxs_fn,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = True,
 ):
     # Register hooks on MLP (feed-forward) output layers
     maxabs_all_layers_activations = {}
@@ -979,10 +983,16 @@ def get_activations_info(
 
         return hook_fn
 
-    la_hook_activations = {}
-    la_hook_weights = {}
-    la_hook_inputs = {}
-    la_hook_biases = {}
+    # la_hook_activations = {}
+    # la_hook_weights = {}
+    # la_hook_inputs = {}
+    # la_hook_biases = {}
+    la_hook_dict = {
+        "activations": {},
+        "weights": {},
+        "inputs": {},
+        "biases": {},
+    }
 
     def get_large_activations_hook(name):
         def hook_fn(module, input, output):
@@ -994,18 +1004,18 @@ def get_activations_info(
             activations = output
             inputs = input[0]
 
-            la_hook_activations[name] = activations
-            la_hook_inputs[name] = inputs
+            la_hook_dict["activations"][name] = activations
+            la_hook_dict["inputs"][name] = inputs
 
             if hasattr(module, "weight"):
                 weights = module.weight
-                la_hook_weights[name] = weights
+                la_hook_dict["weights"][name] = weights
                 log.info(
                     f"{name} w shape: {weights.shape}; weights dtype: {weights.dtype}"
                 )
                 if hasattr(module, "bias"):
                     biases = module.bias
-                    la_hook_biases[name] = biases
+                    la_hook_dict["biases"][name] = biases
                 else:
                     biases = None
                 log.info(
@@ -1037,7 +1047,11 @@ def get_activations_info(
             # I'm not sure if it's possible to also compute large activations
             # inside of the attention mechanism without writing a lot of code,
             # so we work only with linear layers
-            if isinstance(sublayer, nn.Linear):
+            # log.info(f"============== sublayer: {sublayer}")
+            if isinstance(sublayer, nn.Linear) or isinstance(
+                sublayer, pytorch_utils.Conv1D
+            ):
+                # log.info(f"================ adding hook to layer: {sublayer_name}")
                 full_layer_name = f"{layer_name}.{sublayer_name}"
                 hooks.append(
                     sublayer.register_forward_hook(
@@ -1084,25 +1098,26 @@ def get_activations_info(
     # if LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION in la_layers_config.layer_type:
     #     raise NotImplementedError("MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION is not implemented")
     # else
-    for name, activations in la_hook_activations.items():
-        inputs = la_hook_inputs[name]
-        weights = la_hook_weights[name]
-        biases = la_hook_biases[name]
-        log.info(f"{name} activations shape: {activations.shape}")
-        activations_argmax = argmax_multidim(activations)
-        log.info(f"{name} activations_argmax: {activations_argmax}")
-        # log.info(f"inputs shape: {inputs.shape}")
-        # log.info(f"activations shape: {activations.shape}; activations_argmax shape: {activations_argmax.shape}")
-        if len(activations.shape) == 3:
-            token_argmax = activations_argmax[1]
-            activations = activations[:, token_argmax : token_argmax + 1, :]
-            inputs = inputs[:, token_argmax : token_argmax + 1, :]
-        elif len(activations.shape) == 2:
-            token_argmax = activations_argmax[0]
-            activations = activations[token_argmax : token_argmax + 1, :]
-            inputs = inputs[token_argmax : token_argmax + 1, :]
-        else:
-            raise ValueError(f"{name} activations shape: {activations.shape}")
+    for name, activations in la_hook_dict["activations"].items():
+        inputs = la_hook_dict["inputs"][name]
+        weights = la_hook_dict["weights"][name]
+        biases = la_hook_dict["biases"][name]
+        if process_maxtoken_only:
+            log.info(f"{name} activations shape: {activations.shape}")
+            activations_argmax = argmax_multidim(activations)
+            log.info(f"{name} activations_argmax: {activations_argmax}")
+            log.info(f"inputs shape: {inputs.shape}")
+            log.info(f"activations shape: {activations.shape}")
+            if len(activations.shape) == 3:
+                token_argmax = activations_argmax[1]
+                activations = activations[:, token_argmax : token_argmax + 1, :]
+                inputs = inputs[:, token_argmax : token_argmax + 1, :]
+            elif len(activations.shape) == 2:
+                token_argmax = activations_argmax[0]
+                activations = activations[token_argmax : token_argmax + 1, :]
+                inputs = inputs[token_argmax : token_argmax + 1, :]
+            else:
+                raise ValueError(f"{name} activations shape: {activations.shape}")
 
         log.info(f"{name} activations shape: {activations.shape}")
         log.info(f"{name} inputs shape: {inputs.shape}")
@@ -1114,8 +1129,7 @@ def get_activations_info(
         )
         log.info(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
         for idx in la_idxs:
-            # we take maximum along all input tokens
-            la = get_large_activation(name, activations, inputs, weights, biases, idx)
+            la = get_large_activation(name, la_hook_dict, idx, model_wrapper.model_type)
             large_activations.append(la)
 
     # activations_by_layers = []
@@ -1146,7 +1160,7 @@ def get_activations_info(
     )
     return ActivationInfo(
         large_activations=large_activations_sorted,
-        all_activations=la_hook_activations,
+        all_activations=la_hook_dict["activations"],
         maxabs_all_layers_activations=maxabs_all_layers_activations,
     )
 
@@ -1158,10 +1172,13 @@ def transform_weights(
     # Get the correct blocks based on model architecture
     # Handle different model wrapping cases
 
-    for weightinfo in weightinfo_arr:
-        # print("transforming weight: ", weightinfo)
-        # parts = weightinfo.layer_name.split(".")
+    max_n_logged_weights = 5
+    n_logged_weights = min(len(weightinfo_arr), max_n_logged_weights)
+    log.info(
+        f"weightinfo_arr (top {n_logged_weights}): {weightinfo_arr[:n_logged_weights]}"
+    )
 
+    for weightinfo in weightinfo_arr:
         layer = model_wrapper.get_layer_by_name(weightinfo.layer_name)
         log.debug(f"layer {weightinfo.layer_name}: {layer}")
         log.debug(
@@ -1175,7 +1192,7 @@ def transform_weights(
             # This condition holds only if we collected WeightInfos automatically
             # (they were not created manually) and the corresponding weights were not modified
             # after we collected WeightInfos
-            log.info(f"weightinfo: {weightinfo}")
+            # log.info(f"weightinfo: {weightinfo}")
             if weightinfo.type == "weight":
                 model_weight_value = layer.weight[weightinfo.idx]
             elif weightinfo.type == "bias":
@@ -1198,7 +1215,6 @@ def transform_weights(
 
 def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
     log.info(f"removing {len(weightinfo_arr)} weights from model")
-    log.info(f"weightinfo_arr: {weightinfo_arr}")
 
     def transform_fn(x):
         return 0
