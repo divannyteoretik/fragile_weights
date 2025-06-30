@@ -25,30 +25,25 @@ DUMP_DIR = "INFERENCE_DUMP"
 
 # TODO: use enum.Flag so we can combine multiple layer types
 # and handle MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION separately
-class LALayerType(enum.Enum):
-    MLP_DOWN_PROJ = enum.auto()
+class LALayerType(enum.Flag):
+    MLP_DOWN = enum.auto()
+    MLP_UP = enum.auto()
+    MLP_GATE = enum.auto()
 
-    MLP_UP_PROJ = enum.auto()
+    ATTN_OUT = enum.auto()
 
+    ATTN_V = enum.auto()
+    ATTN_K = enum.auto()
+    ATTN_Q = enum.auto()
+
+    # TODO:
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
     # from up and gate
-    MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION = enum.auto()
-
-    # find argmax(abs(up)) and argmax(abs(gate)) and remove the
-    # corresponding weights
-    MLP_UP_PROJ_AND_GATE_INDEPENDENT = enum.auto()
-
-    ATTN_OUT_PROJ = enum.auto()
-
-    ATTN_V_PROJ = enum.auto()
-    ATTN_K_PROJ = enum.auto()
-    ATTN_Q_PROJ = enum.auto()
-
-    ATTN_KQVO__MLP_UP_DOWN__INDEPENDENT = enum.auto()
+    # MLP_UP_AND_GATE_SAME_ACTIVATION = enum.auto()
 
     # find argmax(abs(norm(out))) and remove the corresponding weights
     # from out
-    ATTN_OUT_PROJ_VIA_NORM = enum.auto()
+    # ATTN_OUT_VIA_NORM = enum.auto()
 
 
 # skip - don't work with that layer
@@ -84,6 +79,9 @@ class ModelWrapper:
             "mlp_down": "fc2",
             "attn": "self_attn",
             "attn_out_proj": "out_proj",
+            "attn_v_proj": "v_proj",
+            "attn_k_proj": "k_proj",
+            "attn_q_proj": "q_proj",
             "attn_norm": "self_attn_layer_norm",
         },
         # smollm2, llama, mistral, gemma, qwen, olmo
@@ -161,8 +159,8 @@ class ModelWrapper:
             res["mlp_gate"] = None
         return res
 
-    def get_layer_by_name(self, layer_name: str):
-        layer = self.blocks
+    def get_layer_by_name(self, layer_name: str, base_block=None):
+        layer = self.blocks if base_block is None else base_block
         attrs = layer_name.split(".")
         for attr in attrs:
             if attr.isdigit():
@@ -170,13 +168,6 @@ class ModelWrapper:
             else:
                 layer = getattr(layer, attr)
         return layer
-
-
-# TODO: use get_layer_by_name instead?
-@dataclass
-class LayerAccess:
-    layer: str
-    sublayer: str
 
 
 @dataclass
@@ -211,109 +202,34 @@ class LALayersConfig:
         return blocks_to_hook
 
     def get_layers_to_hook(self, model_wrapper: ModelWrapper):
+        def get_layer_name(layer: str, sublayer: str) -> str:
+            if layer:
+                return f"{layer}.{sublayer}"
+            return sublayer
+
         m_attrs = model_wrapper.model_layer_attrs
-        layer_to_hook_arr = []
-        match self.layer_type:
-            case LALayerType.MLP_UP_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_up_proj"])
-                ]
-            case LALayerType.MLP_DOWN_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_down_proj"])
-                ]
-            case (
-                LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION
-                | LALayerType.MLP_UP_PROJ_AND_GATE_INDEPENDENT
-            ):
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_up_proj"]),
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_gate"]),
-                ]
-            case LALayerType.ATTN_OUT_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_out_proj"])
-                ]
-            case LALayerType.ATTN_V_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_v_proj"])
-                ]
-            case LALayerType.ATTN_K_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_k_proj"])
-                ]
-            case LALayerType.ATTN_Q_PROJ:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_q_proj"])
-                ]
-            case LALayerType.ATTN_KQVO__MLP_UP_DOWN__INDEPENDENT:
-                layer_to_hook_arr = [
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_up_proj"]),
-                    LayerAccess(m_attrs["mlp"], m_attrs["mlp_down_proj"]),
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_v_proj"]),
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_k_proj"]),
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_q_proj"]),
-                    LayerAccess(m_attrs["attn"], m_attrs["attn_out_proj"]),
-                ]
-            case _:  # TODO: handle ATTN_OUT_PROJ_VIA_NORM
-                raise ValueError(f"Unsupported layer type: {self.layer_type}")
-        return layer_to_hook_arr
+        res = []
+        if LALayerType.MLP_UP in self.layer_type:
+            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_up_proj"]))
+        if LALayerType.MLP_DOWN in self.layer_type:
+            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_down_proj"]))
+        if LALayerType.MLP_GATE in self.layer_type:
+            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_gate"]))
+        if LALayerType.ATTN_OUT in self.layer_type:
+            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_out_proj"]))
+        if LALayerType.ATTN_V in self.layer_type:
+            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_v_proj"]))
+        if LALayerType.ATTN_K in self.layer_type:
+            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_k_proj"]))
+        if LALayerType.ATTN_Q in self.layer_type:
+            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_q_proj"]))
+        # TODO: handle ATTN_OUT_VIA_NORM and MLP_UP_AND_GATE_SAME_ACTIVATION
+        return res
 
     def get_layers_to_transform(self, model_wrapper: ModelWrapper):
         res = self.get_layers_to_hook(model_wrapper)
         # TODO: remove norm layer if we work with ATTN_OUT_PROJ_VIA_NORM
         return res
-
-
-# examples:
-# inputs = [-2000, -40, 20, 0]
-# weights = [1,      1,  1, 1]
-# result: {0: 2000, 1:20}
-#
-# inputs = [-2000, -20, 20, 0, 0, 0, 0, 0]
-# weights = [1,      1,  1, 1, 0, 0, 0, 0]
-# result: {0: 2000} # the rest weights balance each other out
-def get_weights_influence(inputs, weights, rest_activation_threshold=0):
-    assert inputs.shape == weights.shape, (
-        f"inputs.shape: {inputs.shape}, weights.shape: {weights.shape}"
-    )
-    inputs = inputs.flatten()
-    weights = weights.flatten()
-    weights_influence = {}
-    out_summands = inputs.flatten() * weights.flatten()
-    out = torch.sum(out_summands)
-    if out < 0:
-        out_summands = -out_summands
-    out_summands_idxs = torch.argsort(out_summands)
-    out_summands_sorted = out_summands[out_summands_idxs]
-    # print("out_summands_sorted: ", out_summands_sorted[-10:])
-
-    cur_out_sum = 0
-    for i, summand in enumerate(out_summands_sorted):
-        if cur_out_sum + summand > 0:
-            if cur_out_sum < 0:
-                weights_influence[out_summands_idxs[i]] = cur_out_sum + summand
-            else:
-                weights_influence[out_summands_idxs[i]] = summand
-        # TODO: make this algorithm more flexible: instead of acquiring influences until
-        # we cut activation to almost zero, we can compute weights/influences necessary to
-        # cut activation to some threshold
-        # if cur_out_sum + summand - rest_activation_threshold > 0:
-        #     if cur_out_sum - rest_activation_threshold < 0:
-        #         influence = out_summands_sorted[i] + cur_out_sum - rest_activation_threshold
-        #         should_break = True
-        #     else:
-        #         influence = out_summands_sorted[i]
-        #     weights_influence[out_summands_idxs[i]] = influence
-        #     if should_break:
-        #         break
-        cur_out_sum += summand
-    weights_influence = dict(
-        sorted(weights_influence.items(), key=lambda x: x[1], reverse=True)
-    )
-
-    weights_influence = {int(k): float(v) for k, v in weights_influence.items()}
-    return weights_influence
 
 
 @dataclass
@@ -322,6 +238,7 @@ class SingleLargeActivationInfo:
     idx: list[int]
     value: float
     weights: torch.Tensor | None = None
+    bias: torch.Tensor | None = None
     inputs: torch.Tensor | None = None
     weights_transposed: bool = True  # false for gpt2
     full_weight_shape: tuple[int, int] | None = None
@@ -331,6 +248,103 @@ class SingleLargeActivationInfo:
 
     def __repr__(self):
         return self.__str__()
+
+    def get_full_weight_index(self, idx_k):
+        idx_k = int(idx_k)
+        idx_j = int(self.idx[-1])
+        idx = (idx_k, idx_j)
+        if self.weights_transposed:
+            idx = (idx_j, idx_k)
+        return idx
+
+    def get_bias_index(self):
+        return self.idx[-1]
+
+    # examples:
+    # inputs = [-2000, -40, 20, 0]
+    # weights = [1,      1,  1, 1]
+    # result: {0: 2000, 1:20}
+    #
+    # inputs = [-2000, -20, 20, 0, 0, 0, 0, 0]
+    # weights = [1,      1,  1, 1, 0, 0, 0, 0]
+    # result: {0: 2000} # the rest weights balance each other out
+    def get_weights_by_influence(self):
+        inputs = self.inputs
+        weights = self.weights
+        bias = self.bias if self.bias is not None else 0
+        assert inputs.shape == weights.shape, (
+            f"inputs.shape: {inputs.shape}, weights.shape: {weights.shape}"
+        )
+        inputs = inputs.flatten()
+        weights = weights.flatten()
+        weights_influence = {}
+        out_summands = inputs.flatten() * weights.flatten()
+
+        out = torch.sum(out_summands)
+        out_with_bias = out + bias
+        assert np.abs(out_with_bias - self.value) < 1e-2, (
+            f"la: {self}; out: {out}; bias: {bias}; out_with_bias: {out_with_bias}"
+        )
+        log.info(
+            f"la: {self.value}; out: {out}; bias: {bias}; out_with_bias: {out_with_bias}"
+        )
+
+        # if bias is 0 we don't care about it
+        bias_has_same_sign_as_output = (out_with_bias < 0 and bias < 0) or (
+            out_with_bias > 0 and bias > 0
+        )
+        log.info(f"bias has same sign as output: {bias_has_same_sign_as_output}")
+        if out_with_bias < 0:
+            out_summands = -out_summands
+            # if not bias_has_same_sign_as_output:
+            #     bias = -bias
+
+        out_summands_idxs = torch.argsort(out_summands)
+        out_summands_sorted = out_summands[out_summands_idxs]
+        # print("out_summands_sorted: ", out_summands_sorted[-10:])
+
+        if True or (bias and bias_has_same_sign_as_output) or not bias:
+            cur_out_sum = 0
+            for i, summand in enumerate(out_summands_sorted):
+                if cur_out_sum + summand > 0:
+                    if cur_out_sum < 0:
+                        weights_influence[out_summands_idxs[i]] = cur_out_sum + summand
+                    else:
+                        weights_influence[out_summands_idxs[i]] = summand
+                cur_out_sum += summand
+
+        weights_influence = {int(k): float(v) for k, v in weights_influence.items()}
+        res = []
+        for k, influence in weights_influence.items():
+            idx = self.get_full_weight_index(k)
+            weight_info = WeightInfo(
+                layer_name=self.layer_name,
+                type="weight",
+                idx=idx,
+                activation_value=float(self.value),
+                weight_value=self.weights[k].detach().cpu(),
+                influence=float(influence),
+            )
+            res.append(weight_info)
+
+        if self.bias and bias_has_same_sign_as_output:
+            bias_info = WeightInfo(
+                layer_name=self.layer_name,
+                type="bias",
+                idx=self.get_bias_index(),
+                activation_value=float(self.value),
+                weight_value=self.bias,
+                influence=abs(float(self.bias)),
+            )
+            res.append(bias_info)
+
+        res.sort(key=lambda x: x.influence, reverse=True)
+        # TODO: add filtering out weights with small influences, or leaving some
+        # small total influence (i.e., if we remove weights, we still have some value up to X)
+        # maybe it's better to have a separate function for this, so we can combine it with
+        # selection algorithms (topk/zeroing)
+        # res = [x for x in res if x.influence > 0.05]
+        return res
 
 
 @dataclass
@@ -347,7 +361,8 @@ class ActivationInfo:
 @dataclass
 class WeightInfo:
     layer_name: str
-    idx: tuple[int, int]
+    type: str  # 'weight' or 'bias'
+    idx: tuple[int, int] | int
     activation_value: torch.Tensor
     weight_value: torch.Tensor
     influence: float | None = None
@@ -672,7 +687,7 @@ def get_topk_maxinput_weights(
         # for each large activation, we go over weight row/column and find
         # the first non-zero weight because we might already removed weight
         # with the maximum input
-        idx_j = la.idx[-1]
+        idx_j = int(la.idx[-1])
         idx_k_arr = torch.argsort(torch.abs(la.inputs), descending=True)
         for idx_k in idx_k_arr:
             idx_k = int(idx_k)
@@ -742,23 +757,7 @@ def get_topk_maxinput_weights_global(
 def get_zeroing_weights_global(large_activations: list[SingleLargeActivationInfo]):
     all_influential_weights = []
     for la in large_activations:
-        influence = get_weights_influence(la.inputs, la.weights)
-        for k, v in influence.items():
-            idx_j = la.idx[-1]
-            idx_k = int(k)
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
-            weight_info = WeightInfo(
-                layer_name=la.layer_name,
-                idx=idx,
-                activation_value=float(la.value),
-                weight_value=la.weights[idx_k].detach().cpu(),
-                influence=float(v),
-                # full_weight_shape=la.full_weight_shape,
-            )
-            all_influential_weights.append(weight_info)
-
+        all_influential_weights.extend(la.get_weights_by_influence())
     all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
     return all_influential_weights
 
@@ -768,27 +767,9 @@ def get_topk_influential_weights_global(
 ):
     all_influential_weights = []
     for la in large_activations:
-        influence = get_weights_influence(la.inputs, la.weights)
-        for k, v in influence.items():
-            idx_j = la.idx[-1]
-            idx_k = int(k)
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
-            weight_info = WeightInfo(
-                layer_name=la.layer_name,
-                idx=idx,
-                activation_value=float(la.value),
-                weight_value=la.weights[idx_k].detach().cpu(),
-                influence=float(v),
-                # full_weight_shape=la.full_weight_shape,
-            )
-            log.debug(f"weight_info: {weight_info}")
-            all_influential_weights.append(weight_info)
-
+        all_influential_weights.extend(la.get_weights_by_influence())
     all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
-    topk_influential_weights = all_influential_weights[:n_topk_weights]
-    return topk_influential_weights
+    return all_influential_weights[:n_topk_weights]
 
 
 def get_topk_influential_weights(
@@ -797,32 +778,12 @@ def get_topk_influential_weights(
     topk_influential_weights = []
     # print("large_activations: ", large_activations)
     for la in large_activations:
-        # print("la: ", la)
-        # print("la.inputs: ", len(la.inputs))
-        # print("la.weights: ", len(la.weights))
-        influence = get_weights_influence(la.inputs, la.weights)
-        # print("influence: ", influence)
+        influential_weights = la.get_weights_by_influence()
 
-        for k, v in influence.items():
-            idx_j = la.idx[-1]
-            idx_k = int(k)
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
-
-            weight_info = WeightInfo(
-                layer_name=la.layer_name,
-                idx=idx,
-                activation_value=float(la.value),
-                weight_value=la.weights[idx_k].detach().cpu(),
-                influence=float(v),
-                # full_weight_shape=la.full_weight_shape,
-            )
-            log.debug(f"weight_info: {weight_info}")
+        for weight_info in influential_weights:
             topk_influential_weights.append(weight_info)
             if len(topk_influential_weights) >= n_topk_weights:
                 break
-
         if len(topk_influential_weights) >= n_topk_weights:
             break
 
@@ -830,36 +791,6 @@ def get_topk_influential_weights(
 
     topk_influential_weights.sort(key=lambda x: x.influence, reverse=True)
     return topk_influential_weights
-
-
-def get_influential_weights(
-    large_activations,
-    rest_activation_threshold=0,
-):
-    all_influential_weights = []
-    for la in large_activations:
-        influence = get_weights_influence(
-            la.inputs, la.weights, rest_activation_threshold
-        )
-
-        for k, v in influence.items():
-            idx_j = la.idx[-1]
-            idx_k = int(k)
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
-            weight_info = WeightInfo(
-                layer_name=la.layer_name,
-                idx=idx,
-                activation_value=float(la.value),
-                weight_value=la.weights[idx_k].detach().cpu(),
-                influence=float(v),
-                # full_weight_shape=la.full_weight_shape,
-            )
-            all_influential_weights.append(weight_info)
-
-    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
-    return all_influential_weights
 
 
 # massive weights is the whole weight row,
@@ -947,10 +878,15 @@ def get_topk_activations(
     activations_info = get_activations_info(
         model, model_inputs, get_activations_idxs_fn, la_layers_config
     )
-
+    size_before_filtering = len(activations_info.large_activations)
     activations_info.large_activations = filter_repeating_activations(
         activations_info.large_activations
     )
+    size_after_filtering = len(activations_info.large_activations)
+    log.info(
+        f"size_before_filtering: {size_before_filtering}, size_after_filtering: {size_after_filtering}"
+    )
+
     # log.info(f"large activations sorted?: {sorted(activations_info.large_activations, key=lambda x: x.value, reverse=True)}")
 
     activations_info.large_activations = activations_info.large_activations[:n_topk]
@@ -975,16 +911,27 @@ def get_activations_over_threshold(model, model_inputs, threshold=2.0):
     return activations_info
 
 
-def get_large_activation(name, activations, inputs, weights, idx):
+def get_large_activation(name, activations, inputs, weights, biases, idx):
     weights_transposed = not (weights.shape[0] == inputs.shape[-1])
+    if weights.shape[0] == weights.shape[1]:
+        log.info(
+            f"WARNING: {name} weights are square, not sure whether they are transposed"
+        )
+        weights_transposed = True
+
     if weights_transposed:
         la_weights = weights[idx[-1], :].detach().cpu()
     else:
         la_weights = weights[:, idx[-1]].detach().cpu()
 
     la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
+
+    assert la_inputs.flatten().shape[0] == la_weights.flatten().shape[0], (
+        f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
+    )
     la_value = activations[tuple(idx)].detach().cpu()
     idx = idx.detach().cpu()
+    la_bias = biases[idx[-1]].detach().cpu()
     # massive_activation_ij = np.sum(input_row_i * weight_row_j)
     # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
     # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
@@ -993,23 +940,16 @@ def get_large_activation(name, activations, inputs, weights, idx):
     # massive_weights_idxs[name] = out_max_idxs
 
     # it's useful for checking correctness during implementation,
-    # but it breaks on fp16
-    # if weights_transposed:
-    #     out_computed = inputs @ weights.T
-    # else:
-    #     out_computed = inputs @ weights
-    # max_diff_with_computed = torch.abs(
-    #     out_computed.flatten() - activations.flatten()
-    # ).max()
-    # computed_la_value = cur_weights.flatten() @ cur_inputs.flatten()
-    # diff = torch.abs(la_value - computed_la_value)
-    # assert_info = f"activation: {la_value}, computed activation: {computed_la_value}, diff: {diff}, max_diff_with_computed: {max_diff_with_computed}"
-    # assert diff < max_diff_with_computed + 1e-2, assert_info
+    # computed_la_value = la_weights.flatten() @ la_inputs.flatten()
+    # if la_bias:
+    #     computed_la_value += la_bias
+    # assert np.abs(la_value - computed_la_value) < 1e-2, f"la value: {la_value}; computed la value: {computed_la_value}; layer: {name}; idx: {idx}; bias: {la_bias}"
 
     res = SingleLargeActivationInfo(
         layer_name=name,
         idx=idx,
         weights=la_weights,
+        bias=la_bias,
         inputs=la_inputs,
         value=la_value,
         weights_transposed=weights_transposed,
@@ -1042,6 +982,7 @@ def get_activations_info(
     la_hook_activations = {}
     la_hook_weights = {}
     la_hook_inputs = {}
+    la_hook_biases = {}
 
     def get_large_activations_hook(name):
         def hook_fn(module, input, output):
@@ -1059,16 +1000,24 @@ def get_activations_info(
             if hasattr(module, "weight"):
                 weights = module.weight
                 la_hook_weights[name] = weights
-                log.debug(
-                    f"weights shape: {weights.shape}; weights dtype: {weights.dtype}"
+                log.info(
+                    f"{name} w shape: {weights.shape}; weights dtype: {weights.dtype}"
+                )
+                if hasattr(module, "bias"):
+                    biases = module.bias
+                    la_hook_biases[name] = biases
+                else:
+                    biases = None
+                log.info(
+                    f"{name} biases shape: {biases.shape if biases is not None else None}"
                 )
 
             # np.save(f"{DUMP_DIR}/activations_{name}.npy", activations.cpu().numpy())
             # np.save(f"{DUMP_DIR}/weights_{name}.npy", weights.cpu().numpy())
             # np.save(f"{DUMP_DIR}/inputs_{name}.npy", inputs.cpu().numpy())
-            log.debug(f"inputs shape: {inputs.shape}; inputs dtype: {inputs.dtype}")
-            log.debug(
-                f"output shape: {activations.shape}; output dtype: {activations.dtype}"
+            log.info(f"{name} inp shape: {inputs.shape}; inputs dtype: {inputs.dtype}")
+            log.info(
+                f"{name} out shape: {activations.shape}; output dtype: {activations.dtype}"
             )
 
         return hook_fn
@@ -1101,23 +1050,26 @@ def get_activations_info(
 
         layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
         log.info(f"layer_to_hook_arr: {layer_to_hook_arr}")
+        layer_to_hook_arr = [l for l in layer_to_hook_arr if l is not None]
+        log.info(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
 
         for layer_to_hook in layer_to_hook_arr:
-            hook_layer_name = layer_name
-            if layer_to_hook.layer:
-                hook_layer_name = f"{layer_name}.{layer_to_hook.layer}"
-            layer = getattr(block, layer_to_hook.layer)
+            # hook_layer_name = layer_name
+            # if layer_to_hook.layer:
+            #     hook_layer_name = f"{layer_name}.{layer_to_hook.layer}"
+            # layer = getattr(block, layer_to_hook.layer)
+            layer = model_wrapper.get_layer_by_name(layer_to_hook, block)
+            full_layer_name = f"{i}.{layer_to_hook}"
+            # if not layer_to_hook.sublayer:
+            #     raise ValueError(f"sublayer is not set")
 
-            if not layer_to_hook.sublayer:
-                raise ValueError(f"sublayer is not set")
-
-            hook_layer_name = f"{hook_layer_name}.{layer_to_hook.sublayer}"
-            layer = getattr(layer, layer_to_hook.sublayer)
+            # hook_layer_name = f"{hook_layer_name}.{layer_to_hook.sublayer}"
+            # layer = getattr(layer, layer_to_hook.sublayer)
             if layer.weight.is_meta:
-                log.info(f"META TENSOR DETECTED: {hook_layer_name}")
+                log.info(f"META TENSOR DETECTED: {full_layer_name}")
             log.info(f"layer: {layer}")
             hooks.append(
-                layer.register_forward_hook(get_large_activations_hook(hook_layer_name))
+                layer.register_forward_hook(get_large_activations_hook(full_layer_name))
             )
     log.info(f"inferencing with inputs: {model_inputs}")
 
@@ -1129,43 +1081,42 @@ def get_activations_info(
         _ = model_wrapper.model(**model_inputs)
 
     large_activations: list[SingleLargeActivationInfo] = []
-    match la_layers_config.layer_type:
-        case (
-            LALayerType.MLP_DOWN_PROJ
-            | LALayerType.MLP_UP_PROJ
-            | LALayerType.MLP_UP_PROJ_AND_GATE_INDEPENDENT
-            | LALayerType.ATTN_OUT_PROJ
-            | LALayerType.ATTN_V_PROJ
-            | LALayerType.ATTN_K_PROJ
-            | LALayerType.ATTN_Q_PROJ
-            | LALayerType.ATTN_KQVO__MLP_UP_DOWN__INDEPENDENT
-        ):
-            for name, activations in la_hook_activations.items():
-                inputs = la_hook_inputs[name]
-                weights = la_hook_weights[name]
-                log.info(f"activations shape: {activations.shape}")
-                activations_argmax = argmax_multidim(activations)
-                log.info(f"activations_argmax: {activations_argmax}")
-                # log.info(f"inputs shape: {inputs.shape}")
-                # log.info(f"activations shape: {activations.shape}; activations_argmax shape: {activations_argmax.shape}")
-                token_argmax = activations_argmax[1]
-                activations = activations[:, token_argmax : token_argmax + 1, :]
-                inputs = inputs[:, token_argmax : token_argmax + 1, :]
+    # if LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION in la_layers_config.layer_type:
+    #     raise NotImplementedError("MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION is not implemented")
+    # else
+    for name, activations in la_hook_activations.items():
+        inputs = la_hook_inputs[name]
+        weights = la_hook_weights[name]
+        biases = la_hook_biases[name]
+        log.info(f"{name} activations shape: {activations.shape}")
+        activations_argmax = argmax_multidim(activations)
+        log.info(f"{name} activations_argmax: {activations_argmax}")
+        # log.info(f"inputs shape: {inputs.shape}")
+        # log.info(f"activations shape: {activations.shape}; activations_argmax shape: {activations_argmax.shape}")
+        if len(activations.shape) == 3:
+            token_argmax = activations_argmax[1]
+            activations = activations[:, token_argmax : token_argmax + 1, :]
+            inputs = inputs[:, token_argmax : token_argmax + 1, :]
+        elif len(activations.shape) == 2:
+            token_argmax = activations_argmax[0]
+            activations = activations[token_argmax : token_argmax + 1, :]
+            inputs = inputs[token_argmax : token_argmax + 1, :]
+        else:
+            raise ValueError(f"{name} activations shape: {activations.shape}")
 
-                log.info(f"activations shape: {activations.shape}")
-                log.info(f"inputs shape: {inputs.shape}")
+        log.info(f"{name} activations shape: {activations.shape}")
+        log.info(f"{name} inputs shape: {inputs.shape}")
+        log.info(f"{name} biases shape: {biases.shape if biases is not None else None}")
 
-                la_idxs_onedim = get_activations_idxs_fn(activations)
-                la_idxs = torch.stack(
-                    torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
-                )
-                log.info(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
-                for idx in la_idxs:
-                    # we take maximum along all input tokens
-                    la = get_large_activation(name, activations, inputs, weights, idx)
-                    large_activations.append(la)
-        case LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION:
-            pass
+        la_idxs_onedim = get_activations_idxs_fn(activations)
+        la_idxs = torch.stack(
+            torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
+        )
+        log.info(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
+        for idx in la_idxs:
+            # we take maximum along all input tokens
+            la = get_large_activation(name, activations, inputs, weights, biases, idx)
+            large_activations.append(la)
 
     # activations_by_layers = []
     # for name, activations in la_hook_activations_vals.items():
@@ -1221,13 +1172,25 @@ def transform_weights(
             # WARNING: if you implement something new,
             # check that the model weight and passed weight values are the same
             # before transformation is applied
-            # This condition will hold only if we collected WeightInfos automatically
+            # This condition holds only if we collected WeightInfos automatically
             # (they were not created manually) and the corresponding weights were not modified
-            # after we collected WeihtInfos
-            log.debug(f"model weight value: {layer.weight[weightinfo.idx]}")
+            # after we collected WeightInfos
+            log.info(f"weightinfo: {weightinfo}")
+            if weightinfo.type == "weight":
+                model_weight_value = layer.weight[weightinfo.idx]
+            elif weightinfo.type == "bias":
+                model_weight_value = layer.bias[weightinfo.idx]
+            else:
+                raise ValueError(f"Unknown weight type: {weightinfo.type}")
+
+            log.debug(f"model weight value: {model_weight_value}")
             log.debug(f"weight value:       {weightinfo.weight_value}")
             log.debug(f"f(weight value):    {transform_fn(weightinfo.weight_value)}")
-            layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+
+            if weightinfo.type == "weight":
+                layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+            elif weightinfo.type == "bias":
+                layer.bias[weightinfo.idx] = transform_fn(weightinfo.weight_value)
 
     # should I return it? I modify the model in place anyway
     return model_wrapper
@@ -1235,6 +1198,7 @@ def transform_weights(
 
 def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
     log.info(f"removing {len(weightinfo_arr)} weights from model")
+    log.info(f"weightinfo_arr: {weightinfo_arr}")
 
     def transform_fn(x):
         return 0

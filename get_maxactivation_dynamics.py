@@ -32,7 +32,7 @@ from util import get_collate_fn_codeparrot, compute_perplexity
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
 N_SAMPLES = 10
-N_ITERATIONS = 10
+N_ITERATIONS = 100
 CPU_ONLY = False
 
 MODEL_LIST = [
@@ -40,7 +40,7 @@ MODEL_LIST = [
     # "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
     # "facebook/opt-125m",
-    # "facebook/opt-1.3b",
+    "facebook/opt-1.3b",
     # "gpt2",
     # "Qwen/Qwen3-1.7B",
     # "allenai/OLMo-1B-0724-hf",
@@ -51,7 +51,7 @@ MODEL_LIST = [
     # "mistralai/Mistral-7B-v0.1",
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
-    "google/gemma-3-1b-it",
+    # "google/gemma-3-1b-it",
     # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
@@ -128,8 +128,8 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
     device = next(model.parameters()).device
 
     bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
-    input_tokens = [bos_or_eos_or_0] + [*range(20)]
-    # input_tokens = [bos_or_eos_or_0]
+    # input_tokens = [bos_or_eos_or_0] + [*range(20)]
+    input_tokens = [bos_or_eos_or_0]
 
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
@@ -239,9 +239,14 @@ if __name__ == "__main__":
 
     layer_selection_all_layers = None
 
-    # layer_type = LALayerType.MLP_DOWN_PROJ
-    layer_type = LALayerType.ATTN_OUT_PROJ
-    # layer_type = LALayerType.ATTN_V_PROJ
+    # layer_type = LALayerType.MLP_DOWN
+    layer_type = (
+        LALayerType.ATTN_OUT
+        | LALayerType.MLP_UP
+        | LALayerType.MLP_DOWN
+        | LALayerType.MLP_GATE
+    )
+    # layer_type = LALayerType.ATTN_V
     # layer_type = LALayerType.ATTN_KQVO_MLP_UP_DOWN_INDEPENDENT
 
     la_layers_selection_dict = {
