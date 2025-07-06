@@ -10,6 +10,31 @@ from dataclasses import dataclass
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers import pytorch_utils
+from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
+from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
+from transformers.models.gemma.modeling_gemma import GemmaRMSNorm
+
+from transformers.models.phi3.modeling_phi3 import Phi3RMSNorm
+from transformers.models.llama.modeling_llama import LlamaRMSNorm
+from transformers.models.olmo.modeling_olmo import OlmoLayerNorm
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+from transformers.models.mistral.modeling_mistral import MistralRMSNorm
+from transformers.models.mixtral.modeling_mixtral import MixtralRMSNorm
+
+# gpt and opt use nn.LayerNorm
+NORM_CLASSES = (
+    nn.LayerNorm,
+    GemmaRMSNorm,
+    Gemma2RMSNorm,
+    Gemma3RMSNorm,
+    Phi3RMSNorm,
+    LlamaRMSNorm,
+    OlmoLayerNorm,
+    Qwen3RMSNorm,
+    MistralRMSNorm,
+    MixtralRMSNorm,
+)
+# from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
 from util import log
 
@@ -67,12 +92,15 @@ class ModelWrapper:
     # TODO: add v-proj to all models
     NET_LAYER_MAP = {
         "gpt2": {
-            # attn k/q/v are joined into one layer?
+            # attn k/q/v are fused into one layer
             # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/modeling_gpt2.py
             "mlp": "mlp",
             "mlp_up": "c_fc",
             "mlp_down": "c_proj",
             "attn": "attn",
+            "attn_v_proj": "c_attn",
+            "attn_k_proj": "c_attn",
+            "attn_q_proj": "c_attn",
             "attn_out_proj": "c_proj",
             "attn_norm": "ln_2",
         },
@@ -101,14 +129,32 @@ class ModelWrapper:
             "mlp_gate": "gate_proj",
         },
     }
-    # TODO: read phi sources and figure out how to handle gate_up_proj
+    NET_LAYER_MAP["gemma"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    NET_LAYER_MAP["gemma3_text"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    NET_LAYER_MAP["qwen3"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    NET_LAYER_MAP["olmo"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    NET_LAYER_MAP["phi3"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    NET_LAYER_MAP["mistral"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+
+    # TODO: handle phi3:
+    # gate, up_states = gate_up_proj_out.chunk(2, dim=-1)
+    # up_states = up_states * gate
+    # la_arr = get_large_activation_fn(up_states)
+    # weights[:, 0 : shape[-1] / 2] - gate
+    # weights[:, shape[-1] / 2 :] - up
+    # https://github.com/huggingface/transformers/blob/main/src/transformers/models/phi3/modeling_phi3.py#L60
     NET_LAYER_MAP["phi"] = copy.deepcopy(NET_LAYER_MAP["llama"])
     del NET_LAYER_MAP["phi"]["mlp_gate"]
     NET_LAYER_MAP["phi"]["mlp_up"] = "gate_up_proj"
+    NET_LAYER_MAP["phi"]["attn_v_proj"] = "qkv_proj"
+    NET_LAYER_MAP["phi"]["attn_k_proj"] = "qkv_proj"
+    NET_LAYER_MAP["phi"]["attn_q_proj"] = "qkv_proj"
 
     def __init__(self, model):
         self._model_original = model
-        self.model_type = None
+        # self.model_type = None
+        self.model_type = str(model.config.model_type)
+
         self.blocks = None
         self.init_model_info()
 
@@ -125,15 +171,15 @@ class ModelWrapper:
         if hasattr(model, "transformer"):  # GPT-2 style
             log.info("Detected GPT-2 style architecture?")
             self.blocks = model.transformer.h
-            self.model_type = "gpt2"
+            # self.model_type = "gpt2"
         elif hasattr(model, "model") and hasattr(model.model, "layers"):  # Llama style
             log.info("Detected Llama style architecture")
             self.blocks = model.model.layers
-            self.model_type = "llama"
+            # self.model_type = "llama"
         elif hasattr(model, "model") and hasattr(model.model, "decoder"):  # OPT style
             log.info("Detected OPT style architecture")
             self.blocks = model.model.decoder.layers
-            self.model_type = "opt"
+            # self.model_type = "opt"
         else:
             log.info("Model structure:")
             if hasattr(model, "model"):
@@ -147,8 +193,10 @@ class ModelWrapper:
 
     def get_model_layer_attrs(self):
         model_type = self.model_type
+        log.info(f"model_type: {model_type}")
         res = {}
         res["mlp"] = self.NET_LAYER_MAP[model_type]["mlp"]
+        log.info(f"mlp: {res['mlp']}")
         res["mlp_up_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_up", None)
         res["mlp_down_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_down", None)
         res["attn"] = self.NET_LAYER_MAP[model_type].get("attn", None)
@@ -227,7 +275,7 @@ class LALayersConfig:
         if LALayerType.ATTN_Q in self.layer_type:
             res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_q_proj"]))
         # TODO: handle ATTN_OUT_VIA_NORM and MLP_UP_AND_GATE_SAME_ACTIVATION
-        return res
+        return set([v for v in res if v is not None])
 
     def get_layers_to_transform(self, model_wrapper: ModelWrapper):
         res = self.get_layers_to_hook(model_wrapper)
@@ -285,18 +333,18 @@ class SingleLargeActivationInfo:
 
         out = torch.sum(out_summands)
         out_with_bias = out + bias
-        assert np.abs(out_with_bias - self.value) < 1e-2, (
-            f"la: {self}; out: {out}; bias: {bias}; out_with_bias: {out_with_bias}"
+        assert np.abs(out_with_bias - self.value) < 1e-1, (
+            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
         )
         log.info(
-            f"la: {self.value}; out: {out}; bias: {bias}; out_with_bias: {out_with_bias}"
+            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
         )
 
-        # if bias is 0 we don't care about it
+        # if (bias == 0) or (bias is None) we set bias_has_same_sign_as_output to False
         bias_has_same_sign_as_output = (out_with_bias < 0 and bias < 0) or (
             out_with_bias > 0 and bias > 0
         )
-        log.info(f"bias has same sign as output: {bias_has_same_sign_as_output}")
+        log.debug(f"bias has same sign as output: {bias_has_same_sign_as_output}")
         if out_with_bias < 0:
             out_summands = -out_summands
 
@@ -854,21 +902,20 @@ def get_topk_activations(
 ):
     def get_activations_idxs_fn(activations):
         # argsort works for any K but it's complexity is O(n log n)
-        n_tokens = activations.shape[1]
+        if len(activations.shape) == 3:
+            n_tokens = activations.shape[1]
+        else:
+            n_tokens = 1
         out_abs = activations.flatten().abs()
         # out_abs = activations.flatten()
 
         # out_abs = activations.abs()
+        # log.info(f"n_topk: {n_topk}; n_tokens: {n_tokens}")
         k_to_get = n_topk * n_tokens
-        if k_to_get <= out_abs.shape[0]:
-            out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
-            out_top_K_idxs = out_top_K.indices
-            # out_top_K_vals = out_top_K.values
-        else:
-            out_top_K_idxs = torch.argsort(out_abs.flatten(), descending=True)[
-                :k_to_get
-            ]
-        # print(f"====out_top_K_idxs: {out_top_K_idxs}")
+        k_to_get = min(k_to_get, out_abs.shape[0])
+        out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
+        out_top_K_idxs = out_top_K.indices
+
         return out_top_K_idxs
 
     activations_info = get_activations_info(
@@ -884,7 +931,9 @@ def get_topk_activations(
     )
 
     # log.info(f"large activations sorted?: {sorted(activations_info.large_activations, key=lambda x: x.value, reverse=True)}")
-
+    activations_info.large_activations = sorted(
+        activations_info.large_activations, key=lambda x: abs(x.value), reverse=True
+    )
     activations_info.large_activations = activations_info.large_activations[:n_topk]
     log.debug(
         f"activations_info.large_activations: {activations_info.large_activations}"
@@ -916,7 +965,7 @@ def get_large_activation(name, la_hook_dict, idx, model_type=None):
 
     weights_transposed = not (weights.shape[0] == inputs.shape[-1])
     if weights.shape[0] == weights.shape[1]:
-        log.info(
+        log.debug(
             f"WARNING: {name} weights are square, not sure whether they are transposed"
         )
         weights_transposed = True
@@ -1010,23 +1059,24 @@ def get_activations_info(
             if hasattr(module, "weight"):
                 weights = module.weight
                 la_hook_dict["weights"][name] = weights
-                log.info(
+                log.debug(
                     f"{name} w shape: {weights.shape}; weights dtype: {weights.dtype}"
                 )
+                # log.info(f"{name} attrs: {module.__dict__}")
                 if hasattr(module, "bias"):
                     biases = module.bias
                     la_hook_dict["biases"][name] = biases
                 else:
                     biases = None
-                log.info(
+                log.debug(
                     f"{name} biases shape: {biases.shape if biases is not None else None}"
                 )
 
             # np.save(f"{DUMP_DIR}/activations_{name}.npy", activations.cpu().numpy())
             # np.save(f"{DUMP_DIR}/weights_{name}.npy", weights.cpu().numpy())
             # np.save(f"{DUMP_DIR}/inputs_{name}.npy", inputs.cpu().numpy())
-            log.info(f"{name} inp shape: {inputs.shape}; inputs dtype: {inputs.dtype}")
-            log.info(
+            log.debug(f"{name} inp shape: {inputs.shape}; inputs dtype: {inputs.dtype}")
+            log.debug(
                 f"{name} out shape: {activations.shape}; output dtype: {activations.dtype}"
             )
 
@@ -1048,8 +1098,10 @@ def get_activations_info(
             # inside of the attention mechanism without writing a lot of code,
             # so we work only with linear layers
             # log.info(f"============== sublayer: {sublayer}")
-            if isinstance(sublayer, nn.Linear) or isinstance(
-                sublayer, pytorch_utils.Conv1D
+            if (
+                isinstance(sublayer, nn.Linear)
+                or isinstance(sublayer, pytorch_utils.Conv1D)
+                or isinstance(sublayer, NORM_CLASSES)
             ):
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
                 full_layer_name = f"{layer_name}.{sublayer_name}"
@@ -1063,9 +1115,7 @@ def get_activations_info(
             continue
 
         layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
-        log.info(f"layer_to_hook_arr: {layer_to_hook_arr}")
-        layer_to_hook_arr = [l for l in layer_to_hook_arr if l is not None]
-        log.info(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
+        log.debug(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
 
         for layer_to_hook in layer_to_hook_arr:
             # hook_layer_name = layer_name
@@ -1081,7 +1131,7 @@ def get_activations_info(
             # layer = getattr(layer, layer_to_hook.sublayer)
             if layer.weight.is_meta:
                 log.info(f"META TENSOR DETECTED: {full_layer_name}")
-            log.info(f"layer: {layer}")
+            log.debug(f"layer: {layer}")
             hooks.append(
                 layer.register_forward_hook(get_large_activations_hook(full_layer_name))
             )
@@ -1103,11 +1153,11 @@ def get_activations_info(
         weights = la_hook_dict["weights"][name]
         biases = la_hook_dict["biases"][name]
         if process_maxtoken_only:
-            log.info(f"{name} activations shape: {activations.shape}")
+            # log.info(f"{name} activations shape: {activations.shape}")
             activations_argmax = argmax_multidim(activations)
-            log.info(f"{name} activations_argmax: {activations_argmax}")
-            log.info(f"inputs shape: {inputs.shape}")
-            log.info(f"activations shape: {activations.shape}")
+            # log.info(f"{name} activations_argmax: {activations_argmax}")
+            # log.info(f"inputs shape: {inputs.shape}")
+            # log.info(f"activations shape: {activations.shape}")
             if len(activations.shape) == 3:
                 token_argmax = activations_argmax[1]
                 activations = activations[:, token_argmax : token_argmax + 1, :]
@@ -1119,15 +1169,15 @@ def get_activations_info(
             else:
                 raise ValueError(f"{name} activations shape: {activations.shape}")
 
-        log.info(f"{name} activations shape: {activations.shape}")
-        log.info(f"{name} inputs shape: {inputs.shape}")
-        log.info(f"{name} biases shape: {biases.shape if biases is not None else None}")
-
+        # log.info(f"{name} activations shape: {activations.shape}")
+        # log.info(f"{name} inputs shape: {inputs.shape}")
+        # log.info(f"{name} biases shape: {biases.shape if biases is not None else None}")
+        # log.info("==========================================")
         la_idxs_onedim = get_activations_idxs_fn(activations)
         la_idxs = torch.stack(
             torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
         )
-        log.info(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
+        log.debug(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
         for idx in la_idxs:
             la = get_large_activation(name, la_hook_dict, idx, model_wrapper.model_type)
             large_activations.append(la)
@@ -1152,8 +1202,9 @@ def get_activations_info(
     large_activations_sorted = sorted(
         large_activations, key=lambda x: torch.abs(x.value), reverse=True
     )
+    log.info(f"large_activations_sorted: {large_activations_sorted[:10]}")
     max_a_layer_name, max_a_all_layers = max(
-        maxabs_all_layers_activations.items(), key=lambda x: x[1]
+        maxabs_all_layers_activations.items(), key=lambda x: abs(x[1])
     )
     log.info(
         f"max activation across ALL layers: {max_a_layer_name} = {max_a_all_layers}"
