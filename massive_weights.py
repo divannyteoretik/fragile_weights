@@ -62,6 +62,8 @@ class LALayerType(enum.Flag):
     ATTN_K = enum.auto()
     ATTN_Q = enum.auto()
 
+    ATTN_NORM = enum.auto()
+
     # TODO:
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
     # from up and gate
@@ -89,52 +91,50 @@ class LALayerSelection:
 
 
 class ModelWrapper:
-    # TODO: add v-proj to all models
-    NET_LAYER_MAP = {
+    # We define map in "reverse" way (original layer name -> layer types)
+    # so we have order in cases when multiple layers are joined together
+    # We could define it like a usual dict in (layer type -> original layer name),
+    # and then compute "reverse" array as below, but we still would need to define
+    # the layers order ([k,q,v] or [up, gate]) in this case.
+    #
+    # Each LALayerType value MUST be present at most once in each model
+    # Otherwise, we can't build NET_LAYER_MAP from REVERSE_NET_LAYER_MAP
+    REVERSE_NET_LAYER_MAP = {
         "gpt2": {
             # attn k/q/v are fused into one layer
             # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/modeling_gpt2.py
-            "mlp": "mlp",
-            "mlp_up": "c_fc",
-            "mlp_down": "c_proj",
-            "attn": "attn",
-            "attn_v_proj": "c_attn",
-            "attn_k_proj": "c_attn",
-            "attn_q_proj": "c_attn",
-            "attn_out_proj": "c_proj",
-            "attn_norm": "ln_2",
+            "attn.c_attn": [LALayerType.ATTN_Q, LALayerType.ATTN_K, LALayerType.ATTN_V],
+            "attn.c_proj": [LALayerType.ATTN_OUT],
+            "attn.ln_2": [LALayerType.ATTN_NORM],
+            "mlp.c_fc": [LALayerType.MLP_UP],
+            "mlp.c_proj": [LALayerType.MLP_DOWN],
         },
         "opt": {
-            "mlp": "",
-            "mlp_up": "fc1",
-            "mlp_down": "fc2",
-            "attn": "self_attn",
-            "attn_out_proj": "out_proj",
-            "attn_v_proj": "v_proj",
-            "attn_k_proj": "k_proj",
-            "attn_q_proj": "q_proj",
-            "attn_norm": "self_attn_layer_norm",
+            "self_attn.q_proj": [LALayerType.ATTN_Q],
+            "self_attn.k_proj": [LALayerType.ATTN_K],
+            "self_attn.v_proj": [LALayerType.ATTN_V],
+            "self_attn.out_proj": [LALayerType.ATTN_OUT],
+            "self_attn_layer_norm": [LALayerType.ATTN_NORM],
+            "fc1": [LALayerType.MLP_UP],
+            "fc2": [LALayerType.MLP_DOWN],
         },
         # smollm2, llama, mistral, gemma, qwen, olmo
         "llama": {
-            "mlp": "mlp",
-            "mlp_up": "up_proj",
-            "mlp_down": "down_proj",
-            "attn": "self_attn",
-            "attn_out_proj": "o_proj",
-            "attn_v_proj": "v_proj",
-            "attn_k_proj": "k_proj",
-            "attn_q_proj": "q_proj",
-            "attn_norm": "post_attention_layernorm",
-            "mlp_gate": "gate_proj",
+            "self_attn.k_proj": [LALayerType.ATTN_K],
+            "self_attn.q_proj": [LALayerType.ATTN_Q],
+            "self_attn.v_proj": [LALayerType.ATTN_V],
+            "self_attn.o_proj": [LALayerType.ATTN_OUT],
+            "self_attn.post_attention_layernorm": [LALayerType.ATTN_NORM],
+            "mlp.up_proj": [LALayerType.MLP_UP],
+            "mlp.gate_proj": [LALayerType.MLP_GATE],
+            "mlp.down_proj": [LALayerType.MLP_DOWN],
         },
     }
-    NET_LAYER_MAP["gemma"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    NET_LAYER_MAP["gemma3_text"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    NET_LAYER_MAP["qwen3"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    NET_LAYER_MAP["olmo"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    NET_LAYER_MAP["phi3"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    NET_LAYER_MAP["mistral"] = copy.deepcopy(NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["gemma"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["gemma3_text"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["qwen3"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["olmo"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["mistral"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
 
     # TODO: handle phi3:
     # gate, up_states = gate_up_proj_out.chunk(2, dim=-1)
@@ -143,16 +143,24 @@ class ModelWrapper:
     # weights[:, 0 : shape[-1] / 2] - gate
     # weights[:, shape[-1] / 2 :] - up
     # https://github.com/huggingface/transformers/blob/main/src/transformers/models/phi3/modeling_phi3.py#L60
-    NET_LAYER_MAP["phi"] = copy.deepcopy(NET_LAYER_MAP["llama"])
-    del NET_LAYER_MAP["phi"]["mlp_gate"]
-    NET_LAYER_MAP["phi"]["mlp_up"] = "gate_up_proj"
-    NET_LAYER_MAP["phi"]["attn_v_proj"] = "qkv_proj"
-    NET_LAYER_MAP["phi"]["attn_k_proj"] = "qkv_proj"
-    NET_LAYER_MAP["phi"]["attn_q_proj"] = "qkv_proj"
+    REVERSE_NET_LAYER_MAP["phi3"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    del REVERSE_NET_LAYER_MAP["phi3"]["mlp.gate_proj"]
+    del REVERSE_NET_LAYER_MAP["phi3"]["mlp.up_proj"]
+    del REVERSE_NET_LAYER_MAP["phi3"]["self_attn.k_proj"]
+    del REVERSE_NET_LAYER_MAP["phi3"]["self_attn.q_proj"]
+    del REVERSE_NET_LAYER_MAP["phi3"]["self_attn.v_proj"]
+    REVERSE_NET_LAYER_MAP["phi3"]["mlp.gate_up_proj"] = [
+        LALayerType.MLP_UP,
+        LALayerType.MLP_GATE,
+    ]
+    REVERSE_NET_LAYER_MAP["phi3"]["self_attn.qkv_proj"] = [
+        LALayerType.ATTN_Q,
+        LALayerType.ATTN_K,
+        LALayerType.ATTN_V,
+    ]
 
     def __init__(self, model):
         self._model_original = model
-        # self.model_type = None
         self.model_type = str(model.config.model_type)
 
         self.blocks = None
@@ -171,15 +179,12 @@ class ModelWrapper:
         if hasattr(model, "transformer"):  # GPT-2 style
             log.info("Detected GPT-2 style architecture?")
             self.blocks = model.transformer.h
-            # self.model_type = "gpt2"
         elif hasattr(model, "model") and hasattr(model.model, "layers"):  # Llama style
             log.info("Detected Llama style architecture")
             self.blocks = model.model.layers
-            # self.model_type = "llama"
         elif hasattr(model, "model") and hasattr(model.model, "decoder"):  # OPT style
             log.info("Detected OPT style architecture")
             self.blocks = model.model.decoder.layers
-            # self.model_type = "opt"
         else:
             log.info("Model structure:")
             if hasattr(model, "model"):
@@ -189,23 +194,12 @@ class ModelWrapper:
             raise ValueError("Unsupported model architecture")
 
         self.model = model
-        self.model_layer_attrs = self.get_model_layer_attrs()
-
-    def get_model_layer_attrs(self):
-        model_type = self.model_type
-        log.info(f"model_type: {model_type}")
-        res = {}
-        res["mlp"] = self.NET_LAYER_MAP[model_type]["mlp"]
-        log.info(f"mlp: {res['mlp']}")
-        res["mlp_up_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_up", None)
-        res["mlp_down_proj"] = self.NET_LAYER_MAP[model_type].get("mlp_down", None)
-        res["attn"] = self.NET_LAYER_MAP[model_type].get("attn", None)
-        res["attn_out_proj"] = self.NET_LAYER_MAP[model_type].get("attn_out_proj", None)
-        res["attn_v_proj"] = self.NET_LAYER_MAP[model_type].get("attn_v_proj", None)
-        res["attn_k_proj"] = self.NET_LAYER_MAP[model_type].get("attn_k_proj", None)
-        res["attn_q_proj"] = self.NET_LAYER_MAP[model_type].get("attn_q_proj", None)
-        res["mlp_gate"] = self.NET_LAYER_MAP[model_type].get("mlp_gate", None)
-        return res
+        self.reverse_layer_map = self.REVERSE_NET_LAYER_MAP[self.model_type]
+        self.layer_map = {}
+        for layer_name, layer_type_arr in self.reverse_layer_map.items():
+            for layer_type in layer_type_arr:
+                self.layer_map[layer_type] = layer_name
+        log.info(f"layer_map: {self.layer_map}")
 
     def get_layer_by_name(self, layer_name: str, base_block=None):
         layer = self.blocks if base_block is None else base_block
@@ -250,37 +244,11 @@ class LALayersConfig:
         return blocks_to_hook
 
     def get_layers_to_hook(self, model_wrapper: ModelWrapper):
-        def get_layer_name(layer: str, sublayer: str) -> str:
-            if sublayer is None:
-                return None
-            if layer:
-                return f"{layer}.{sublayer}"
-            else:
-                return sublayer
-
-        m_attrs = model_wrapper.model_layer_attrs
         res = []
-        if LALayerType.MLP_UP in self.layer_type:
-            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_up_proj"]))
-        if LALayerType.MLP_DOWN in self.layer_type:
-            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_down_proj"]))
-        if LALayerType.MLP_GATE in self.layer_type:
-            res.append(get_layer_name(m_attrs["mlp"], m_attrs["mlp_gate"]))
-        if LALayerType.ATTN_OUT in self.layer_type:
-            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_out_proj"]))
-        if LALayerType.ATTN_V in self.layer_type:
-            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_v_proj"]))
-        if LALayerType.ATTN_K in self.layer_type:
-            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_k_proj"]))
-        if LALayerType.ATTN_Q in self.layer_type:
-            res.append(get_layer_name(m_attrs["attn"], m_attrs["attn_q_proj"]))
-        # TODO: handle ATTN_OUT_VIA_NORM and MLP_UP_AND_GATE_SAME_ACTIVATION
+        for l_type in LALayerType:
+            if l_type in self.layer_type:
+                res.append(model_wrapper.layer_map.get(l_type, None))
         return set([v for v in res if v is not None])
-
-    def get_layers_to_transform(self, model_wrapper: ModelWrapper):
-        res = self.get_layers_to_hook(model_wrapper)
-        # TODO: remove norm layer if we work with ATTN_OUT_PROJ_VIA_NORM
-        return res
 
 
 @dataclass
@@ -291,8 +259,7 @@ class SingleLargeActivationInfo:
     weights: torch.Tensor | None = None
     bias: torch.Tensor | None = None
     inputs: torch.Tensor | None = None
-    weights_transposed: bool = True  # false for gpt2
-    full_weight_shape: tuple[int, int] | None = None
+    weights_transposed: bool = True  # false for gpt2 (and for all conv1d layers?)
 
     def __str__(self):
         return f"LargeActivationInfo(layer_name={self.layer_name}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
@@ -333,6 +300,9 @@ class SingleLargeActivationInfo:
 
         out = torch.sum(out_summands)
         out_with_bias = out + bias
+        # Sometimes the difference is quite large (e.g., 0.03) but usually it's smaller than 1e-3
+        # 1e-1 should be fine since it's unlikely that we have all computed values so close when we
+        # have errors like using wrong columns/rows.
         assert np.abs(out_with_bias - self.value) < 1e-1, (
             f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
         )
@@ -345,6 +315,8 @@ class SingleLargeActivationInfo:
             out_with_bias > 0 and bias > 0
         )
         log.debug(f"bias has same sign as output: {bias_has_same_sign_as_output}")
+
+        # We always have influences from negative to positive
         if out_with_bias < 0:
             out_summands = -out_summands
 
@@ -352,6 +324,7 @@ class SingleLargeActivationInfo:
         out_summands_sorted = out_summands[out_summands_idxs]
         # print("out_summands_sorted: ", out_summands_sorted[-10:])
 
+        # We ignore negative influences, and save only positive ones
         cur_out_sum = 0
         for i, summand in enumerate(out_summands_sorted):
             if cur_out_sum + summand > 0:
@@ -750,7 +723,6 @@ def get_topk_maxinput_weights(
                 idx=idx,
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
-                # full_weight_shape=la.full_weight_shape,
             )
         )
     return topk_weights
@@ -790,7 +762,6 @@ def get_topk_maxinput_weights_global(
                 idx=idx,
                 activation_value=val,
                 weight_value=weight_val,
-                # full_weight_shape=la.full_weight_shape,
             )
         )
         n_weights_added += 1
@@ -854,7 +825,6 @@ def get_topk_massive_weights(large_activations, n_topk_activations):
                 idx=idx,
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
-                # full_weight_shape=la.full_weight_shape,
             )
             weights.append(w)
         res.extend(weights)
@@ -957,7 +927,7 @@ def get_activations_over_threshold(model, model_inputs, threshold=2.0):
 
 
 # TODO?: move it to ModelWrapper
-def get_large_activation(name, la_hook_dict, idx, model_type=None):
+def get_large_activation(name, la_hook_dict, idx):
     activations = la_hook_dict["activations"][name]
     inputs = la_hook_dict["inputs"][name]
     weights = la_hook_dict["weights"][name]
@@ -965,11 +935,8 @@ def get_large_activation(name, la_hook_dict, idx, model_type=None):
 
     weights_transposed = not (weights.shape[0] == inputs.shape[-1])
     if weights.shape[0] == weights.shape[1]:
-        log.debug(
-            f"WARNING: {name} weights are square, not sure whether they are transposed"
-        )
         weights_transposed = True
-        if model_type == "gpt2":
+        if "conv1d" in str(la_hook_dict["layer_types"][name]).lower():
             weights_transposed = False
 
     # here is how we get the indexes:
@@ -1015,6 +982,13 @@ def get_large_activation(name, la_hook_dict, idx, model_type=None):
     return res
 
 
+# @dataclass
+# class ActivationLayer:
+#     name: str
+#     activations: torch.Tensor
+#     weigth_input_pairs: list[tuple[torch.Tensor, torch.Tensor]]
+
+
 def get_activations_info(
     model_wrapper: ModelWrapper,
     model_inputs,
@@ -1041,6 +1015,7 @@ def get_activations_info(
         "weights": {},
         "inputs": {},
         "biases": {},
+        "layer_types": {},
     }
 
     def get_large_activations_hook(name):
@@ -1055,6 +1030,7 @@ def get_activations_info(
 
             la_hook_dict["activations"][name] = activations
             la_hook_dict["inputs"][name] = inputs
+            la_hook_dict["layer_types"][name] = type(module)
 
             if hasattr(module, "weight"):
                 weights = module.weight
@@ -1071,7 +1047,6 @@ def get_activations_info(
                 log.debug(
                     f"{name} biases shape: {biases.shape if biases is not None else None}"
                 )
-
             # np.save(f"{DUMP_DIR}/activations_{name}.npy", activations.cpu().numpy())
             # np.save(f"{DUMP_DIR}/weights_{name}.npy", weights.cpu().numpy())
             # np.save(f"{DUMP_DIR}/inputs_{name}.npy", inputs.cpu().numpy())
@@ -1179,7 +1154,7 @@ def get_activations_info(
         )
         log.debug(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
         for idx in la_idxs:
-            la = get_large_activation(name, la_hook_dict, idx, model_wrapper.model_type)
+            la = get_large_activation(name, la_hook_dict, idx)
             large_activations.append(la)
 
     # activations_by_layers = []
