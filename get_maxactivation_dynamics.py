@@ -1,4 +1,3 @@
-import dataclasses
 import os
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
@@ -6,10 +5,10 @@ from datasets import load_dataset
 import torch
 import msgpack
 from util import convert_to_primitive
-from functools import partial
 import lz4.frame
 
 import dotenv
+from util import log
 
 dotenv.load_dotenv()
 
@@ -39,9 +38,10 @@ MODEL_LIST = [
     # "facebook/opt-1.3b",
     # "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
+    # "HuggingFaceTB/SmolLM3-3B-Base"
     # "facebook/opt-125m",
-    "facebook/opt-1.3b",
-    # "gpt2",
+    # "facebook/opt-1.3b",
+    "gpt2",
     # "Qwen/Qwen3-1.7B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
@@ -51,6 +51,7 @@ MODEL_LIST = [
     # "mistralai/Mistral-7B-v0.1",
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
+    # "google/gemma-2b",
     # "google/gemma-3-1b-it",
     # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
@@ -79,33 +80,27 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
         return
 
     print(f"Processing {checkpoint}")
-    if CPU_ONLY:
-        device_map = "cpu"
-    else:
-        device_map = "auto"
+
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
 
+    # I can't make device_map="auto" work: the results are different from launch to launch
+    # even with the same seed. Meanwhile I get the same results with a single cpu/gpu
     def load_model(checkpoint):
         if "gemma-3" in checkpoint:
             model = Gemma3ForCausalLM.from_pretrained(
                 checkpoint,
                 torch_dtype=torch.float16,
-                device_map=device_map,
             )
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 checkpoint,
                 # torch_dtype=torch.float16,
-                device_map=device_map,
             )
         model.eval()
         model.requires_grad_(False)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model.to(device)
         return model
-
-    def eval_fn(model):
-        return compute_perplexity(
-            model, dataset_for_eval, get_collate_fn_codeparrot(tokenizer)
-        )
 
     model = load_model(checkpoint)
 
@@ -127,9 +122,11 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
 
     device = next(model.parameters()).device
 
-    bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
+    # bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
     # input_tokens = [bos_or_eos_or_0] + [*range(20)]
-    input_tokens = [bos_or_eos_or_0]
+    bos_or_0 = tokenizer.bos_token_id or 0
+    eos_or_0 = tokenizer.eos_token_id or 0
+    input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
 
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
@@ -140,6 +137,7 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
             model, dataset_for_eval, get_collate_fn_codeparrot(tokenizer)
         )
 
+    log.info(f"============= model.device: {model.device}")
     inference_infos = getinfo_fn(
         model=model, model_inputs=model_inputs, eval_fn=eval_fn, **getinfo_fn_args
     )
@@ -210,9 +208,9 @@ if __name__ == "__main__":
 
     topk_k_per_iter_arr = [
         1,
-        10,
-        100,
-        1000,
+        # 10,
+        # 100,
+        # 1000,
         # 2000, 4000, 8000
     ]
     massive_weights_k_per_iter_arr = [
@@ -242,21 +240,24 @@ if __name__ == "__main__":
     # layer_type = LALayerType.MLP_DOWN
     layer_type = (
         LALayerType.ATTN_OUT
+        | LALayerType.ATTN_V
+        | LALayerType.ATTN_Q
+        | LALayerType.ATTN_K
         | LALayerType.MLP_UP
         | LALayerType.MLP_DOWN
-        | LALayerType.MLP_GATE
+        # | LALayerType.MLP_GATE
     )
     # layer_type = LALayerType.ATTN_V
     # layer_type = LALayerType.ATTN_KQVO_MLP_UP_DOWN_INDEPENDENT
 
     la_layers_selection_dict = {
+        "all_layers": layer_selection_all_layers,
         "the_first_layer": layer_selection_the_first_layer,
         "2_first_layers": layer_selection_2_first_layers,
         "3_first_layers": layer_selection_3_first_layers,
         "5_first_layers": layer_selection_5_first_layers,
         "3_last_layers": layer_selection_3_last_layers,
         "all_but_3_last_layers": layer_selection_3_last_layers,
-        "all_layers": layer_selection_all_layers,
     }
 
     topk_fn_dict = {
