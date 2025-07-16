@@ -52,7 +52,7 @@ MODEL_LIST = [
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
     # "google/gemma-2b",
-    # "google/gemma-3-1b-it",
+    "google/gemma-3-1b-it",
     # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
@@ -98,7 +98,12 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
             )
         model.eval()
         model.requires_grad_(False)
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        if torch.backends.mps.is_available():
+            device = "mps"
+        # device = "cuda" if torch.cuda.is_available() else "cpu"
         model.to(device)
         return model
 
@@ -134,7 +139,9 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
     def eval_fn(model):
         print("Computing perplexity")
         return compute_perplexity(
-            model, dataset_for_eval, get_collate_fn_codeparrot(tokenizer)
+            model,
+            tokenizer,
+            dataset_for_eval,
         )
 
     log.info(f"============= model.device: {model.device}")

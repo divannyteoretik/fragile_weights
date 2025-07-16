@@ -21,6 +21,9 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.mistral.modeling_mistral import MistralRMSNorm
 from transformers.models.mixtral.modeling_mixtral import MixtralRMSNorm
 
+# from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
+
+
 # gpt and opt use nn.LayerNorm
 NORM_CLASSES = (
     nn.LayerNorm,
@@ -33,14 +36,12 @@ NORM_CLASSES = (
     Qwen3RMSNorm,
     MistralRMSNorm,
     MixtralRMSNorm,
+    # SmolLM3RMSNorm,
 )
-from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
 from util import log
 
 DUMP_DIR = "INFERENCE_DUMP"
-
-# INCLUDE_GATE_IN_UP_PROJ = True
 
 
 # It would be nice to have an arbitrary function (as an argument to get_activations_info)
@@ -62,7 +63,8 @@ class LALayerType(enum.Flag):
     ATTN_K = enum.auto()
     ATTN_Q = enum.auto()
 
-    ATTN_NORM = enum.auto()
+    POST_ATTN_NORM = enum.auto()
+    SECOND_NORM = enum.auto()
 
     # TODO:
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
@@ -105,16 +107,18 @@ class ModelWrapper:
             # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt2/modeling_gpt2.py
             "attn.c_attn": [LALayerType.ATTN_Q, LALayerType.ATTN_K, LALayerType.ATTN_V],
             "attn.c_proj": [LALayerType.ATTN_OUT],
-            "attn.ln_2": [LALayerType.ATTN_NORM],
             "mlp.c_fc": [LALayerType.MLP_UP],
             "mlp.c_proj": [LALayerType.MLP_DOWN],
+            "ln_1": [LALayerType.SECOND_NORM],
+            "ln_2": [LALayerType.POST_ATTN_NORM],
         },
         "opt": {
             "self_attn.q_proj": [LALayerType.ATTN_Q],
             "self_attn.k_proj": [LALayerType.ATTN_K],
             "self_attn.v_proj": [LALayerType.ATTN_V],
             "self_attn.out_proj": [LALayerType.ATTN_OUT],
-            "self_attn_layer_norm": [LALayerType.ATTN_NORM],
+            "self_attn_layer_norm": [LALayerType.POST_ATTN_NORM],
+            "final_layer_norm": [LALayerType.SECOND_NORM],
             "fc1": [LALayerType.MLP_UP],
             "fc2": [LALayerType.MLP_DOWN],
         },
@@ -124,7 +128,8 @@ class ModelWrapper:
             "self_attn.q_proj": [LALayerType.ATTN_Q],
             "self_attn.v_proj": [LALayerType.ATTN_V],
             "self_attn.o_proj": [LALayerType.ATTN_OUT],
-            "self_attn.post_attention_layernorm": [LALayerType.ATTN_NORM],
+            "self_attn.post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
+            "self_attn.input_layernorm": [LALayerType.SECOND_NORM],
             "mlp.up_proj": [LALayerType.MLP_UP],
             "mlp.gate_proj": [LALayerType.MLP_GATE],
             "mlp.down_proj": [LALayerType.MLP_DOWN],
@@ -175,7 +180,7 @@ class ModelWrapper:
             model = model.module
         elif hasattr(model, "_original_module"):  # Handle device_map="auto"
             log.info("Found _original_module, unwrapping...")
-            model = model._original_module
+            model = model._model_original
 
         if hasattr(model, "transformer"):  # GPT-2 style
             log.info("Detected GPT-2 style architecture?")
@@ -261,6 +266,7 @@ class SingleLargeActivationInfo:
     bias: torch.Tensor | None = None
     inputs: torch.Tensor | None = None
     weights_transposed: bool = True  # false for gpt2 (and for all conv1d layers?)
+    offset: int = 0
 
     def __str__(self):
         return f"LargeActivationInfo(layer_name={self.layer_name}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
@@ -270,14 +276,14 @@ class SingleLargeActivationInfo:
 
     def get_full_weight_index(self, idx_k):
         idx_k = int(idx_k)
-        idx_j = int(self.idx[-1])
+        idx_j = int(self.idx[-1] + self.offset)
         idx = (idx_k, idx_j)
         if self.weights_transposed:
             idx = (idx_j, idx_k)
         return idx
 
     def get_bias_index(self):
-        return self.idx[-1]
+        return self.idx[-1] + self.offset
 
     # examples:
     # inputs = [-2000, -40, 20, 0]
@@ -469,7 +475,7 @@ def compute_maxactivation_dynamics(
 
         perplexity = None
         if eval_fn is not None:
-            perplexity = eval_fn(model_wrapper.model)
+            perplexity = eval_fn(model_wrapper._model_original)
             print("perplexity: ", perplexity)
 
         cumulative_time_taken += time.time() - start_time
@@ -526,7 +532,7 @@ def compute_random_dynamics(
 
         perplexity = None
         if eval_fn is not None:
-            perplexity = eval_fn(model_wrapper.model)
+            perplexity = eval_fn(model_wrapper._model_original)
             print("perplexity: ", perplexity)
 
         cumulative_time_taken += time.time() - start_time
@@ -871,6 +877,8 @@ def argmax_multidim(arr):
 def get_topk_activations(
     model, model_inputs, n_topk, la_layers_config: LALayersConfig | None = None
 ):
+    log.info(f"=============== n_topk: {n_topk}")
+
     def get_activations_idxs_fn(activations):
         # argsort works for any K but it's complexity is O(n log n)
         if len(activations.shape) == 3:
@@ -886,7 +894,7 @@ def get_topk_activations(
         k_to_get = min(k_to_get, out_abs.shape[0])
         out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
         out_top_K_idxs = out_top_K.indices
-
+        log.info(f"out_top_K_idxs: {out_top_K_idxs}")
         return out_top_K_idxs
 
     activations_info = get_activations_info(
@@ -927,63 +935,6 @@ def get_activations_over_threshold(model, model_inputs, threshold=2.0):
     return activations_info
 
 
-# TODO: move it to ModelActivationData
-# get_large_activation(block_idx: int, layer_type: LALayerType, idx: tuple)
-def get_large_activation(name, la_hook_dict, idx):
-    # full_layer_name = f"{block_idx}.{name}"
-    activations = la_hook_dict["activations"][name]
-    inputs = la_hook_dict["inputs"][name]
-    weights = la_hook_dict["weights"][name]
-    biases = la_hook_dict["biases"][name]
-
-    weights_transposed = not (weights.shape[0] == inputs.shape[-1])
-    if weights.shape[0] == weights.shape[1]:
-        weights_transposed = True
-        weights_transposed = la_hook_dict["w_transposed"][name]
-
-    # here is how we get the indexes:
-    # massive_activation_ij = np.sum(input_row_i * weight_row_j)
-    # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
-    # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
-    # to find superweights, we need to find k=argmax(abs(input_row_i))
-    # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
-    if weights_transposed:
-        la_weights = weights[idx[-1], :].detach().cpu()
-    else:
-        la_weights = weights[:, idx[-1]].detach().cpu()
-
-    la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
-
-    assert la_inputs.flatten().shape[0] == la_weights.flatten().shape[0], (
-        f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
-    )
-    la_value = activations[tuple(idx)].detach().cpu()
-    idx = idx.detach().cpu()
-    la_bias = biases[idx[-1]].detach().cpu() if biases is not None else None
-
-    # it's useful for checking correctness during implementation,
-    # computed_la_value = la_weights.flatten() @ la_inputs.flatten()
-    # if la_bias:
-    #     computed_la_value += la_bias
-    # assert np.abs(la_value - computed_la_value) < 1e-2, f"la value: {la_value}; computed la value: {computed_la_value}; layer: {name}; idx: {idx}; bias: {la_bias}"
-
-    res = SingleLargeActivationInfo(
-        layer_name=name,
-        idx=idx,
-        weights=la_weights,
-        bias=la_bias,
-        inputs=la_inputs,
-        value=la_value,
-        weights_transposed=weights_transposed,
-    )
-    # log.info(f"created la: {res}")
-    if np.any(np.array(la_weights) == 0):
-        log.debug(
-            f"========================= some weights are zero on activation: {res}"
-        )
-    return res
-
-
 @dataclass
 class ModelTensor:
     # we store data of the particular tensor (say, ATTN_K)
@@ -1007,6 +958,8 @@ class LALayerData:
     # "weight"/"bias"/"activation" -> ModelTensor
     tensors: dict[str, ModelTensor]
 
+    is_w_transposed: bool = False
+
 
 @dataclass
 class ModelBlockLAData:
@@ -1018,6 +971,80 @@ class ModelActivationData:
     blocks: list[ModelBlockLAData]
     la_computed_on: list[LALayerType] | None = None
     hooked_layers: list[LALayerType] | None = None
+
+    def __init__(self, la_hook_info_arr: list[dict]):
+        model_blocks_data = []
+        for block_idx, la_hook_info in enumerate(la_hook_info_arr):
+            for name, layer_activations in la_hook_info["activations"].items():
+                # name_without_block_idx = ".".join(name.split(".")[1:])
+                sublayer_arr = la_hook_info["sublayers"][name]
+                n_sublayers = len(sublayer_arr)
+                activation_val_arr = layer_activations.chunk(n_sublayers, dim=-1)
+                activation_shape = activation_val_arr[0].shape
+                activation_offset_arr = create_offsets(
+                    layer_activations.shape, n_sublayers, -1
+                )
+
+                is_w_transposed = la_hook_info["w_transposed"][name]
+                w_split_dim = 0 if is_w_transposed else 1
+                full_weights = la_hook_info["weights"][name]
+                w_val_arr = full_weights.chunk(n_sublayers, dim=w_split_dim)
+                w_offset_arr = create_offsets(
+                    full_weights.shape, n_sublayers, w_split_dim
+                )
+
+                # inputs_val_arr = la_hook_info["inputs"][name].chunk(n_sublayers, dim=-1)
+                # inputs_offset_arr = create_offsets(layer_activations.shape, n_sublayers, -1)
+                inputs_val_arr = [
+                    la_hook_info["inputs"][name] for _ in range(n_sublayers)
+                ]
+                inputs_offset_arr = [0 for _ in range(n_sublayers)]
+
+                if la_hook_info["biases"][name] is not None:
+                    full_biases = la_hook_info["biases"][name]
+                    bias_val_arr = full_biases.chunk(n_sublayers, dim=-1)
+                    bias_offset_arr = create_offsets(full_biases.shape, n_sublayers, -1)
+                    # bias_offset_arr = [i * bias_shape[0] for i in range(n_sublayers)]
+                else:
+                    bias_val_arr = [None] * n_sublayers
+                    bias_offset_arr = [None] * n_sublayers
+
+                hooked_layers = set()
+                block_layers = {}
+                for i, sublayer in enumerate(sublayer_arr):
+                    activations_val = activation_val_arr[i]
+                    weights_val = w_val_arr[i]
+                    bias_val = bias_val_arr[i]
+                    inputs_val = inputs_val_arr[i]
+
+                    weights_offset = w_offset_arr[i]
+                    activation_offset = activation_offset_arr[i]
+                    bias_offset = bias_offset_arr[i]
+                    inputs_offset = inputs_offset_arr[i]
+
+                    block_layers[sublayer] = LALayerData(
+                        layer_name=f"{block_idx}.{name}",
+                        tensors={
+                            "activations": ModelTensor(
+                                data=activations_val, idx_offset=activation_offset
+                            ),
+                            "weights": ModelTensor(
+                                data=weights_val, idx_offset=weights_offset
+                            ),
+                            "biases": ModelTensor(
+                                data=bias_val, idx_offset=bias_offset
+                            ),
+                            "inputs": ModelTensor(
+                                data=inputs_val, idx_offset=inputs_offset
+                            ),
+                        },
+                        is_w_transposed=is_w_transposed,
+                    )
+                    hooked_layers.add(sublayer)
+                model_blocks_data.append(ModelBlockLAData(layers=block_layers))
+
+        self.blocks = model_blocks_data
+        self.hooked_layers = list(hooked_layers)
 
     def get_grouped_activations(self):
         res = {}
@@ -1032,11 +1059,106 @@ class ModelActivationData:
         blocks_str = "\n"
         for block in self.blocks:
             for layer_type, layer_data in block.layers.items():
-                blocks_str += f"{layer_type}: {layer_data.tensors['activations'].data.shape}, {layer_data.tensors['activations'].idx_offset}\n"
+                blocks_str += (
+                    f"layer type: {layer_type}, layer_name: {layer_data.layer_name}\n"
+                )
+                blocks_str += f"activations: {layer_data.tensors['activations'].data.shape}, {layer_data.tensors['activations'].idx_offset}\n"
+                blocks_str += f"weights:     {layer_data.tensors['weights'].data.shape}, {layer_data.tensors['weights'].idx_offset}, {layer_data.is_w_transposed}\n"
+                blocks_str += f"inputs:      {layer_data.tensors['inputs'].data.shape}, {layer_data.tensors['inputs'].idx_offset}\n"
+                blocks_str += f"biases:      {layer_data.tensors['biases'].data.shape}, {layer_data.tensors['biases'].idx_offset}\n"
+                blocks_str += "\n"
         return f"ModelActivationData(blocks={blocks_str}, la_computed_on={self.la_computed_on}, hooked_layers={self.hooked_layers})"
 
     def __repr__(self):
         return self.__str__()
+
+    # TODO: LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION
+    def get_large_activations(
+        self, get_activations_idxs_fn, process_maxtoken_only=True
+    ):
+        large_activations = []
+        for block_idx, block_data in enumerate(self.blocks):
+            for layer_type, layer_data in block_data.layers.items():
+                activations = layer_data.tensors["activations"].data
+                inputs = layer_data.tensors["inputs"].data
+                if process_maxtoken_only:
+                    # log.info(f"{name} activations shape: {activations.shape}")
+                    activations_argmax = argmax_multidim(activations)
+                    # log.info(f"{name} activations_argmax: {activations_argmax}")
+                    # log.info(f"inputs shape: {inputs.shape}")
+                    # log.info(f"activations shape: {activations.shape}")
+                    if len(activations.shape) == 3:
+                        token_argmax = activations_argmax[1]
+                        activations = activations[:, token_argmax : token_argmax + 1, :]
+                        inputs = inputs[:, token_argmax : token_argmax + 1, :]
+                    elif len(activations.shape) == 2:
+                        token_argmax = activations_argmax[0]
+                        activations = activations[token_argmax : token_argmax + 1, :]
+                        inputs = inputs[token_argmax : token_argmax + 1, :]
+                    else:
+                        raise ValueError(
+                            f"{name} activations shape: {activations.shape}"
+                        )
+
+                la_idxs_onedim = get_activations_idxs_fn(activations.contiguous())
+                la_idxs = torch.stack(
+                    torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
+                )
+
+                weights = layer_data.tensors["weights"].data
+                biases = layer_data.tensors["biases"].data
+
+                layer_name = layer_data.layer_name
+
+                log.info(
+                    f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}"
+                )
+
+                activation_offset = layer_data.tensors["activations"].idx_offset
+
+                weights_transposed = layer_data.is_w_transposed
+
+                # here is how we get the indexes:
+                # massive_activation_ij = np.sum(input_row_i * weight_row_j)
+                # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
+                # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
+                # to find superweights, we need to find k=argmax(abs(input_row_i))
+                # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
+
+                for idx in la_idxs:
+                    idx = idx.detach().cpu()
+                    if weights_transposed:
+                        la_weights = weights[idx[-1], :].detach().cpu()
+                    else:
+                        la_weights = weights[:, idx[-1]].detach().cpu()
+
+                    la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
+                    assert (
+                        la_inputs.flatten().shape[0] == la_weights.flatten().shape[0]
+                    ), (
+                        f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
+                    )
+                    la_value = activations[tuple(idx)].detach().cpu()
+                    la_bias = (
+                        biases[idx[-1]].detach().cpu() if biases is not None else None
+                    )
+                    la = SingleLargeActivationInfo(
+                        layer_name=layer_name,
+                        idx=idx,
+                        weights=la_weights,
+                        bias=la_bias,
+                        inputs=la_inputs,
+                        value=la_value,
+                        weights_transposed=weights_transposed,
+                        offset=activation_offset[-1],
+                    )
+                    if np.any(np.array(la_weights) == 0):
+                        log.debug(
+                            f"========================= some weights are zero on activation: {la}"
+                        )
+                    large_activations.append(la)
+
+        return large_activations
 
 
 def create_offsets(activation_shape, n_sublayers, dim=-1):
@@ -1052,68 +1174,6 @@ def create_offsets(activation_shape, n_sublayers, dim=-1):
     return result
 
 
-def build_model_activation_data(la_hook_info: list[dict]):
-    model_blocks_data = []
-    # for block in la_hook_info:
-    for name, layer_activations in la_hook_info["activations"].items():
-        name_without_block_idx = ".".join(name.split(".")[1:])
-        sublayer_arr = la_hook_info["sublayers"][name_without_block_idx]
-        n_sublayers = len(sublayer_arr)
-        activation_val_arr = layer_activations.chunk(n_sublayers, dim=-1)
-        activation_shape = activation_val_arr[0].shape
-
-        is_w_transposed = la_hook_info["w_transposed"][name]
-        w_split_dim = 0 if is_w_transposed else 1
-        full_weights = la_hook_info["weights"][name]
-        # log.info(f"full_weights: {full_weights.shape}; w_split_dim: {w_split_dim}")
-        w_val_arr = full_weights.chunk(n_sublayers, dim=w_split_dim)
-        w_offset_arr = create_offsets(full_weights.shape, n_sublayers, w_split_dim)
-        # w_shape = w_val_arr[0].shape
-        # if w_transposed:
-        #     w_offset_arr = [(i * w_shape[0], 0) for i in range(n_sublayers)]
-
-        # else:
-        #     w_offset_arr = [(0, i * w_shape[1]) for i in range(n_sublayers)]
-
-        activation_offset_arr = create_offsets(layer_activations.shape, n_sublayers, -1)
-        # activation_offset_arr = [(0, i * activation_shape[0]) for i in range(n_sublayers)]
-
-        if la_hook_info["biases"][name] is not None:
-            full_biases = la_hook_info["biases"][name]
-            bias_val_arr = full_biases.chunk(n_sublayers, dim=-1)
-            bias_offset_arr = create_offsets(full_biases.shape, n_sublayers, -1)
-            # bias_offset_arr = [i * bias_shape[0] for i in range(n_sublayers)]
-        else:
-            bias_val_arr = [None] * n_sublayers
-            bias_offset_arr = [None] * n_sublayers
-
-        hooked_layers = set()
-        block_layers = {}
-        for i, sublayer in enumerate(sublayer_arr):
-            activations_val = activation_val_arr[i]
-            weights_val = w_val_arr[i]
-            bias_val = bias_val_arr[i]
-            weights_offset = w_offset_arr[i]
-            activation_offset = activation_offset_arr[i]
-            bias_offset = bias_offset_arr[i]
-            block_layers[sublayer] = LALayerData(
-                layer_name=name,
-                tensors={
-                    "activations": ModelTensor(
-                        data=activations_val, idx_offset=activation_offset
-                    ),
-                    "weights": ModelTensor(data=weights_val, idx_offset=weights_offset),
-                    "biases": ModelTensor(data=bias_val, idx_offset=bias_offset),
-                },
-            )
-            hooked_layers.add(sublayer)
-        model_blocks_data.append(ModelBlockLAData(layers=block_layers))
-
-    return ModelActivationData(
-        blocks=model_blocks_data, hooked_layers=list(hooked_layers)
-    )
-
-
 def get_activations_info(
     model_wrapper: ModelWrapper,
     model_inputs,
@@ -1124,6 +1184,7 @@ def get_activations_info(
     # Register hooks on MLP (feed-forward) output layers
     maxabs_all_layers_activations = {}
 
+    # TODO?: add block_idx to have maxabs_all_layers_activations[block_idx][name]
     def get_maxabs_all_layers_hook(name):
         def hook_fn(module, input, output):
             activations = output.detach().cpu()
@@ -1133,16 +1194,19 @@ def get_activations_info(
 
     # for some reason, the array of such dicts is not working: probably, we somehow modify
     # model weights just by registering hooks
-    la_hook_dict = {
-        "activations": {},
-        "weights": {},
-        "inputs": {},
-        "biases": {},
-        "w_transposed": {},
-        "sublayers": {},
-    }
+    la_hook_dict_arr = [
+        {
+            "activations": {},
+            "weights": {},
+            "inputs": {},
+            "biases": {},
+            "w_transposed": {},
+            "sublayers": {},
+        }
+        for _ in range(len(model_wrapper.blocks))
+    ]
 
-    def get_large_activations_hook(name):
+    def get_large_activations_hook(block_idx, name):
         def hook_fn(module, input, output):
             # parts = name.split(".")
             # block_idx = int(parts[0])
@@ -1155,28 +1219,26 @@ def get_activations_info(
             inputs = input[0]
 
             # log.info(f"block_idx: {block_idx}; name: {name}")
-            la_hook_dict["activations"][name] = activations
-            la_hook_dict["inputs"][name] = inputs
-            la_hook_dict["w_transposed"][name] = (
+            la_hook_dict_arr[block_idx]["activations"][name] = activations
+            la_hook_dict_arr[block_idx]["inputs"][name] = inputs
+            la_hook_dict_arr[block_idx]["w_transposed"][name] = (
                 "conv1d" not in str(type(module)).lower()
             )
 
-            name_without_block_idx = ".".join(name.split(".")[1:])
-            if name_without_block_idx not in la_hook_dict["sublayers"]:
-                la_hook_dict["sublayers"][name_without_block_idx] = (
-                    model_wrapper.reverse_layer_map[name_without_block_idx]
-                )
+            la_hook_dict_arr[block_idx]["sublayers"][name] = (
+                model_wrapper.reverse_layer_map[name]
+            )
 
             if hasattr(module, "weight"):
                 weights = module.weight
-                la_hook_dict["weights"][name] = weights
+                la_hook_dict_arr[block_idx]["weights"][name] = weights
                 log.debug(
                     f"{name} w shape: {weights.shape}; weights dtype: {weights.dtype}"
                 )
                 # log.info(f"{name} attrs: {module.__dict__}")
                 if hasattr(module, "bias"):
                     biases = module.bias
-                    la_hook_dict["biases"][name] = biases
+                    la_hook_dict_arr[block_idx]["biases"][name] = biases
                 else:
                     biases = None
                 log.debug(
@@ -1199,9 +1261,9 @@ def get_activations_info(
     blocks_to_hook = la_layers_config.get_blocks_to_hook(len(model_wrapper.blocks))
 
     # register hooks
-    for i, block in enumerate(model_wrapper.blocks):
+    for block_idx, block in enumerate(model_wrapper.blocks):
         # layer_name = f"block_{i}"
-        layer_name = f"{i}"
+        # layer_name = f"{block_idx}"
 
         for sublayer_name, sublayer in block.named_modules():
             # I'm not sure if it's possible to also compute large activations
@@ -1213,15 +1275,16 @@ def get_activations_info(
                 or isinstance(sublayer, pytorch_utils.Conv1D)
                 or isinstance(sublayer, NORM_CLASSES)
             ):
+                # current layer name is "{block_idx}"
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
-                full_layer_name = f"{layer_name}.{sublayer_name}"
+                full_layer_name = f"{block_idx}.{sublayer_name}"
                 hooks.append(
                     sublayer.register_forward_hook(
                         get_maxabs_all_layers_hook(full_layer_name)
                     )
                 )
 
-        if i not in blocks_to_hook:
+        if block_idx not in blocks_to_hook:
             continue
 
         layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
@@ -1233,7 +1296,7 @@ def get_activations_info(
             #     hook_layer_name = f"{layer_name}.{layer_to_hook.layer}"
             # layer = getattr(block, layer_to_hook.layer)
             layer = model_wrapper.get_layer_by_name(layer_to_hook, block)
-            full_layer_name = f"{i}.{layer_to_hook}"
+            full_layer_name = f"{block_idx}.{layer_to_hook}"
             # if not layer_to_hook.sublayer:
             #     raise ValueError(f"sublayer is not set")
 
@@ -1243,75 +1306,27 @@ def get_activations_info(
                 log.info(f"META TENSOR DETECTED: {full_layer_name}")
             log.debug(f"layer: {layer}")
             hooks.append(
-                layer.register_forward_hook(get_large_activations_hook(full_layer_name))
+                layer.register_forward_hook(
+                    get_large_activations_hook(block_idx, layer_to_hook)
+                )
             )
     log.info(f"inferencing with inputs: {model_inputs}")
 
     # if not os.path.exists(DUMP_DIR):
     #     os.makedirs(DUMP_DIR, exist_ok=True)
 
-    # model_wrapper.model.eval()
-    # model_wrapper.model.to("cuda:0")
-    # model_wrapper.model.to("cpu")
     with torch.no_grad():
         log.info(
             f"model_wrapper.model.device: {model_wrapper.model.device}; inputs device: {model_inputs['input_ids'].device}"
         )
-        _ = model_wrapper.model(**model_inputs)
+        _ = model_wrapper._model_original(**model_inputs)
 
-    model_activation_data = build_model_activation_data(la_hook_dict)
-    # log.info(f"model_activation_data: {model_activation_data}")
+    model_activation_data = ModelActivationData(la_hook_dict_arr)
+    log.debug(f"model_activation_data: {model_activation_data}")
 
-    large_activations: list[SingleLargeActivationInfo] = []
-    # if LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION in la_layers_config.layer_type:
-    #     raise NotImplementedError("MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION is not implemented")
-    # else
-    for name, activations in la_hook_dict["activations"].items():
-        inputs = la_hook_dict["inputs"][name]
-        weights = la_hook_dict["weights"][name]
-        biases = la_hook_dict["biases"][name]
-        if process_maxtoken_only:
-            # log.info(f"{name} activations shape: {activations.shape}")
-            activations_argmax = argmax_multidim(activations)
-            # log.info(f"{name} activations_argmax: {activations_argmax}")
-            # log.info(f"inputs shape: {inputs.shape}")
-            # log.info(f"activations shape: {activations.shape}")
-            if len(activations.shape) == 3:
-                token_argmax = activations_argmax[1]
-                activations = activations[:, token_argmax : token_argmax + 1, :]
-                inputs = inputs[:, token_argmax : token_argmax + 1, :]
-            elif len(activations.shape) == 2:
-                token_argmax = activations_argmax[0]
-                activations = activations[token_argmax : token_argmax + 1, :]
-                inputs = inputs[token_argmax : token_argmax + 1, :]
-            else:
-                raise ValueError(f"{name} activations shape: {activations.shape}")
-
-        # log.info(f"{name} activations shape: {activations.shape}")
-        # log.info(f"{name} inputs shape: {inputs.shape}")
-        # log.info(f"{name} biases shape: {biases.shape if biases is not None else None}")
-        # log.info("==========================================")
-        la_idxs_onedim = get_activations_idxs_fn(activations)
-        la_idxs = torch.stack(
-            torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
-        )
-        log.debug(f"processing layer {name}; n_la_idxs: {len(la_idxs)}")
-        for idx in la_idxs:
-            la = get_large_activation(name, la_hook_dict, idx)
-            large_activations.append(la)
-
-    # activations_by_layers = []
-    # for name, activations in la_hook_activations_vals.items():
-    #     activations_by_layers.append(activations.cpu().numpy())
-    #     print(
-    #         f"name: {name}, shape: {activations.shape}, max abs: {activations.abs().max()}"
-    #     )
-
-    # activations_by_layers = np.array(activations_by_layers)
-    # print(f"activations_by_layers: {get_array_info(activations_by_layers)}")
-    # print(
-    #     f"activations_by_layers (abs): {get_array_info(np.abs(activations_by_layers))}"
-    # )
+    large_activations = model_activation_data.get_large_activations(
+        get_activations_idxs_fn
+    )
 
     # Remove hooks
     for h in hooks:
@@ -1329,7 +1344,8 @@ def get_activations_info(
     )
     return ActivationInfo(
         large_activations=large_activations_sorted,
-        all_activations=la_hook_dict["activations"],
+        # all_activations=la_hook_dict_arr["activations"],
+        all_activations=None,
         maxabs_all_layers_activations=maxabs_all_layers_activations,
     )
 
