@@ -248,11 +248,15 @@ if __name__ == "__main__":
     layer_type = (
         LALayerType.ATTN_OUT
         | LALayerType.ATTN_V
-        | LALayerType.ATTN_Q
-        | LALayerType.ATTN_K
+        # | LALayerType.ATTN_Q
+        # | LALayerType.ATTN_K
         | LALayerType.MLP_UP
         | LALayerType.MLP_DOWN
-        # | LALayerType.MLP_GATE
+        | LALayerType.MLP_GATE
+        | LALayerType.POST_ATTN_NORM
+        | LALayerType.INPUT_NORM
+        | LALayerType.PRE_FEEDFORWARD_NORM
+        | LALayerType.POST_FEEDFORWARD_NORM
     )
     # layer_type = LALayerType.ATTN_V
     # layer_type = LALayerType.ATTN_KQVO_MLP_UP_DOWN_INDEPENDENT

@@ -63,8 +63,10 @@ class LALayerType(enum.Flag):
     ATTN_K = enum.auto()
     ATTN_Q = enum.auto()
 
+    INPUT_NORM = enum.auto()
     POST_ATTN_NORM = enum.auto()
-    SECOND_NORM = enum.auto()
+    PRE_FEEDFORWARD_NORM = enum.auto()
+    POST_FEEDFORWARD_NORM = enum.auto()
 
     # TODO:
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
@@ -109,7 +111,7 @@ class ModelWrapper:
             "attn.c_proj": [LALayerType.ATTN_OUT],
             "mlp.c_fc": [LALayerType.MLP_UP],
             "mlp.c_proj": [LALayerType.MLP_DOWN],
-            "ln_1": [LALayerType.SECOND_NORM],
+            "ln_1": [LALayerType.INPUT_NORM],
             "ln_2": [LALayerType.POST_ATTN_NORM],
         },
         "opt": {
@@ -118,7 +120,9 @@ class ModelWrapper:
             "self_attn.v_proj": [LALayerType.ATTN_V],
             "self_attn.out_proj": [LALayerType.ATTN_OUT],
             "self_attn_layer_norm": [LALayerType.POST_ATTN_NORM],
-            "final_layer_norm": [LALayerType.SECOND_NORM],
+            "final_layer_norm": [
+                LALayerType.POST_FEEDFORWARD_NORM
+            ],  # TODO: check if it's correct
             "fc1": [LALayerType.MLP_UP],
             "fc2": [LALayerType.MLP_DOWN],
         },
@@ -128,8 +132,10 @@ class ModelWrapper:
             "self_attn.q_proj": [LALayerType.ATTN_Q],
             "self_attn.v_proj": [LALayerType.ATTN_V],
             "self_attn.o_proj": [LALayerType.ATTN_OUT],
-            "self_attn.post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
-            "self_attn.input_layernorm": [LALayerType.SECOND_NORM],
+            "post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
+            "post_feedforward_layernorm": [LALayerType.POST_FEEDFORWARD_NORM],
+            "pre_feedforward_layernorm": [LALayerType.PRE_FEEDFORWARD_NORM],
+            "input_layernorm": [LALayerType.INPUT_NORM],
             "mlp.up_proj": [LALayerType.MLP_UP],
             "mlp.gate_proj": [LALayerType.MLP_GATE],
             "mlp.down_proj": [LALayerType.MLP_DOWN],
@@ -267,6 +273,7 @@ class SingleLargeActivationInfo:
     inputs: torch.Tensor | None = None
     weights_transposed: bool = True  # false for gpt2 (and for all conv1d layers?)
     offset: int = 0
+    one_dimensional_weight: bool = False
 
     def __str__(self):
         return f"LargeActivationInfo(layer_name={self.layer_name}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
@@ -275,6 +282,9 @@ class SingleLargeActivationInfo:
         return self.__str__()
 
     def get_full_weight_index(self, idx_k):
+        if self.one_dimensional_weight:
+            # TODO? assert that idx_k == self.idx[-1]
+            return idx_k
         idx_k = int(idx_k)
         idx_j = int(self.idx[-1] + self.offset)
         idx = (idx_k, idx_j)
@@ -310,12 +320,16 @@ class SingleLargeActivationInfo:
         # Sometimes the difference is quite large (e.g., 0.03) but usually it's smaller than 1e-3
         # 1e-1 should be fine since it's unlikely that we have all computed values so close when we
         # have errors like using wrong columns/rows.
-        assert np.abs(out_with_bias - self.value) < 1e-1, (
-            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
-        )
-        log.info(
-            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
-        )
+
+        # norms computed differently, we can't check them, so we skip them
+        # TODO: skip ALL norms (somehow check it by LALayerType?)
+        if "norm" not in self.layer_name:
+            assert np.abs(out_with_bias - self.value) < 1e-1, (
+                f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
+            )
+            log.info(
+                f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
+            )
 
         # if (bias == 0) or (bias is None) we set bias_has_same_sign_as_output to False
         bias_has_same_sign_as_output = (out_with_bias < 0 and bias < 0) or (
@@ -519,13 +533,24 @@ def compute_random_dynamics(
             layer = model_wrapper.get_layer_by_name(wi.layer_name)
             full_weight_shape = layer.weight.shape
             new_wi = copy.deepcopy(wi)
-            rand_idx1, rand_idx2 = wi.idx
-            if randomize_first_dim:
-                rand_idx1 = torch.randint(0, full_weight_shape[0], (1,))
-            if randomize_second_dim:
-                rand_idx2 = torch.randint(0, full_weight_shape[1], (1,))
-            new_wi.idx = (rand_idx1, rand_idx2)
-            new_wi.weight_value = layer.weight[rand_idx1, rand_idx2]
+
+            if len(full_weight_shape) == 2:
+                rand_idx1, rand_idx2 = wi.idx
+                if randomize_first_dim:
+                    rand_idx1 = torch.randint(0, full_weight_shape[0], (1,))
+                if randomize_second_dim:
+                    rand_idx2 = torch.randint(0, full_weight_shape[1], (1,))
+                new_wi.idx = (rand_idx1, rand_idx2)
+                new_wi.weight_value = layer.weight[rand_idx1, rand_idx2]
+            elif len(full_weight_shape) == 1:
+                rand_idx1 = wi.idx
+                if randomize_first_dim or randomize_second_dim:
+                    rand_idx1 = torch.randint(0, full_weight_shape[0], (1,))
+                new_wi.idx = rand_idx1
+                new_wi.weight_value = layer.weight[rand_idx1]
+            else:
+                raise ValueError(f"full_weight_shape: {full_weight_shape}")
+
             iinfo.weights_removed[i] = new_wi
 
         remove_weights_from_model(model_wrapper, iinfo.weights_removed)
@@ -894,7 +919,7 @@ def get_topk_activations(
         k_to_get = min(k_to_get, out_abs.shape[0])
         out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
         out_top_K_idxs = out_top_K.indices
-        log.info(f"out_top_K_idxs: {out_top_K_idxs}")
+        log.debug(f"out_top_K_idxs: {out_top_K_idxs}")
         return out_top_K_idxs
 
     activations_info = get_activations_info(
@@ -1128,10 +1153,17 @@ class ModelActivationData:
 
                 for idx in la_idxs:
                     idx = idx.detach().cpu()
-                    if weights_transposed:
-                        la_weights = weights[idx[-1], :].detach().cpu()
+                    one_dimensional_weight = False
+                    if len(weights.shape) == 2:
+                        if weights_transposed:
+                            la_weights = weights[idx[-1], :].detach().cpu()
+                        else:
+                            la_weights = weights[:, idx[-1]].detach().cpu()
+                    elif len(weights.shape) == 1:
+                        one_dimensional_weight = True
+                        la_weights = weights.detach().cpu()
                     else:
-                        la_weights = weights[:, idx[-1]].detach().cpu()
+                        raise ValueError(f"weights shape: {weights.shape}")
 
                     la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
                     assert (
@@ -1140,9 +1172,11 @@ class ModelActivationData:
                         f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
                     )
                     la_value = activations[tuple(idx)].detach().cpu()
-                    la_bias = (
-                        biases[idx[-1]].detach().cpu() if biases is not None else None
-                    )
+
+                    la_bias = None
+                    if biases is not None:
+                        la_bias = biases[idx[-1]].detach().cpu()
+
                     la = SingleLargeActivationInfo(
                         layer_name=layer_name,
                         idx=idx,
@@ -1152,6 +1186,7 @@ class ModelActivationData:
                         value=la_value,
                         weights_transposed=weights_transposed,
                         offset=activation_offset[-1],
+                        one_dimensional_weight=one_dimensional_weight,
                     )
                     if np.any(np.array(la_weights) == 0):
                         log.debug(
@@ -1219,7 +1254,8 @@ def get_activations_info(
             activations = output
             inputs = input[0]
 
-            # log.info(f"block_idx: {block_idx}; name: {name}")
+            # log.info(f"block_idx: {block_idx}; name: {name};  attrs: {module.__dict__}")
+
             la_hook_dict_arr[block_idx]["activations"][name] = activations
             la_hook_dict_arr[block_idx]["inputs"][name] = inputs
             la_hook_dict_arr[block_idx]["w_transposed"][name] = (
@@ -1231,17 +1267,17 @@ def get_activations_info(
             )
 
             if hasattr(module, "weight"):
+                # log.info(f"{block_idx}.{name} has weight")
                 weights = module.weight
                 la_hook_dict_arr[block_idx]["weights"][name] = weights
                 log.debug(
                     f"{name} w shape: {weights.shape}; weights dtype: {weights.dtype}"
                 )
-                # log.info(f"{name} attrs: {module.__dict__}")
+                biases = None
                 if hasattr(module, "bias"):
                     biases = module.bias
-                    la_hook_dict_arr[block_idx]["biases"][name] = biases
-                else:
-                    biases = None
+                la_hook_dict_arr[block_idx]["biases"][name] = biases
+
                 log.debug(
                     f"{name} biases shape: {biases.shape if biases is not None else None}"
                 )
@@ -1289,7 +1325,7 @@ def get_activations_info(
             continue
 
         layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
-        log.debug(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
+        # log.info(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
 
         for layer_to_hook in layer_to_hook_arr:
             # hook_layer_name = layer_name
