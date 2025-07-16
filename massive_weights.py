@@ -1065,7 +1065,8 @@ class ModelActivationData:
                 blocks_str += f"activations: {layer_data.tensors['activations'].data.shape}, {layer_data.tensors['activations'].idx_offset}\n"
                 blocks_str += f"weights:     {layer_data.tensors['weights'].data.shape}, {layer_data.tensors['weights'].idx_offset}, {layer_data.is_w_transposed}\n"
                 blocks_str += f"inputs:      {layer_data.tensors['inputs'].data.shape}, {layer_data.tensors['inputs'].idx_offset}\n"
-                blocks_str += f"biases:      {layer_data.tensors['biases'].data.shape}, {layer_data.tensors['biases'].idx_offset}\n"
+                if layer_data.tensors["biases"].data is not None:
+                    blocks_str += f"biases:      {layer_data.tensors['biases'].data.shape}, {layer_data.tensors['biases'].idx_offset}\n"
                 blocks_str += "\n"
         return f"ModelActivationData(blocks={blocks_str}, la_computed_on={self.la_computed_on}, hooked_layers={self.hooked_layers})"
 
@@ -1110,7 +1111,7 @@ class ModelActivationData:
 
                 layer_name = layer_data.layer_name
 
-                log.info(
+                log.debug(
                     f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}"
                 )
 

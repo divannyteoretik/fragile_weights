@@ -99,7 +99,9 @@ def compute_perplexity(
         #     tokenizer.bos_token is not None
         # ), "Input model must already have a BOS token if using add_start_token=True. Please use a different model, or set add_start_token=False"
         max_tokenized_len = max_length - 1
-        add_start_token = False
+        if tokenizer.bos_token is None:
+            log.warning("tokenizer.bos_token is None, setting add_start_token=False")
+            add_start_token = False
     else:
         max_tokenized_len = max_length
 
