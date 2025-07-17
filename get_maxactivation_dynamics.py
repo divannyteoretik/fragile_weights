@@ -41,13 +41,15 @@ MODEL_LIST = [
     # "HuggingFaceTB/SmolLM3-3B-Base"
     # "facebook/opt-125m",
     # "facebook/opt-1.3b",
-    "gpt2",
+    # "gpt2",
     # "Qwen/Qwen3-1.7B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
     # "microsoft/Phi-3-mini-4k-instruct",
     # # require license
+    "meta-llama/Llama-2-13b-hf",
     # "meta-llama/Llama-3.2-1B",
+    # "meta-llama/Llama-4-Scout-17B-16E",
     # "mistralai/Mistral-7B-v0.1",
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
@@ -90,11 +92,13 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
             model = Gemma3ForCausalLM.from_pretrained(
                 checkpoint,
                 torch_dtype=torch.float16,
+                # device_map="auto",
             )
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 checkpoint,
                 # torch_dtype=torch.float16,
+                # device_map="auto",
             )
         model.eval()
         model.requires_grad_(False)
@@ -103,7 +107,6 @@ def get_maxactivation_dynamics(checkpoint, experiment_info):
             device = "cuda"
         if torch.backends.mps.is_available():
             device = "mps"
-        # device = "cuda" if torch.cuda.is_available() else "cpu"
         model.to(device)
         return model
 
@@ -257,6 +260,8 @@ if __name__ == "__main__":
         | LALayerType.INPUT_NORM
         | LALayerType.PRE_FEEDFORWARD_NORM
         | LALayerType.POST_FEEDFORWARD_NORM
+        | LALayerType.K_NORM
+        | LALayerType.Q_NORM
     )
     # layer_type = LALayerType.ATTN_V
     # layer_type = LALayerType.ATTN_KQVO_MLP_UP_DOWN_INDEPENDENT

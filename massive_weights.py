@@ -67,6 +67,8 @@ class LALayerType(enum.Flag):
     POST_ATTN_NORM = enum.auto()
     PRE_FEEDFORWARD_NORM = enum.auto()
     POST_FEEDFORWARD_NORM = enum.auto()
+    K_NORM = enum.auto()
+    Q_NORM = enum.auto()
 
     # TODO:
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
@@ -133,8 +135,6 @@ class ModelWrapper:
             "self_attn.v_proj": [LALayerType.ATTN_V],
             "self_attn.o_proj": [LALayerType.ATTN_OUT],
             "post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
-            "post_feedforward_layernorm": [LALayerType.POST_FEEDFORWARD_NORM],
-            "pre_feedforward_layernorm": [LALayerType.PRE_FEEDFORWARD_NORM],
             "input_layernorm": [LALayerType.INPUT_NORM],
             "mlp.up_proj": [LALayerType.MLP_UP],
             "mlp.gate_proj": [LALayerType.MLP_GATE],
@@ -142,8 +142,19 @@ class ModelWrapper:
         },
     }
     REVERSE_NET_LAYER_MAP["gemma"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+
     REVERSE_NET_LAYER_MAP["gemma3_text"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["gemma3_text"]["post_feedforward_layernorm"] = [
+        LALayerType.POST_FEEDFORWARD_NORM
+    ]
+    REVERSE_NET_LAYER_MAP["gemma3_text"]["pre_feedforward_layernorm"] = [
+        LALayerType.PRE_FEEDFORWARD_NORM
+    ]
+
     REVERSE_NET_LAYER_MAP["qwen3"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
+    REVERSE_NET_LAYER_MAP["qwen3"]["self_attn.k_norm"] = [LALayerType.K_NORM]
+    REVERSE_NET_LAYER_MAP["qwen3"]["self_attn.q_norm"] = [LALayerType.Q_NORM]
+
     REVERSE_NET_LAYER_MAP["olmo"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
     REVERSE_NET_LAYER_MAP["mistral"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
     REVERSE_NET_LAYER_MAP["smollm3"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
@@ -313,23 +324,40 @@ class SingleLargeActivationInfo:
         inputs = inputs.flatten()
         weights = weights.flatten()
         weights_influence = {}
-        out_summands = inputs.flatten() * weights.flatten()
+
+        if not self.one_dimensional_weight:
+            out_summands = inputs.flatten() * weights.flatten()
+        else:
+            # handling layernorm
+            # it's something like `output = fn(input) * weight`
+            # so if we have a large activation at output[la_idx] we have to remove single weight
+            # at la_idx
+            return [
+                WeightInfo(
+                    layer_name=self.layer_name,
+                    type="weight",
+                    idx=self.get_full_weight_index(self.idx[-1]),
+                    activation_value=float(self.value),
+                    weight_value=self.weights[self.idx[-1]].detach().cpu(),
+                    influence=float(self.value),
+                )
+            ]
 
         out = torch.sum(out_summands)
+
         out_with_bias = out + bias
         # Sometimes the difference is quite large (e.g., 0.03) but usually it's smaller than 1e-3
         # 1e-1 should be fine since it's unlikely that we have all computed values so close when we
         # have errors like using wrong columns/rows.
-
-        # norms computed differently, we can't check them, so we skip them
-        # TODO: skip ALL norms (somehow check it by LALayerType?)
-        if "norm" not in self.layer_name:
-            assert np.abs(out_with_bias - self.value) < 1e-1, (
-                f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
-            )
-            log.info(
-                f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
-            )
+        # WARNING: norms are computed differently, we simply don't check them
+        # WARNING: this check fails when models are converted from fp32 to some low-precision type
+        # (even fp16)
+        assert np.abs(out_with_bias - self.value) < 1e-1, (
+            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
+        )
+        log.info(
+            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
+        )
 
         # if (bias == 0) or (bias is None) we set bias_has_same_sign_as_output to False
         bias_has_same_sign_as_output = (out_with_bias < 0 and bias < 0) or (
@@ -1114,17 +1142,18 @@ class ModelActivationData:
                     # log.info(f"inputs shape: {inputs.shape}")
                     # log.info(f"activations shape: {activations.shape}")
                     if len(activations.shape) == 3:
+                        # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
                         token_argmax = activations_argmax[1]
                         activations = activations[:, token_argmax : token_argmax + 1, :]
                         inputs = inputs[:, token_argmax : token_argmax + 1, :]
                     elif len(activations.shape) == 2:
+                        # attention layer (ATTN_K, ATTN_Q, ATTN_V)
                         token_argmax = activations_argmax[0]
                         activations = activations[token_argmax : token_argmax + 1, :]
                         inputs = inputs[token_argmax : token_argmax + 1, :]
                     else:
-                        raise ValueError(
-                            f"{name} activations shape: {activations.shape}"
-                        )
+                        # attention layernorm (ATTN_K_NORM/ATTN_Q_NORM)
+                        pass
 
                 la_idxs_onedim = get_activations_idxs_fn(activations.contiguous())
                 la_idxs = torch.stack(
@@ -1325,7 +1354,7 @@ def get_activations_info(
             continue
 
         layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
-        # log.info(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
+        log.debug(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
 
         for layer_to_hook in layer_to_hook_arr:
             # hook_layer_name = layer_name
