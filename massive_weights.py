@@ -23,6 +23,7 @@ from transformers.models.mixtral.modeling_mixtral import MixtralRMSNorm
 
 # from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
+import util
 
 # gpt and opt use nn.LayerNorm
 NORM_CLASSES = (
@@ -44,15 +45,18 @@ from util import log
 DUMP_DIR = "INFERENCE_DUMP"
 
 
+SAVE_MAXTOKEN_DATA_ONLY = True
+
+
 # It would be nice to have an arbitrary function (as an argument to get_activations_info)
 # that would get all activations and return a list of layer idxs or layer names to process
 # It would require storing all activations, and it might be really expensive for large models
 # So, for now, let's simplify the problem and set layers explicitly instead.
 
 
-# TODO: use enum.Flag so we can combine multiple layer types
-# and handle MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION separately
+# TODO: handle MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION
 class LALayerType(enum.Flag):
+    _UNUSED = enum.auto()
     MLP_DOWN = enum.auto()
     MLP_UP = enum.auto()
     MLP_GATE = enum.auto()
@@ -82,7 +86,7 @@ class LALayerType(enum.Flag):
 
 # skip - don't work with that layer
 # hook - work with that layer
-class LALayerSelectionType(enum.Enum):
+class BlockSelectionType(enum.Enum):
     SKIP = enum.auto()
     HOOK = enum.auto()
 
@@ -91,9 +95,9 @@ class LALayerSelectionType(enum.Enum):
 # this class represent 'blocks' that we iterate over in the get_activations_info
 # function.
 @dataclass
-class LALayerSelection:
+class BlockSelection:
     idxs: list[int]
-    type: LALayerSelectionType | None = None
+    type: BlockSelectionType | None = None
 
 
 class ModelWrapper:
@@ -150,6 +154,8 @@ class ModelWrapper:
     REVERSE_NET_LAYER_MAP["gemma3_text"]["pre_feedforward_layernorm"] = [
         LALayerType.PRE_FEEDFORWARD_NORM
     ]
+    REVERSE_NET_LAYER_MAP["gemma3_text"]["self_attn.k_norm"] = [LALayerType.K_NORM]
+    REVERSE_NET_LAYER_MAP["gemma3_text"]["self_attn.q_norm"] = [LALayerType.Q_NORM]
 
     REVERSE_NET_LAYER_MAP["qwen3"] = copy.deepcopy(REVERSE_NET_LAYER_MAP["llama"])
     REVERSE_NET_LAYER_MAP["qwen3"]["self_attn.k_norm"] = [LALayerType.K_NORM]
@@ -188,14 +194,14 @@ class ModelWrapper:
         self.blocks = None
         self.init_model_info()
 
+        log.info(f"n_blocks: {len(self.blocks)}")
+
     def init_model_info(self):
         model = self._model_original
         log.info(f"model.device: {model.device}")
         log.info(f"Model type: {type(model)}")
-        if hasattr(model, "module"):  # Handle DataParallel
-            log.info("Found DataParallel, unwrapping via .module")
-            model = model.module
-        elif hasattr(model, "_original_module"):  # Handle device_map="auto"
+
+        if hasattr(model, "_original_module"):  # Handle device_map="auto"
             log.info("Found _original_module, unwrapping...")
             model = model._model_original
 
@@ -238,7 +244,7 @@ class ModelWrapper:
 @dataclass
 class LALayersConfig:
     layer_type: LALayerType
-    layer_selection: LALayerSelection
+    block_selection: BlockSelection
 
     # WARNING: this function modifies the layer_selection object in place
     def get_blocks_to_hook(self, n_blocks):
@@ -251,27 +257,27 @@ class LALayersConfig:
                 return idx + n_blocks
             return idx
 
-        if self.layer_selection is None or self.layer_selection.idxs is None:
-            self.layer_selection = LALayerSelection(
-                idxs=list(range(n_blocks)), type=LALayerSelectionType.HOOK
+        if self.block_selection is None or self.block_selection.idxs is None:
+            self.block_selection = BlockSelection(
+                idxs=list(range(n_blocks)), type=BlockSelectionType.HOOK
             )
-        idxs = self.layer_selection.idxs
+        idxs = self.block_selection.idxs
         idxs = [*map(maybe_convert_idx_to_positive, idxs)]
-        self.layer_selection.idxs = idxs
-        if self.layer_selection.type == LALayerSelectionType.SKIP:
-            blocks_to_skip = set(self.layer_selection.idxs)
-        if self.layer_selection.type == LALayerSelectionType.HOOK:
-            blocks_to_hook = set(self.layer_selection.idxs)
+        self.block_selection.idxs = idxs
+        if self.block_selection.type == BlockSelectionType.SKIP:
+            blocks_to_skip = set(self.block_selection.idxs)
+        if self.block_selection.type == BlockSelectionType.HOOK:
+            blocks_to_hook = set(self.block_selection.idxs)
 
         blocks_to_hook = blocks_to_hook - blocks_to_skip
         return blocks_to_hook
 
-    def get_layers_to_hook(self, model_wrapper: ModelWrapper):
-        res = []
-        for l_type in LALayerType:
-            if l_type in self.layer_type:
-                res.append(model_wrapper.layer_map.get(l_type, None))
-        return set([v for v in res if v is not None])
+    # def get_layers_to_hook(self, model_wrapper: ModelWrapper):
+    #     res = []
+    #     for l_type in LALayerType:
+    #         if l_type in self.layer_type:
+    #             res.append(model_wrapper.layer_map.get(l_type, None))
+    #     return set([v for v in res if v is not None])
 
 
 @dataclass
@@ -332,7 +338,7 @@ class SingleLargeActivationInfo:
             # it's something like `output = fn(input) * weight`
             # so if we have a large activation at output[la_idx] we have to remove single weight
             # at la_idx
-            return [
+            res = [
                 WeightInfo(
                     layer_name=self.layer_name,
                     type="weight",
@@ -342,6 +348,19 @@ class SingleLargeActivationInfo:
                     influence=float(self.value),
                 )
             ]
+            if self.bias is not None:
+                log.info(f"bias in norm {self.layer_name}: {self.bias}")
+                res.append(
+                    WeightInfo(
+                        layer_name=self.layer_name,
+                        type="bias",
+                        idx=self.get_bias_index(),
+                        activation_value=float(self.value),
+                        weight_value=self.bias,
+                        influence=abs(float(self.bias)),
+                    )
+                )
+            return res
 
         out = torch.sum(out_summands)
 
@@ -352,9 +371,9 @@ class SingleLargeActivationInfo:
         # WARNING: norms are computed differently, we simply don't check them
         # WARNING: this check fails when models are converted from fp32 to some low-precision type
         # (even fp16)
-        assert np.abs(out_with_bias - self.value) < 1e-1, (
-            f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
-        )
+        # assert np.abs(out_with_bias - self.value) < 1e-1, (
+        #     f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
+        # )
         log.info(
             f"la: {self}; out_with_bias: {out_with_bias}; out: {out}; bias: {self.bias}"
         )
@@ -398,13 +417,20 @@ class SingleLargeActivationInfo:
             res.append(weight_info)
 
         if self.bias and bias_has_same_sign_as_output:
+            if self.bias.numel() > 1:
+                log.info(
+                    f"================================================== bias shape: {self.bias.shape}, bias index: {self.get_bias_index()}"
+                )
+                bias_value = self.bias[self.get_bias_index()]
+            else:
+                bias_value = self.bias
             bias_info = WeightInfo(
                 layer_name=self.layer_name,
                 type="bias",
                 idx=self.get_bias_index(),
                 activation_value=float(self.value),
-                weight_value=self.bias,
-                influence=abs(float(self.bias)),
+                weight_value=bias_value,
+                influence=abs(float(bias_value)),
             )
             res.append(bias_info)
 
@@ -422,11 +448,7 @@ class SingleLargeActivationInfo:
 class ActivationInfo:
     large_activations: list[SingleLargeActivationInfo]
 
-    # max activations across ALL (linear) layers (even layers we don't remove weights from)
-    maxabs_all_layers_activations: dict[str, float]
-
-    # TODO: should it be a dict for different types of layers (up/down projection, etc.)?
-    all_activations: dict[str, np.ndarray]
+    activation_layers: dict
 
 
 @dataclass
@@ -450,11 +472,84 @@ class WeightInfo:
 @dataclass
 class InferenceInfo:
     input_tokens: list[int]
-    perplexity: float
+    perplexity: float  # TODO: replace by eval_results: dict[str, float]
     cumulative_time_taken: float
     weights_removed: list[WeightInfo]
     activation_info: ActivationInfo
     iteration: int | None = None
+
+
+def transform_weights(
+    model_wrapper: ModelWrapper, weightinfo_arr: list[WeightInfo], transform_fn
+):
+    # Get the correct blocks based on model architecture
+    # Handle different model wrapping cases
+
+    max_n_logged_weights = 5
+    n_logged_weights = min(len(weightinfo_arr), max_n_logged_weights)
+    log.info(
+        f"weightinfo_arr (top {n_logged_weights}): {weightinfo_arr[:n_logged_weights]}"
+    )
+
+    for weightinfo in weightinfo_arr:
+        layer = model_wrapper.get_layer_by_name(weightinfo.layer_name)
+        log.debug(f"layer {weightinfo.layer_name}: {layer}")
+        log.debug(
+            f"layer.weight.shape: {layer.weight.shape}; weightinfo.idx: {weightinfo.idx}"
+        )
+
+        with torch.no_grad():
+            # WARNING: if you implement something new,
+            # check that the model weight and passed weight values are the same
+            # before transformation is applied
+            # This condition holds only if we collected WeightInfos automatically
+            # (they were not created manually with weight values different from the model ones)
+            # and the corresponding weights were not modified after we collected WeightInfos
+            # log.info(f"weightinfo: {weightinfo}")
+            if weightinfo.type == "weight":
+                model_weight_value = layer.weight[weightinfo.idx]
+            elif weightinfo.type == "bias":
+                model_weight_value = layer.bias[weightinfo.idx]
+            else:
+                raise ValueError(f"Unknown weight type: {weightinfo.type}")
+
+            log.debug(f"model weight value: {model_weight_value}")
+            log.debug(f"weight value:       {weightinfo.weight_value}")
+            log.debug(f"f(weight value):    {transform_fn(weightinfo.weight_value)}")
+
+            if weightinfo.type == "weight":
+                layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+            elif weightinfo.type == "bias":
+                layer.bias[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+    # should I return it? I modify the model in place anyway
+    return model_wrapper
+
+
+def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
+    log.info(f"removing {len(weightinfo_arr)} weights from model")
+
+    def transform_fn(x):
+        return 0
+
+    return transform_weights(model, weightinfo_arr, transform_fn)
+
+
+def negate_weights(model, weightinfo_arr: list[WeightInfo]):
+    log.info(f"negating {len(weightinfo_arr)} weights from model")
+
+    def transform_fn(x):
+        return -x
+
+    return transform_weights(model, weightinfo_arr, transform_fn)
+
+
+def restore_weights_to_model(model, weightinfo_arr: list[WeightInfo]):
+    log.info(f"restoring {len(weightinfo_arr)} weights to model")
+
+    def transform_fn(x):
+        return x
+
+    return transform_weights(model, weightinfo_arr, transform_fn)
 
 
 def compute_maxactivation_dynamics(
@@ -462,7 +557,8 @@ def compute_maxactivation_dynamics(
     model_inputs,
     get_activation_info_fn,
     get_weights_fn,
-    eval_fn,
+    transform_weights_fn=remove_weights_from_model,
+    eval_fn=None,
     n_iterations=100,
     # randomize_activations=False,
     # randomize_weights=False,
@@ -481,6 +577,7 @@ def compute_maxactivation_dynamics(
     model_wrapper = ModelWrapper(model)
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
+    # working with a single batch only is supported
     input_tokens_as_list = model_inputs["input_ids"][0].tolist()
 
     inference_infos.append(
@@ -494,6 +591,7 @@ def compute_maxactivation_dynamics(
         )
     )
 
+    n_weights_removed_total = 0
     for i in range(1, n_iterations + 1):
         print(f"========== Iteration {i} ==========")
         activation_info = get_activation_info_fn(model_wrapper, model_inputs)
@@ -506,20 +604,20 @@ def compute_maxactivation_dynamics(
         # WARNING: we assume that the first large activation is the max activation
         print("largest activation: ", activation_info.large_activations[0])
         new_weights_to_remove = get_weights_fn(activation_info.large_activations)
-
+        n_weights_removed_total += len(new_weights_to_remove)
         # if randomize_weights:
         #     for wi in new_weights_to_remove:
         #         rand_idx1 = torch.randint(0, wi.full_weight_shape[0], (1,))
         #         rand_idx2 = torch.randint(0, wi.full_weight_shape[1], (1,))
         #         wi.idx = (rand_idx1, rand_idx2)
 
-        remove_weights_from_model(model_wrapper, new_weights_to_remove)
+        transform_weights_fn(model_wrapper, new_weights_to_remove)
 
         perplexity = None
         if eval_fn is not None:
             perplexity = eval_fn(model_wrapper._model_original)
             print("perplexity: ", perplexity)
-
+        print(f"n_weights_removed_total: {n_weights_removed_total}")
         cumulative_time_taken += time.time() - start_time
         inference_infos.append(
             InferenceInfo(
@@ -535,11 +633,18 @@ def compute_maxactivation_dynamics(
     return inference_infos
 
 
+@dataclass
+class WBInfo:
+    weight: any
+    bias: any
+
+
 def compute_random_dynamics(
     model,
     model_inputs,
     inference_infos: list[InferenceInfo],
-    eval_fn,
+    transform_weights_fn=remove_weights_from_model,
+    eval_fn=None,
     randomize_first_dim=True,
     randomize_second_dim=True,
     seed=0,
@@ -557,31 +662,87 @@ def compute_random_dynamics(
     for iteration, iinfo in enumerate(inference_infos[1:]):
         print(f"========== Iteration {iteration} ==========")
 
+        la_layer_names = [
+            la.layer_name for la in iinfo.activation_info.large_activations
+        ]
+        wb_shapes = {}
+        for la in iinfo.activation_info.large_activations:
+            layer = model_wrapper.get_layer_by_name(la.layer_name)
+            wb_shapes[la.layer_name] = WBInfo(
+                layer.weight.shape, layer.bias.shape if layer.bias is not None else None
+            )
+
+        n_wb_removed_dict = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
+        for wi in iinfo.weights_removed:
+            current_value = getattr(n_wb_removed_dict[wi.layer_name], wi.type)
+            setattr(n_wb_removed_dict[wi.layer_name], wi.type, current_value + 1)
+
+        n_total_weights_removed = len(iinfo.weights_removed)
+
+        wb_random_idxs = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
+        for l_name in la_layer_names:
+            n_wb_removed = n_wb_removed_dict[l_name]
+            if n_wb_removed.weight > 0:
+                w1_max_idx = wb_shapes[l_name].weight[0]
+                w1_idxs = np.random.randint(0, w1_max_idx, (n_wb_removed.weight,))
+                if len(wb_shapes[l_name].weight) > 1:
+                    w2_max_idx = wb_shapes[l_name].weight[1]
+                    w2_idxs = np.random.randint(0, w2_max_idx, (n_wb_removed.weight,))
+                    wb_random_idxs[l_name].weight = np.stack((w1_idxs, w2_idxs), axis=1)
+                else:
+                    wb_random_idxs[l_name].weight = w1_idxs
+            if n_wb_removed.bias > 0:
+                bias_shape = wb_shapes[l_name].bias
+                wb_random_idxs[l_name].bias = np.random.randint(
+                    0, bias_shape, (n_wb_removed.bias,)
+                )
+
+        cur_rand_idx_dict = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
         for i, wi in enumerate(iinfo.weights_removed):
             layer = model_wrapper.get_layer_by_name(wi.layer_name)
             full_weight_shape = layer.weight.shape
             new_wi = copy.deepcopy(wi)
 
-            if len(full_weight_shape) == 2:
-                rand_idx1, rand_idx2 = wi.idx
-                if randomize_first_dim:
-                    rand_idx1 = torch.randint(0, full_weight_shape[0], (1,))
-                if randomize_second_dim:
-                    rand_idx2 = torch.randint(0, full_weight_shape[1], (1,))
-                new_wi.idx = (rand_idx1, rand_idx2)
-                new_wi.weight_value = layer.weight[rand_idx1, rand_idx2]
-            elif len(full_weight_shape) == 1:
-                rand_idx1 = wi.idx
-                if randomize_first_dim or randomize_second_dim:
-                    rand_idx1 = torch.randint(0, full_weight_shape[0], (1,))
-                new_wi.idx = rand_idx1
-                new_wi.weight_value = layer.weight[rand_idx1]
+            idx = util.convert_to_serializable(wi.idx)
+            if hasattr(idx, "__len__"):
+                if len(wi.idx) == 2:
+                    cur_idx_idx = cur_rand_idx_dict[wi.layer_name].weight
+                    rand_idx1, rand_idx2 = wi.idx
+                    if randomize_first_dim:
+                        rand_idx1 = wb_random_idxs[wi.layer_name].weight[cur_idx_idx][0]
+                    if randomize_second_dim:
+                        rand_idx2 = wb_random_idxs[wi.layer_name].weight[cur_idx_idx][1]
+                    new_wi.idx = (rand_idx1, rand_idx2)
+                    new_wi.weight_value = layer.weight[rand_idx1, rand_idx2]
+                    cur_rand_idx_dict[wi.layer_name].weight += 1
+                elif len(wi.idx) == 1:
+                    rand_idx1 = wi.idx
+                    cur_idx_idx = getattr(cur_rand_idx_dict[wi.layer_name], wi.type)
+                    if randomize_first_dim or randomize_second_dim:
+                        rand_idx1 = getattr(wb_random_idxs[wi.layer_name], wi.type)[
+                            cur_idx_idx
+                        ]
+                    new_wi.idx = rand_idx1
+
+                    setattr(new_wi, wi.type, rand_idx1)
+                    setattr(cur_rand_idx_dict[wi.layer_name], wi.type, cur_idx_idx + 1)
+                    new_wi.weight_value = getattr(layer, wi.type)[rand_idx1]
             else:
-                raise ValueError(f"full_weight_shape: {full_weight_shape}")
+                if randomize_first_dim or randomize_second_dim:
+                    cur_idx_idx = getattr(cur_rand_idx_dict[wi.layer_name], wi.type)
+                    rand_idx1 = getattr(wb_random_idxs[wi.layer_name], wi.type)[
+                        cur_idx_idx
+                    ]
+                    new_wi.idx = rand_idx1
+                    log.info(
+                        f"layer name: {wi.layer_name}, type: {wi.type}, shape: {getattr(layer, wi.type).shape}, rand_idx1: {rand_idx1}"
+                    )
+                    new_wi.weight_value = getattr(layer, wi.type)[rand_idx1]
+                    setattr(cur_rand_idx_dict[wi.layer_name], wi.type, cur_idx_idx + 1)
 
             iinfo.weights_removed[i] = new_wi
 
-        remove_weights_from_model(model_wrapper, iinfo.weights_removed)
+        transform_weights_fn(model_wrapper, iinfo.weights_removed)
 
         perplexity = None
         if eval_fn is not None:
@@ -605,156 +766,176 @@ def compute_random_dynamics(
 def get_activation_dynamics_topk_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=1,
+    k_weights_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
-        return get_topk_influential_weights(large_activations, k_per_iteration)
+        return get_topk_influential_weights(large_activations, k_weights_per_iteration)
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_influential_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_influential_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
+        transform_weights_fn=transform_weights_fn,
     )
 
 
 def get_activation_dynamics_topkglobal_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=50,
+    k_weights_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
-        return get_topk_influential_weights_global(large_activations, k_per_iteration)
+        return get_topk_influential_weights_global(
+            large_activations, k_weights_per_iteration
+        )
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_influential_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_influential_weights_fn,
+        transform_weights_fn=transform_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
     )
 
 
 def get_activation_dynamics_zeroing_topkactivations_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_influential_weights_fn(large_activations):
         return get_zeroing_weights_global(large_activations)
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_influential_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_influential_weights_fn,
+        transform_weights_fn=transform_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
     )
 
 
 def get_activation_dynamics_massive_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_massive_weights_fn(large_activations):
-        return get_topk_massive_weights(large_activations, k_per_iteration)
+        return get_topk_massive_weights(large_activations, k_activations_per_iteration)
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_massive_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_massive_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
+        transform_weights_fn=transform_weights_fn,
     )
 
 
 def get_activation_dynamics_maxinput_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=1,
+    k_weights_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_maxinput_weights_fn(large_activations):
-        return get_topk_maxinput_weights(large_activations, k_per_iteration)
+        return get_topk_maxinput_weights(large_activations, k_weights_per_iteration)
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_maxinput_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_maxinput_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
+        transform_weights_fn=transform_weights_fn,
     )
 
 
 def get_activation_dynamics_maxinputglobal_weights(
     model,
     model_inputs,
-    k_per_iteration=1,
+    k_activations_per_iteration=1,
+    k_weights_per_iteration=1,
+    transform_weights_fn=remove_weights_from_model,
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_per_iteration, la_layers_config
+            model, model_inputs, k_activations_per_iteration, la_layers_config
         )
 
     def get_maxinput_weights_fn(large_activations):
-        return get_topk_maxinput_weights_global(large_activations, k_per_iteration)
+        return get_topk_maxinput_weights_global(
+            large_activations, k_weights_per_iteration
+        )
 
     return compute_maxactivation_dynamics(
-        model,
-        model_inputs,
-        get_activations_fn,
-        get_maxinput_weights_fn,
-        eval_fn,
-        n_iterations,
+        model=model,
+        model_inputs=model_inputs,
+        get_activation_info_fn=get_activations_fn,
+        get_weights_fn=get_maxinput_weights_fn,
+        eval_fn=eval_fn,
+        n_iterations=n_iterations,
+        transform_weights_fn=transform_weights_fn,
     )
 
 
@@ -923,8 +1104,14 @@ def filter_repeating_activations(activation_arr: list[SingleLargeActivationInfo]
 
 
 def argmax_multidim(arr):
-    argmax_flattened = torch.argmax(arr.abs().flatten())
-    return tuple(map(int, torch.torch.unravel_index(argmax_flattened, arr.shape)))
+    if isinstance(arr, torch.Tensor):
+        argmax_flattened = torch.argmax(arr.abs().flatten())
+        return tuple(map(int, torch.torch.unravel_index(argmax_flattened, arr.shape)))
+    elif isinstance(arr, np.ndarray):
+        argmax_flattened = np.argmax(arr.abs().flatten())
+        return tuple(map(int, np.unravel_index(argmax_flattened, arr.shape)))
+    else:
+        raise ValueError(f"Unsupported type: {type(arr)}")
 
 
 def get_topk_activations(
@@ -1019,18 +1206,108 @@ class ModelBlockLAData:
     layers: dict[LALayerType, LALayerData]
 
 
-@dataclass
+# @dataclass
+# class MaxActivationInfo:
+#     max_activation_dict_arr: list[dict[str, float]]
+
+#     def max_groupped_by_block(self):
+#         n_blocks = len(self.max_activation_dict_arr)
+#         res = [None for _ in range(n_blocks)]
+#         for block_idx, max_activation_dict in enumerate(self.max_activation_dict_arr):
+#             cur_block_max = 0
+#             for name, cur_max in max_activation_dict.items():
+#                 if cur_max > cur_block_max:
+#                     cur_block_max = cur_max
+#                     res[block_idx] = cur_max
+#         return res
+
+#     def max_groupped_by_layer(self):
+#         n_blocks = len(self.max_activation_dict_arr)
+#         if n_blocks == 0:
+#             return None
+#         layer_types = set(self.max_activation_dict_arr[0].keys())
+#         res = {l_type: 0 for l_type in layer_types}
+
+#         for block_idx, max_activation_dict in enumerate(self.max_activation_dict_arr):
+#             for l_name, cur_max in max_activation_dict.items():
+#                 if cur_max > res[l_name]:
+#                     res[l_name] = cur_max
+#         return res
+
+
+class MaxActivationInfo:
+    def __init__(self, max_activation_dict_arr: list[dict[str, float]]):
+        df_dict = []
+        for block_idx, max_activation_dict in enumerate(max_activation_dict_arr):
+            for l_name, l_max in max_activation_dict.items():
+                df_dict.append(
+                    {
+                        "block_idx": block_idx,
+                        "layer_name": l_name,
+                        "max_activation": l_max,
+                    }
+                )
+        self.df = pd.DataFrame(df_dict)
+
+
+def get_maxtoken_data(activations, inputs=None):
+    activations_argmax = argmax_multidim(activations)
+    # log.info(f"{name} activations_argmax: {activations_argmax}")
+    # log.info(f"inputs shape: {inputs.shape}")
+    # log.info(f"activations shape: {activations.shape}")
+    if len(activations.shape) == 3:
+        # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
+        token_argmax = activations_argmax[1]
+        activations = activations[:, token_argmax, :]
+        if inputs is not None:
+            inputs = inputs[:, token_argmax, :]
+    elif len(activations.shape) == 2:
+        # attention layer (ATTN_K, ATTN_Q, ATTN_V)
+        token_argmax = activations_argmax[0]
+        activations = activations[token_argmax, :]
+        if inputs is not None:
+            inputs = inputs[token_argmax, :]
+    else:
+        # attention layernorm (ATTN_K_NORM/ATTN_Q_NORM)
+        pass
+
+    if inputs is not None:
+        return activations, inputs
+    else:
+        return activations
+
+
+# @dataclass
 class ModelActivationData:
     blocks: list[ModelBlockLAData]
-    la_computed_on: list[LALayerType] | None = None
-    hooked_layers: list[LALayerType] | None = None
 
-    def __init__(self, la_hook_info_arr: list[dict]):
+    # layers directly used to compute large activations
+    la_layers_config: LALayersConfig | None = None
+    # all hooked layers?
+    # hooked_layers: BlockSelection | None = None
+
+    def __init__(self, la_hook_info_arr: list[dict], la_layers_config: LALayersConfig):
+        self.la_hook_info_arr = la_hook_info_arr
+        self.la_layers_config = la_layers_config
         model_blocks_data = []
+        hooked_layers = set()
+
         for block_idx, la_hook_info in enumerate(la_hook_info_arr):
             for name, layer_activations in la_hook_info["activations"].items():
-                # name_without_block_idx = ".".join(name.split(".")[1:])
-                sublayer_arr = la_hook_info["sublayers"][name]
+                # It's not straightforward: we store all hooked layers in this structure.
+                # When the layer is defined in the reverse_layer_map, we use LaLayerType as a key
+                # When it's defined in the model, we use its name from the model.
+                # It's a mess in terms of types, but, in this way, we can store all layers of the
+                # model (not just where we compute LargeActivations and remove weights from)
+                # and compute stats for them. It might be helpful: for example, we may
+                # forget or don't know about some layer in the reverse_layer_map, but we still
+                # will see that it has the largest activation in the model if it has it.
+
+                if name in la_hook_info["sublayers"]:
+                    sublayer_arr = la_hook_info["sublayers"][name]
+                else:
+                    sublayer_arr = [name]
+
                 n_sublayers = len(sublayer_arr)
                 activation_val_arr = layer_activations.chunk(n_sublayers, dim=-1)
                 activation_shape = activation_val_arr[0].shape
@@ -1062,7 +1339,6 @@ class ModelActivationData:
                     bias_val_arr = [None] * n_sublayers
                     bias_offset_arr = [None] * n_sublayers
 
-                hooked_layers = set()
                 block_layers = {}
                 for i, sublayer in enumerate(sublayer_arr):
                     activations_val = activation_val_arr[i]
@@ -1098,15 +1374,57 @@ class ModelActivationData:
 
         self.blocks = model_blocks_data
         self.hooked_layers = list(hooked_layers)
+        log.info(f"======================== hooked_layers: {self.hooked_layers}")
 
-    def get_grouped_activations(self):
-        res = {}
+    def get_grouped_activations(
+        self, layer_type: LALayerType | None = None, maxtoken_only: bool = False
+    ):
+        layers_to_group = set()
+        # return all layers we hooked by default
+        if layer_type is None:
+            layers_to_group = self.hooked_layers
+            log.info(f"======================== hooked_layers: {layers_to_group}")
+        else:
+            # or only specific layers when layer_type is specified (e.g., ATTN_K | ATTN_Q)
+            for l_type in LALayerType:
+                if l_type in layer_type:
+                    layers_to_group.add(l_type)
+
+        res = {l_type: [] for l_type in layers_to_group}
         for block in self.blocks:
             for layer_type, layer_data in block.layers.items():
-                if layer_type not in res:
-                    res[layer_type] = []
-                res[layer_type].append(layer_data.tensors["activations"].data)
+                if layer_type not in layers_to_group:
+                    log.info(
+                        f"skipping {layer_type} since it's not in {layers_to_group}"
+                    )
+                    continue
+
+                activations = layer_data.tensors["activations"].data
+                if maxtoken_only:
+                    activations = get_maxtoken_data(activations)
+                res[layer_type].append(activations)
         return res
+
+    # TODO: get argmax of abs, and then get value (not its abs)
+    def get_max_activations_by_block(self):
+        grouped_activations = self.get_grouped_activations()
+        block_max_arr = [0 for _ in range(len(self.blocks))]
+        for layer_type, activations_arr in grouped_activations.items():
+            for block_idx, activations in enumerate(activations_arr):
+                cur_max = activations.abs().max()
+                if cur_max > block_max_arr[block_idx]:
+                    block_max_arr[block_idx] = cur_max
+        return block_max_arr
+
+    def get_max_activations_by_layer(self):
+        grouped_activations = self.get_grouped_activations()
+        layer_max_dict = defaultdict(int)
+        for layer_type, activations_arr in grouped_activations.items():
+            for block_idx, activations in enumerate(activations_arr):
+                cur_max = activations.abs().max()
+                if cur_max > layer_max_dict[layer_type]:
+                    layer_max_dict[layer_type] = cur_max
+        return layer_max_dict
 
     def __str__(self):
         blocks_str = "\n"
@@ -1121,7 +1439,7 @@ class ModelActivationData:
                 if layer_data.tensors["biases"].data is not None:
                     blocks_str += f"biases:      {layer_data.tensors['biases'].data.shape}, {layer_data.tensors['biases'].idx_offset}\n"
                 blocks_str += "\n"
-        return f"ModelActivationData(blocks={blocks_str}, la_computed_on={self.la_computed_on}, hooked_layers={self.hooked_layers})"
+        return f"ModelActivationData(blocks={blocks_str}, la_layers_config={self.la_layers_config})"
 
     def __repr__(self):
         return self.__str__()
@@ -1131,29 +1449,22 @@ class ModelActivationData:
         self, get_activations_idxs_fn, process_maxtoken_only=True
     ):
         large_activations = []
+        blocks_to_hook = self.la_layers_config.get_blocks_to_hook(len(self.blocks))
         for block_idx, block_data in enumerate(self.blocks):
+            if block_idx not in blocks_to_hook:
+                continue
             for layer_type, layer_data in block_data.layers.items():
+                if isinstance(layer_type, str):
+                    log.info(
+                        f"skipping {layer_type} since it's not in {self.la_layers_config.layer_type}"
+                    )
+                    continue
+                if layer_type not in self.la_layers_config.layer_type:
+                    continue
                 activations = layer_data.tensors["activations"].data
                 inputs = layer_data.tensors["inputs"].data
                 if process_maxtoken_only:
-                    # log.info(f"{name} activations shape: {activations.shape}")
-                    activations_argmax = argmax_multidim(activations)
-                    # log.info(f"{name} activations_argmax: {activations_argmax}")
-                    # log.info(f"inputs shape: {inputs.shape}")
-                    # log.info(f"activations shape: {activations.shape}")
-                    if len(activations.shape) == 3:
-                        # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
-                        token_argmax = activations_argmax[1]
-                        activations = activations[:, token_argmax : token_argmax + 1, :]
-                        inputs = inputs[:, token_argmax : token_argmax + 1, :]
-                    elif len(activations.shape) == 2:
-                        # attention layer (ATTN_K, ATTN_Q, ATTN_V)
-                        token_argmax = activations_argmax[0]
-                        activations = activations[token_argmax : token_argmax + 1, :]
-                        inputs = inputs[token_argmax : token_argmax + 1, :]
-                    else:
-                        # attention layernorm (ATTN_K_NORM/ATTN_Q_NORM)
-                        pass
+                    activations, inputs = get_maxtoken_data(activations, inputs)
 
                 la_idxs_onedim = get_activations_idxs_fn(activations.contiguous())
                 la_idxs = torch.stack(
@@ -1247,15 +1558,15 @@ def get_activations_info(
     process_maxtoken_only: bool = True,
 ):
     # Register hooks on MLP (feed-forward) output layers
-    maxabs_all_layers_activations = {}
+    # maxabs_all_layers_activations_arr = [{} for _ in range(len(model_wrapper.blocks))]
 
-    # TODO?: add block_idx to have maxabs_all_layers_activations[block_idx][name]
-    def get_maxabs_all_layers_hook(name):
-        def hook_fn(module, input, output):
-            activations = output.detach().cpu()
-            maxabs_all_layers_activations[name] = activations.abs().max()
+    # # TODO?: add block_idx to have maxabs_all_layers_activations[block_idx][name]
+    # def get_maxabs_all_layers_hook(block_idx, name):
+    #     def hook_fn(module, input, output):
+    #         activations = output
+    #         maxabs_all_layers_activations_arr[block_idx][name] = activations.abs().max().detach().cpu()
 
-        return hook_fn
+    #     return hook_fn
 
     # for some reason, the array of such dicts is not working: probably, we somehow modify
     # model weights just by registering hooks
@@ -1291,9 +1602,10 @@ def get_activations_info(
                 "conv1d" not in str(type(module)).lower()
             )
 
-            la_hook_dict_arr[block_idx]["sublayers"][name] = (
-                model_wrapper.reverse_layer_map[name]
-            )
+            if name in model_wrapper.reverse_layer_map:
+                la_hook_dict_arr[block_idx]["sublayers"][name] = (
+                    model_wrapper.reverse_layer_map[name]
+                )
 
             if hasattr(module, "weight"):
                 # log.info(f"{block_idx}.{name} has weight")
@@ -1343,39 +1655,39 @@ def get_activations_info(
             ):
                 # current layer name is "{block_idx}"
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
-                full_layer_name = f"{block_idx}.{sublayer_name}"
+                # full_layer_name = f"{block_idx}.{sublayer_name}"
                 hooks.append(
                     sublayer.register_forward_hook(
-                        get_maxabs_all_layers_hook(full_layer_name)
+                        get_large_activations_hook(block_idx, sublayer_name)
                     )
                 )
 
-        if block_idx not in blocks_to_hook:
-            continue
+        # if block_idx not in blocks_to_hook:
+        #     continue
 
-        layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
-        log.debug(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
+        # layer_to_hook_arr = la_layers_config.get_layers_to_hook(model_wrapper)
+        # log.debug(f"layer_to_hook_arr (filtered): {layer_to_hook_arr}")
 
-        for layer_to_hook in layer_to_hook_arr:
-            # hook_layer_name = layer_name
-            # if layer_to_hook.layer:
-            #     hook_layer_name = f"{layer_name}.{layer_to_hook.layer}"
-            # layer = getattr(block, layer_to_hook.layer)
-            layer = model_wrapper.get_layer_by_name(layer_to_hook, block)
-            full_layer_name = f"{block_idx}.{layer_to_hook}"
-            # if not layer_to_hook.sublayer:
-            #     raise ValueError(f"sublayer is not set")
+        # for layername_to_hook in layer_to_hook_arr:
+        #     # hook_layer_name = layer_name
+        #     # if layer_to_hook.layer:
+        #     #     hook_layer_name = f"{layer_name}.{layer_to_hook.layer}"
+        #     # layer = getattr(block, layer_to_hook.layer)
+        #     layer = model_wrapper.get_layer_by_name(layername_to_hook, block)
+        #     full_layer_name = f"{block_idx}.{layername_to_hook}"
+        #     # if not layer_to_hook.sublayer:
+        #     #     raise ValueError(f"sublayer is not set")
 
-            # hook_layer_name = f"{hook_layer_name}.{layer_to_hook.sublayer}"
-            # layer = getattr(layer, layer_to_hook.sublayer)
-            if layer.weight.is_meta:
-                log.info(f"META TENSOR DETECTED: {full_layer_name}")
-            log.debug(f"layer: {layer}")
-            hooks.append(
-                layer.register_forward_hook(
-                    get_large_activations_hook(block_idx, layer_to_hook)
-                )
-            )
+        #     # hook_layer_name = f"{hook_layer_name}.{layer_to_hook.sublayer}"
+        #     # layer = getattr(layer, layer_to_hook.sublayer)
+        #     if layer.weight.is_meta:
+        #         log.info(f"META TENSOR DETECTED: {full_layer_name}")
+        #     log.debug(f"layer: {layer}")
+        #     hooks.append(
+        #         layer.register_forward_hook(
+        #             get_large_activations_hook(block_idx, layername_to_hook)
+        #         )
+        #     )
     log.info(f"inferencing with inputs: {model_inputs}")
 
     # if not os.path.exists(DUMP_DIR):
@@ -1387,7 +1699,10 @@ def get_activations_info(
         )
         _ = model_wrapper._model_original(**model_inputs)
 
-    model_activation_data = ModelActivationData(la_hook_dict_arr)
+    log.info(f"la computed on: {la_layers_config.layer_type}")
+    model_activation_data = ModelActivationData(
+        la_hook_dict_arr, la_layers_config=la_layers_config
+    )
     log.debug(f"model_activation_data: {model_activation_data}")
 
     large_activations = model_activation_data.get_large_activations(
@@ -1402,81 +1717,18 @@ def get_activations_info(
         large_activations, key=lambda x: torch.abs(x.value), reverse=True
     )
     log.info(f"large_activations_sorted: {large_activations_sorted[:10]}")
-    max_a_layer_name, max_a_all_layers = max(
-        maxabs_all_layers_activations.items(), key=lambda x: abs(x[1])
+    # maxabs_acts_arr = [(k,v) for k,v in maxabs_all_layers_activations.items()]
+    # maxabs_acts_arr.sort(key=lambda x: abs(x[1]), reverse=True)
+    # log.info(f"top 10 maxabs activations across ALL layers: {maxabs_acts_arr[:10]}")
+
+    # log.info(
+    #     f"max activation across ALL layers: {max_a_layer_name} = {max_a_all_layers}"
+    # )
+    activation_layers = model_activation_data.get_grouped_activations(
+        maxtoken_only=SAVE_MAXTOKEN_DATA_ONLY
     )
-    log.info(
-        f"max activation across ALL layers: {max_a_layer_name} = {max_a_all_layers}"
-    )
+
     return ActivationInfo(
         large_activations=large_activations_sorted,
-        # all_activations=la_hook_dict_arr["activations"],
-        all_activations=None,
-        maxabs_all_layers_activations=maxabs_all_layers_activations,
+        activation_layers=activation_layers,
     )
-
-
-# TODO? save LayerAccess in WeightInfo or figure out access weights by their names
-def transform_weights(
-    model_wrapper: ModelWrapper, weightinfo_arr: list[WeightInfo], transform_fn
-):
-    # Get the correct blocks based on model architecture
-    # Handle different model wrapping cases
-
-    max_n_logged_weights = 5
-    n_logged_weights = min(len(weightinfo_arr), max_n_logged_weights)
-    log.info(
-        f"weightinfo_arr (top {n_logged_weights}): {weightinfo_arr[:n_logged_weights]}"
-    )
-
-    for weightinfo in weightinfo_arr:
-        layer = model_wrapper.get_layer_by_name(weightinfo.layer_name)
-        log.debug(f"layer {weightinfo.layer_name}: {layer}")
-        log.debug(
-            f"layer.weight.shape: {layer.weight.shape}; weightinfo.idx: {weightinfo.idx}"
-        )
-
-        with torch.no_grad():
-            # WARNING: if you implement something new,
-            # check that the model weight and passed weight values are the same
-            # before transformation is applied
-            # This condition holds only if we collected WeightInfos automatically
-            # (they were not created manually) and the corresponding weights were not modified
-            # after we collected WeightInfos
-            # log.info(f"weightinfo: {weightinfo}")
-            if weightinfo.type == "weight":
-                model_weight_value = layer.weight[weightinfo.idx]
-            elif weightinfo.type == "bias":
-                model_weight_value = layer.bias[weightinfo.idx]
-            else:
-                raise ValueError(f"Unknown weight type: {weightinfo.type}")
-
-            log.debug(f"model weight value: {model_weight_value}")
-            log.debug(f"weight value:       {weightinfo.weight_value}")
-            log.debug(f"f(weight value):    {transform_fn(weightinfo.weight_value)}")
-
-            if weightinfo.type == "weight":
-                layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
-            elif weightinfo.type == "bias":
-                layer.bias[weightinfo.idx] = transform_fn(weightinfo.weight_value)
-
-    # should I return it? I modify the model in place anyway
-    return model_wrapper
-
-
-def remove_weights_from_model(model, weightinfo_arr: list[WeightInfo]):
-    log.info(f"removing {len(weightinfo_arr)} weights from model")
-
-    def transform_fn(x):
-        return 0
-
-    return transform_weights(model, weightinfo_arr, transform_fn)
-
-
-def restore_weights_to_model(model, weightinfo_arr: list[WeightInfo]):
-    log.info(f"restoring {len(weightinfo_arr)} weights to model")
-
-    def transform_fn(x):
-        return x
-
-    return transform_weights(model, weightinfo_arr, transform_fn)

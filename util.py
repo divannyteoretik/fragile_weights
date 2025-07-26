@@ -16,9 +16,12 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-def convert_to_primitive(obj, chunk_size=100):
+def convert_to_serializable(obj, chunk_size=100):
     if isinstance(obj, (enum.Enum, enum.Flag)):
-        return obj.value  # TODO: use str() instead?
+        # int value is not interpretable, but we can easily restore the original value
+        # via EnumClass(int_value) when necessary
+        res = obj.value  # TODO: add str() somewhere?
+        return res
     elif isinstance(obj, torch.Tensor):
         if obj.is_cuda:
             obj = obj.cpu()
@@ -31,7 +34,7 @@ def convert_to_primitive(obj, chunk_size=100):
         for i in range(0, len(obj), chunk_size):
             chunk = obj[i : i + chunk_size]
             for x in chunk:
-                result.append(convert_to_primitive(x))
+                result.append(convert_to_serializable(x))
             del chunk
         return result
     elif isinstance(obj, dict):
@@ -40,7 +43,9 @@ def convert_to_primitive(obj, chunk_size=100):
         for i in range(0, len(items), chunk_size):
             chunk = items[i : i + chunk_size]
             for k, v in chunk:
-                result[k] = convert_to_primitive(v)
+                if isinstance(k, (enum.Enum, enum.Flag)):
+                    k = k.value
+                result[k] = convert_to_serializable(v)
             del chunk
         return result
     elif dataclasses.is_dataclass(obj):
@@ -51,11 +56,17 @@ def convert_to_primitive(obj, chunk_size=100):
             chunk = fields[i : i + chunk_size]
             for field in chunk:
                 value = getattr(obj, field.name)
-                result[field.name] = convert_to_primitive(value)
+                result[field.name] = convert_to_serializable(value)
         del obj
         return result
     elif isinstance(obj, (int, float, str, bool, type(None))):
         return obj
+    elif isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif callable(obj):
+        return obj.__name__
     else:
         raise TypeError(f"Unsupported type: {type(obj)}")
 
@@ -75,7 +86,10 @@ def get_collate_fn_codeparrot(tokenizer):
 def compute_perplexity(
     model, tokenizer, dataset, batch_size=2, max_length=512, add_start_token=True
 ):
-    data = dataset["content"]
+    if "content" in dataset.column_names:
+        data = dataset["content"]
+    else:
+        data = dataset["text"]
     if hasattr(model, "device"):
         device = model.device
     else:
