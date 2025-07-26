@@ -71,6 +71,44 @@ def convert_to_serializable(obj, chunk_size=100):
         raise TypeError(f"Unsupported type: {type(obj)}")
 
 
+def argmax_multidim(arr):
+    if isinstance(arr, torch.Tensor):
+        argmax_flattened = torch.argmax(arr.abs().flatten())
+        return tuple(map(int, torch.torch.unravel_index(argmax_flattened, arr.shape)))
+    elif isinstance(arr, np.ndarray):
+        argmax_flattened = np.argmax(arr.abs().flatten())
+        return tuple(map(int, np.unravel_index(argmax_flattened, arr.shape)))
+    else:
+        raise ValueError(f"Unsupported type: {type(arr)}")
+
+
+def get_maxtoken_data(activations, inputs=None):
+    activations_argmax = argmax_multidim(activations)
+    # log.info(f"{name} activations_argmax: {activations_argmax}")
+    # log.info(f"inputs shape: {inputs.shape}")
+    # log.info(f"activations shape: {activations.shape}")
+    if len(activations.shape) == 3:
+        # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
+        token_argmax = activations_argmax[1]
+        activations = activations[:, token_argmax, :]
+        if inputs is not None:
+            inputs = inputs[:, token_argmax, :]
+    elif len(activations.shape) == 2:
+        # attention layer (ATTN_K, ATTN_Q, ATTN_V)
+        token_argmax = activations_argmax[0]
+        activations = activations[token_argmax, :]
+        if inputs is not None:
+            inputs = inputs[token_argmax, :]
+    else:
+        # attention layernorm (ATTN_K_NORM/ATTN_Q_NORM)
+        pass
+
+    if inputs is not None:
+        return activations, inputs
+    else:
+        return activations
+
+
 def collate_fn_codeparrot(batch, tokenizer):
     # Move the collate function logic here
     # This should contain the same logic that was inside get_collate_fn_codeparrot
