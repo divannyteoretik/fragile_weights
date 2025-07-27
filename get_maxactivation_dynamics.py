@@ -9,6 +9,7 @@ import lz4.frame
 
 import dotenv
 from util import log
+import util
 
 dotenv.load_dotenv()
 
@@ -34,7 +35,7 @@ from util import get_collate_fn_codeparrot, compute_perplexity
 
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
-N_SAMPLES = 10
+N_SAMPLES = 5
 N_ITERATIONS = 50
 CPU_ONLY = False
 
@@ -97,40 +98,9 @@ def get_maxactivation_dynamics(experiment_info):
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
 
-    # device_map = infer_auto_device_map(my_model, max_memory={0: "48GiB", "cpu": "10GiB"})
-    # I can't make device_map="auto" work: the results are different from launch to launch
-    # even with the same seed. Meanwhile I get the same results with a single cpu/gpu
-    os.makedirs("offload_folder", exist_ok=True)
-
-    def load_model(checkpoint):
-        if "gemma-3" in checkpoint:
-            model = Gemma3ForCausalLM.from_pretrained(
-                checkpoint,
-                torch_dtype=torch.float16,
-                device_map="sequential",
-            )
-        else:
-            model = AutoModelForCausalLM.from_pretrained(
-                checkpoint,
-                torch_dtype=torch.float16,
-                device_map="sequential",
-                # device_map="auto",
-                # offload_folder="offload_folder",
-                # offload_state_dict=True,  # Offload weights to disk
-                # low_cpu_mem_usage=True
-            )
-
-        model.eval()
-        model.requires_grad_(False)
-        # device = "cpu"
-        # if torch.cuda.is_available():
-        #     device = "cuda"
-        # if torch.backends.mps.is_available():
-        #     device = "mps"
-        # model.to(device)
-        return model
-
-    model = load_model(checkpoint)
+    model = util.load_model(checkpoint, device_map="sequential")
+    model.eval()
+    model.requires_grad_(False)
     model_wrapper = ModelWrapper(model)
 
     # models_without_pad_token_arr = [
@@ -161,14 +131,24 @@ def get_maxactivation_dynamics(experiment_info):
     model_inputs = {"input_ids": input_tokens_tensor}
 
     def eval_fn(model):
-        print("Computing perplexity")
-        return compute_perplexity(
+        log.info("performing evaluation")
+        ppl = compute_perplexity(
             model,
             tokenizer,
             dataset_for_eval,
         )
 
-    log.info(f"============= model.device: {model.device}")
+        # tasks from the "House of cards: Massive weights..." paper
+        tasks = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
+        # tasks = ["arc_challenge"]
+        arc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
+
+        res = {t: arc_results["results"][t]["acc,none"] for t in tasks}
+        mean_acc = sum(res.values()) / len(res)
+        log.info(f"============= mean_acc: {mean_acc}")
+        res["ppl"] = ppl
+        return res
+
     inference_infos = getinfo_fn(
         model_wrapper=model_wrapper,
         model_inputs=model_inputs,
@@ -219,8 +199,6 @@ def get_maxactivation_dynamics(experiment_info):
     print("converting inference infos to serializable object")
 
     experiment_res = {}
-    # del experiment_info["algorithm"]
-    # del experiment_info["algorithm_args"]
     experiment_res["info"] = experiment_info
     experiment_res["inference_infos"] = inference_infos
     # experiment_res["random_inference_infos"] = random_inference_infos
@@ -242,8 +220,9 @@ if __name__ == "__main__":
 
     topk_k_per_iter_arr = [
         # 1,
-        10,
-        # 100,
+        # 10,
+        # 20,
+        100,
         # 1000,
         # 2000, 4000, 8000
     ]
@@ -274,20 +253,20 @@ if __name__ == "__main__":
     layer_type = (
         LALayerType._UNUSED
         # linear layers
-        | LALayerType.ATTN_OUT
-        | LALayerType.ATTN_V
+        # | LALayerType.ATTN_OUT
+        # | LALayerType.ATTN_V
         # | LALayerType.ATTN_Q
         # | LALayerType.ATTN_K
-        | LALayerType.MLP_UP
-        | LALayerType.MLP_DOWN
-        | LALayerType.MLP_GATE
+        # | LALayerType.MLP_UP
+        # | LALayerType.MLP_DOWN
+        # | LALayerType.MLP_GATE
         # layernorms
         | LALayerType.POST_ATTN_NORM
         | LALayerType.INPUT_NORM
-        | LALayerType.PRE_FEEDFORWARD_NORM
-        | LALayerType.POST_FEEDFORWARD_NORM
-        | LALayerType.K_NORM
-        | LALayerType.Q_NORM
+        # | LALayerType.PRE_FEEDFORWARD_NORM
+        # | LALayerType.POST_FEEDFORWARD_NORM
+        # | LALayerType.K_NORM
+        # | LALayerType.Q_NORM
     )
 
     la_blocks_selection_dict = {

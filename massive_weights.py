@@ -338,12 +338,12 @@ class ModelWrapper:
     REVERSE_LAYER_MAP["gemma"] = copy.deepcopy(REVERSE_LAYER_MAP["llama"])
 
     REVERSE_LAYER_MAP["gemma3_text"] = copy.deepcopy(REVERSE_LAYER_MAP["llama"])
-    REVERSE_LAYER_MAP["gemma3_text"]["post_feedforward_layernorm"] = (
+    REVERSE_LAYER_MAP["gemma3_text"]["post_feedforward_layernorm"] = [
         LALayerType.POST_FEEDFORWARD_NORM
-    )
-    REVERSE_LAYER_MAP["gemma3_text"]["pre_feedforward_layernorm"] = (
+    ]
+    REVERSE_LAYER_MAP["gemma3_text"]["pre_feedforward_layernorm"] = [
         LALayerType.PRE_FEEDFORWARD_NORM
-    )
+    ]
     REVERSE_LAYER_MAP["gemma3_text"]["self_attn.k_norm"] = [LALayerType.K_NORM]
     REVERSE_LAYER_MAP["gemma3_text"]["self_attn.q_norm"] = [LALayerType.Q_NORM]
 
@@ -412,7 +412,7 @@ class ModelWrapper:
         # Get the correct blocks based on model architecture
         # Handle different model wrapping cases
 
-        max_n_logged_weights = 5
+        max_n_logged_weights = 10
         n_logged_weights = min(len(weightinfo_arr), max_n_logged_weights)
         log.info(
             f"weightinfo_arr (top {n_logged_weights}): {weightinfo_arr[:n_logged_weights]}"
@@ -514,7 +514,7 @@ class LALayersConfig:
 @dataclass
 class InferenceInfo:
     input_tokens: list[int]
-    perplexity: float  # TODO: replace by eval_results: dict[str, float]
+    eval_results: dict
     cumulative_time_taken: float
     weights_removed: list[WeightInfo]
     activation_info: ActivationInfo
@@ -539,8 +539,8 @@ def compute_maxactivation_dynamics(
     start_time = time.time()
     # removed_weights = []
     if eval_fn is not None:
-        perplexity = eval_fn(model_wrapper._model_original)
-        print("perplexity: ", perplexity)
+        eval_results = eval_fn(model_wrapper._model_original)
+        log.info("eval_results: ", eval_results)
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
     # working with a single batch only is supported
@@ -550,7 +550,7 @@ def compute_maxactivation_dynamics(
         InferenceInfo(
             iteration=0,
             input_tokens=input_tokens_as_list,
-            perplexity=perplexity,
+            eval_results=eval_results,
             cumulative_time_taken=0,
             weights_removed=[],
             activation_info=activation_info,
@@ -585,17 +585,17 @@ def compute_maxactivation_dynamics(
 
         transform_weights_fn(new_weights_to_remove)
 
-        perplexity = None
+        eval_results = None
         if eval_fn is not None:
-            perplexity = eval_fn(model_wrapper._model_original)
-            log.info(f"===== perplexity: {perplexity} =====")
+            eval_results = eval_fn(model_wrapper._model_original)
+            log.info(f"===== eval_results: {eval_results} =====")
         log.info(f"===== n_weights_removed_total: {n_weights_removed_total} =====")
         cumulative_time_taken += time.time() - start_time
         inference_infos.append(
             InferenceInfo(
                 iteration=i,
                 input_tokens=input_tokens_as_list,
-                perplexity=perplexity,
+                eval_results=eval_results,
                 cumulative_time_taken=cumulative_time_taken,
                 weights_removed=new_weights_to_remove,
                 activation_info=activation_info,
@@ -750,15 +750,19 @@ def compute_random_dynamics(
 #     return res
 
 
-def filter_repeating_activations(activation_arr: list[SingleLargeActivationInfo]):
+def filter_repeating_activations(
+    activation_arr: list[SingleLargeActivationInfo], token_dim: int = -2
+):
     added_idxs = set()
     log.info(f"==================== filtering repeating activations")
     res = []
     for la in activation_arr:
-        idx_no_batch_no_token = int(la.idx[-1])
+        idx_no_batch_no_token = tuple(la.idx[:token_dim]) + (la.idx[token_dim:],)
         activation_descr = (la.layer_type, la.layer_name, idx_no_batch_no_token)
         if activation_descr in added_idxs:
-            # log.info(f"skipping repeating activation: {activation_descr}")
+            log.info(
+                f"skipping repeating activation: {activation_descr}, full idx: {la.idx}"
+            )
             continue
         added_idxs.add(activation_descr)
         res.append(la)
@@ -827,6 +831,8 @@ class ModelActivationData:
         hooked_layers = set()
 
         for block_idx, la_hook_info in enumerate(la_hook_info_arr):
+            log.debug(f"block_idx: {block_idx}")
+            block_layers = {}
             for name, layer_activations in la_hook_info["activations"].items():
                 # It's not straightforward: we store all hooked layers in this structure.
                 # When the layer is defined in the reverse_layer_map, we use LaLayerType as a key
@@ -873,7 +879,6 @@ class ModelActivationData:
                     bias_val_arr = [None] * n_sublayers
                     bias_offset_arr = [None] * n_sublayers
 
-                block_layers = {}
                 for i, sublayer in enumerate(sublayer_arr):
                     activations_val = activation_val_arr[i]
                     weights_val = w_val_arr[i]
@@ -903,12 +908,13 @@ class ModelActivationData:
                         },
                         is_w_transposed=is_w_transposed,
                     )
+                    log.debug(f"adding {sublayer} to hooked_layers")
                     hooked_layers.add(sublayer)
-                model_blocks_data.append(ModelBlockLAData(layers=block_layers))
+            model_blocks_data.append(ModelBlockLAData(layers=block_layers))
 
         self.blocks = model_blocks_data
         self.hooked_layers = list(hooked_layers)
-        log.info(f"======================== hooked_layers: {self.hooked_layers}")
+        log.info(f"hooked_layers: {self.hooked_layers}")
 
     def get_grouped_activations(
         self, layer_type: LALayerType | None = None, maxtoken_only: bool = False
@@ -917,7 +923,7 @@ class ModelActivationData:
         # return all layers we hooked by default
         if layer_type is None:
             layers_to_group = self.hooked_layers
-            log.info(f"======================== hooked_layers: {layers_to_group}")
+            log.debug(f"hooked_layers: {layers_to_group}")
         else:
             # or only specific layers when layer_type is specified (e.g., ATTN_K | ATTN_Q)
             for l_type in LALayerType:
@@ -928,13 +934,14 @@ class ModelActivationData:
         for block in self.blocks:
             for layer_type, layer_data in block.layers.items():
                 if layer_type not in layers_to_group:
-                    log.info(
+                    log.debug(
                         f"skipping {layer_type} since it's not in {layers_to_group}"
                     )
                     continue
 
                 activations = layer_data.tensors["activations"].data
                 if maxtoken_only:
+                    log.debug(f"getting maxtoken for {layer_type}")
                     activations = util.get_maxtoken_data(activations)
                 res[layer_type].append(activations)
         return res
@@ -984,8 +991,13 @@ class ModelActivationData:
     ):
         large_activations = []
         blocks_to_hook = self.la_layers_config.get_blocks_to_hook(len(self.blocks))
+        log.debug(f"blocks_to_hook: {blocks_to_hook}")
+        log.debug(f"n_blocks: {len(self.blocks)}")
         for block_idx, block_data in enumerate(self.blocks):
             if block_idx not in blocks_to_hook:
+                log.debug(
+                    f"skipping block {block_idx} since it's not in {blocks_to_hook}"
+                )
                 continue
             for layer_type, layer_data in block_data.layers.items():
                 if isinstance(layer_type, str):
@@ -994,10 +1006,16 @@ class ModelActivationData:
                     )
                     continue
                 if layer_type not in self.la_layers_config.layer_type:
+                    log.debug(
+                        f"skipping {layer_type} since it's not in {self.la_layers_config.layer_type}"
+                    )
                     continue
                 activations = layer_data.tensors["activations"].data
                 inputs = layer_data.tensors["inputs"].data
                 if process_maxtoken_only:
+                    log.debug(
+                        f"getting maxtoken for {layer_type} ({layer_data.layer_name})"
+                    )
                     activations, inputs = util.get_maxtoken_data(activations, inputs)
 
                 la_idxs_onedim = get_activations_idxs_fn(activations.contiguous())
@@ -1010,7 +1028,7 @@ class ModelActivationData:
 
                 layer_name = layer_data.layer_name
 
-                log.debug(
+                log.info(
                     f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}"
                 )
 

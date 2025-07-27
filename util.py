@@ -7,6 +7,8 @@ import enum
 
 import logging
 
+from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
+
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 logging.basicConfig(
@@ -83,11 +85,32 @@ def argmax_multidim(arr):
 
 
 def get_maxtoken_data(activations, inputs=None):
+    # TODO: check that token dimension is always in the `-2`` dim
+    #
+    # gemma3 inputs:
+    # 0.self_attn.v_proj: [1, 22, 1152]
+    # 0.self_attn.q_norm: [1, 4, 22, 256]
+    # 0.self_attn.k_norm: [1, 1, 22, 256]
+    # 0.self_attn.o_proj: [1, 22, 1024]
+    # 0.post_attention_layernorm: [1, 22, 1152]
+    # 0.pre_feedforward_layernorm: [1, 22, 1152]
+    # 0.mlp.gate_proj: [1, 22, 1152]
+    # 0.mlp.up_proj: [1, 22, 1152]
+    # 0.mlp.down_proj: [1, 22, 6912]
+    # 0.post_feedforward_layernorm: [1, 22, 1152]
+
     activations_argmax = argmax_multidim(activations)
-    # log.info(f"{name} activations_argmax: {activations_argmax}")
-    # log.info(f"inputs shape: {inputs.shape}")
+    # log.info(f"activations_argmax: {activations_argmax}")
+    # if inputs is not None:
+    #     log.info(f"inputs shape: {inputs.shape}")
     # log.info(f"activations shape: {activations.shape}")
-    if len(activations.shape) == 3:
+
+    if len(activations.shape) == 4:
+        token_argmax = activations_argmax[2]
+        activations = activations[:, :, token_argmax, :]
+        if inputs is not None:
+            inputs = inputs[:, :, token_argmax, :]
+    elif len(activations.shape) == 3:
         # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
         token_argmax = activations_argmax[1]
         activations = activations[:, token_argmax, :]
@@ -100,13 +123,62 @@ def get_maxtoken_data(activations, inputs=None):
         if inputs is not None:
             inputs = inputs[token_argmax, :]
     else:
-        # attention layernorm (ATTN_K_NORM/ATTN_Q_NORM)
         pass
+    # log.info(f"after argmax")
+    # log.info(f"activations_argmax: {activations_argmax}")
+    # if inputs is not None:
+    #     log.info(f"inputs shape: {inputs.shape}")
+    # log.info(f"activations shape: {activations.shape}")
 
     if inputs is not None:
         return activations, inputs
     else:
         return activations
+
+
+from lm_eval import simple_evaluate
+import lm_eval
+
+
+def eval_tasks(model, tasks, limit=None):
+    model_eval_wrapped = lm_eval.models.huggingface.HFLM(pretrained=model)
+    results = simple_evaluate(
+        model=model_eval_wrapped,
+        tasks=tasks,
+        # num_fewshot=0,
+        limit=limit,
+    )
+    return results
+
+
+# device_map = infer_auto_device_map(my_model, max_memory={0: "48GiB", "cpu": "10GiB"})
+# I can't make device_map="auto" work: the results are different from launch to launch
+# even with the same seed. Meanwhile I get the same results with a single cpu/gpu
+def load_model(checkpoint, device_map=None):
+    if "gemma-3" in checkpoint:
+        model = Gemma3ForCausalLM.from_pretrained(
+            checkpoint,
+            torch_dtype=torch.float16,
+            device_map=device_map,
+        )
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            checkpoint,
+            torch_dtype=torch.float16,
+            device_map=device_map,
+            # offload_folder="offload_folder",
+            # offload_state_dict=True,  # offload weights to disk
+            # low_cpu_mem_usage=True
+        )
+
+    if device_map is None:
+        device = "cpu"
+        if torch.cuda.is_available():
+            device = "cuda"
+        if torch.backends.mps.is_available():
+            device = "mps"
+        model.to(device)
+    return model
 
 
 def collate_fn_codeparrot(batch, tokenizer):
