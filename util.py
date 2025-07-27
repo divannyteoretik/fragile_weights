@@ -183,8 +183,8 @@ def compute_perplexity(
     ppls = []
     loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
 
-    total_loss = 0.0
-    n_tokens = 0
+    total_loss = np.float64(0.0)
+    n_tokens = np.int64(0)
     for start_index in range(0, len(encoded_texts), batch_size):
         end_index = min(start_index + batch_size, len(encoded_texts))
         encoded_batch = encoded_texts[start_index:end_index]
@@ -216,9 +216,9 @@ def compute_perplexity(
             loss_fct(shift_logits.transpose(1, 2), shift_labels)
             * shift_attention_mask_batch
         ).sum(1)
-        total_loss += loss_batch.sum()
-        n_tokens += shift_attention_mask_batch.sum().cpu()
-    return np.exp(total_loss.cpu() / n_tokens)
+        total_loss += loss_batch.sum().cpu().numpy()
+        n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
+    return np.exp(total_loss / n_tokens)
 
 
 def compute_perplexity_dataloader(
@@ -250,8 +250,8 @@ def compute_perplexity_dataloader(
         pin_memory=True,
         num_workers=n_dataloader_workers,
     )
-    total_loss = 0.0
-    n_tokens = 0
+    total_loss = np.float64(0.0)
+    n_tokens = np.int64(0)
     loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
     with torch.no_grad():
         for batch in dataloader:
@@ -271,9 +271,9 @@ def compute_perplexity_dataloader(
                 loss_fn(shift_logits.transpose(1, 2), shift_labels)
                 * shift_attention_mask_batch
             ).sum(1)  # / shift_attention_mask_batch.sum(1)
-            total_loss += loss.sum()
-            n_tokens += shift_attention_mask_batch.sum().cpu()
+            total_loss += loss.sum().cpu().numpy()
+            n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
 
     log.debug(f"total_loss: {total_loss}")
     log.debug(f"n_tokens: {n_tokens}")
-    return np.exp(total_loss.cpu() / n_tokens)
+    return np.exp(total_loss / n_tokens)
