@@ -4,7 +4,7 @@ import numpy as np
 import dataclasses
 import os
 import enum
-
+from datasets import load_dataset
 import logging
 
 from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
@@ -67,6 +67,8 @@ def convert_to_serializable(obj, chunk_size=100):
         return int(obj)
     elif isinstance(obj, np.floating):
         return float(obj)
+    elif isinstance(obj, torch.dtype):
+        return str(obj)
     elif callable(obj):
         return obj.__name__
     else:
@@ -193,17 +195,53 @@ def get_collate_fn_codeparrot(tokenizer):
     return lambda batch: collate_fn_codeparrot(batch, tokenizer)
 
 
+# taken from https://github.com/huggingface/evaluate/blob/main/measurements/perplexity/perplexity.py#L193
 def compute_perplexity(
-    model, tokenizer, dataset, batch_size=2, max_length=512, add_start_token=True
+    model,
+    tokenizer,
+    dataset,
+    dataset_subset=None,
+    dataset_field="text",
+    dataset_partition="test",
+    seed=0,
+    limit=None,
+    batch_size=2,
+    max_length=512,
+    add_start_token=True,
+    use_dataloader=False,
+    n_dataloader_workers=2,
 ):
-    if "content" in dataset.column_names:
-        data = dataset["content"]
-    else:
-        data = dataset["text"]
-    if hasattr(model, "device"):
-        device = model.device
-    else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dataset = load_dataset(dataset, dataset_subset)[dataset_partition]
+    if limit is not None:
+        dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
+
+    data = dataset[dataset_field]
+
+    # TODO: fix `The current process just got forked, after parallelism has already been used. Disabling parallelism to avoid deadlocks...`
+    if use_dataloader:
+
+        def collate_fn(batch):
+            texts = [item[dataset_field] for item in batch]
+            encodings = tokenizer(
+                texts,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                return_attention_mask=True,
+            )
+            return encodings
+
+        data = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=collate_fn,
+            pin_memory=True,
+            num_workers=n_dataloader_workers,
+        )
+
+    device = next(model.parameters()).device.type
 
     # if batch_size > 1 (which generally leads to padding being required), and
     # if there is not an already assigned pad_token, assign an existing
@@ -229,38 +267,48 @@ def compute_perplexity(
     else:
         max_tokenized_len = max_length
 
-    encodings = tokenizer(
-        data,
-        add_special_tokens=False,
-        padding=True,
-        truncation=True if max_tokenized_len else False,
-        max_length=max_tokenized_len,
-        return_tensors="pt",
-        return_attention_mask=True,
-    ).to(device)
-
-    encoded_texts = encodings["input_ids"]
-    attn_masks = encodings["attention_mask"]
-
-    # check that each input is long enough:
-    if add_start_token:
-        assert torch.all(torch.ge(attn_masks.sum(1), 1)), (
-            "Each input text must be at least one token long."
-        )
+    if use_dataloader:
+        data_iter = data
     else:
-        assert torch.all(torch.ge(attn_masks.sum(1), 2)), (
-            "When add_start_token=False, each input text must be at least two tokens long. Run with add_start_token=True if inputting strings of only one token, and remove all empty input strings."
-        )
+        encodings = tokenizer(
+            data,
+            add_special_tokens=False,
+            padding=True,
+            truncation=True if max_tokenized_len else False,
+            max_length=max_tokenized_len,
+            return_tensors="pt",
+            return_attention_mask=True,
+        ).to(device)
+
+        encoded_texts = encodings["input_ids"]
+        attn_masks = encodings["attention_mask"]
+        data_iter = range(0, len(encoded_texts), batch_size)
+
+        # check that each input is long enough:
+        if add_start_token:
+            assert torch.all(torch.ge(attn_masks.sum(1), 1)), (
+                "Each input text must be at least one token long."
+            )
+        else:
+            assert torch.all(torch.ge(attn_masks.sum(1), 2)), (
+                "When add_start_token=False, each input text must be at least two tokens long. Run with add_start_token=True if inputting strings of only one token, and remove all empty input strings."
+            )
 
     ppls = []
     loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
 
     total_loss = np.float64(0.0)
     n_tokens = np.int64(0)
-    for start_index in range(0, len(encoded_texts), batch_size):
-        end_index = min(start_index + batch_size, len(encoded_texts))
-        encoded_batch = encoded_texts[start_index:end_index]
-        attn_mask = attn_masks[start_index:end_index]
+
+    for iter in data_iter:
+        if not use_dataloader:
+            end_index = min(iter + batch_size, len(encoded_texts))
+            encoded_batch = encoded_texts[iter:end_index]
+            attn_mask = attn_masks[iter:end_index]
+        else:
+            iter = {k: v.to(device) for k, v in iter.items()}
+            encoded_batch = iter["input_ids"]
+            attn_mask = iter["attention_mask"]
 
         if add_start_token:
             bos_tokens_tensor = torch.tensor(
@@ -290,62 +338,4 @@ def compute_perplexity(
         ).sum(1)
         total_loss += loss_batch.sum().cpu().numpy()
         n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
-    return np.exp(total_loss / n_tokens)
-
-
-def compute_perplexity_dataloader(
-    model,
-    tokenizer,
-    dataset,
-    dataset_fields,
-    max_length=512,
-    batch_size=2,
-    n_dataloader_workers=2,
-):
-    def collate_fn(batch):
-        texts = [item[dataset_fields] for item in batch]
-        encodings = tokenizer(
-            texts,
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            return_attention_mask=True,
-        )
-        return encodings
-
-    dataloader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
-        pin_memory=True,
-        num_workers=n_dataloader_workers,
-    )
-    total_loss = np.float64(0.0)
-    n_tokens = np.int64(0)
-    loss_fn = torch.nn.CrossEntropyLoss(reduction="none")
-    with torch.no_grad():
-        for batch in dataloader:
-            if hasattr(model, "device"):
-                batch = {k: v.to(model.device) for k, v in batch.items()}
-            batch["labels"] = batch["input_ids"]  # .clone() # do we need "clone"?
-            # outputs = model(**batch)
-            outputs = model(batch["input_ids"], labels=batch["input_ids"])
-            log.debug(f"batch size: {batch['input_ids'].size(0)}")
-            shift_logits = outputs.logits[..., :-1, :]  # .contiguous()
-            shift_labels = batch["input_ids"][..., 1:]  # .contiguous()
-            shift_attention_mask_batch = batch["attention_mask"][
-                ..., 1:
-            ]  # .contiguous()
-
-            loss = (
-                loss_fn(shift_logits.transpose(1, 2), shift_labels)
-                * shift_attention_mask_batch
-            ).sum(1)  # / shift_attention_mask_batch.sum(1)
-            total_loss += loss.sum().cpu().numpy()
-            n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
-
-    log.debug(f"total_loss: {total_loss}")
-    log.debug(f"n_tokens: {n_tokens}")
     return np.exp(total_loss / n_tokens)

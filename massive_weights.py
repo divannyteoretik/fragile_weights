@@ -540,7 +540,6 @@ def compute_maxactivation_dynamics(
     # removed_weights = []
     if eval_fn is not None:
         eval_results = eval_fn(model_wrapper._model_original)
-        log.info("eval_results: ", eval_results)
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
     # working with a single batch only is supported

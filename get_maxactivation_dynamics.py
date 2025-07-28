@@ -69,10 +69,17 @@ MODEL_LIST = [
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
 
-dataset = load_dataset("codeparrot/codeparrot-clean-valid")["train"]
-# dataset = load_dataset("emozilla/pg19")["train"]
-# dataset = load_dataset("allenai/c4", "en")["train"]
-dataset_for_eval = dataset.train_test_split(test_size=N_SAMPLES, seed=42)["test"]
+EVAL_ACC_TASKS = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
+EVAL_PPL_TASKS = [
+    {"dataset": "emozilla/pg19", "dataset_field": "text", "limit": N_SAMPLES},
+    # {"dataset": "allenai/c4", "dataset_subset": "en", "dataset_field": "text", "limit": N_SAMPLES},
+    {
+        "dataset": "codeparrot/codeparrot-clean-valid",
+        "dataset_field": "content",
+        "dataset_partition": "train",
+        "limit": N_SAMPLES,
+    },
+]
 
 
 def remove_la_weights_and_inputs(inference_info):
@@ -103,22 +110,6 @@ def get_maxactivation_dynamics(experiment_info):
     model.requires_grad_(False)
     model_wrapper = ModelWrapper(model)
 
-    # models_without_pad_token_arr = [
-    #     "gpt2",
-    #     "smol",
-    #     "mistral",
-    #     "llama",
-    # ]
-    # should_add_pad_token = False
-    # for model_name in models_without_pad_token_arr:
-    #     if model_name in checkpoint.lower():
-    #         should_add_pad_token = True
-    #         break
-    # if should_add_pad_token and not tokenizer.pad_token:
-    #     print(f"Setting pad_token to eos_token ({tokenizer.eos_token})")
-    #     tokenizer.pad_token = tokenizer.eos_token
-    #     model.config.pad_token_id = model.config.eos_token_id
-
     device = next(model.parameters()).device
 
     # bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
@@ -132,21 +123,25 @@ def get_maxactivation_dynamics(experiment_info):
 
     def eval_fn(model):
         log.info("performing evaluation")
-        ppl = compute_perplexity(
-            model,
-            tokenizer,
-            dataset_for_eval,
-        )
+        ppl_results = {}
+        for task in EVAL_PPL_TASKS:
+            ppl_results[task["dataset"]] = compute_perplexity(model, tokenizer, **task)
+        mean_ppl = sum(ppl_results.values()) / len(ppl_results)
+        log.info(f"============= mean_ppl: {mean_ppl}")
 
         # tasks from the "House of cards: Massive weights..." paper
         tasks = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
         # tasks = ["arc_challenge"]
         arc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
 
-        res = {t: arc_results["results"][t]["acc,none"] for t in tasks}
-        mean_acc = sum(res.values()) / len(res)
+        acc_results_short = {t: arc_results["results"][t]["acc,none"] for t in tasks}
+        mean_acc = sum(acc_results_short.values()) / len(acc_results_short)
         log.info(f"============= mean_acc: {mean_acc}")
-        res["ppl"] = ppl
+        res = {
+            "ppl": ppl_results,
+            "acc": acc_results_short,
+        }
+        log.info(f"============= eval results: {res}")
         return res
 
     inference_infos = getinfo_fn(
@@ -221,8 +216,9 @@ if __name__ == "__main__":
     topk_k_per_iter_arr = [
         # 1,
         # 10,
-        # 20,
-        100,
+        20,
+        # 100,
+        # 500,
         # 1000,
         # 2000, 4000, 8000
     ]
@@ -244,10 +240,15 @@ if __name__ == "__main__":
     layer_selection_5_first_layers = BlockSelection(
         type=BlockSelectionType.HOOK, idxs=[0, 1, 2, 3, 4]
     )
+    layer_selection_10_first_layers = BlockSelection(
+        type=BlockSelectionType.HOOK, idxs=[*range(10)]
+    )
     layer_selection_3_last_layers = BlockSelection(
+        type=BlockSelectionType.HOOK, idxs=[-3, -2, -1]
+    )
+    layer_selection_all_but_3_last_layers = BlockSelection(
         type=BlockSelectionType.SKIP, idxs=[-3, -2, -1]
     )
-
     layer_selection_all_layers = None
 
     layer_type = (
@@ -255,8 +256,8 @@ if __name__ == "__main__":
         # linear layers
         # | LALayerType.ATTN_OUT
         # | LALayerType.ATTN_V
-        # | LALayerType.ATTN_Q
-        # | LALayerType.ATTN_K
+        # # | LALayerType.ATTN_Q
+        # # | LALayerType.ATTN_K
         # | LALayerType.MLP_UP
         # | LALayerType.MLP_DOWN
         # | LALayerType.MLP_GATE
@@ -271,13 +272,14 @@ if __name__ == "__main__":
 
     la_blocks_selection_dict = {
         # "qwen": BlockSelection(type=BlockSelectionType.HOOK, idxs=[*range(28)]),
-        "all_layers": layer_selection_all_layers,
-        "the_first_layer": layer_selection_the_first_layer,
-        "2_first_layers": layer_selection_2_first_layers,
-        "3_first_layers": layer_selection_3_first_layers,
-        "5_first_layers": layer_selection_5_first_layers,
+        # "all_layers": layer_selection_all_layers,
+        # "the_first_layer": layer_selection_the_first_layer,
+        # "2_first_layers": layer_selection_2_first_layers,
+        # "3_first_layers": layer_selection_3_first_layers,
+        # "5_first_layers": layer_selection_5_first_layers,
+        "10_first_layers": layer_selection_10_first_layers,
         "3_last_layers": layer_selection_3_last_layers,
-        "all_but_3_last_layers": layer_selection_3_last_layers,
+        "all_but_3_last_layers": layer_selection_all_but_3_last_layers,
     }
 
     topk_fn_dict = {
