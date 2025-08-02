@@ -10,7 +10,11 @@ from massive_weights import (
 
 
 def get_topk_activations(
-    model, model_inputs, n_topk, la_layers_config: LALayersConfig | None = None
+    model,
+    model_inputs,
+    n_topk,
+    la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = True,
 ):
     def get_activations_idxs_fn(activations):
         # TODO: check we have tokens dimension only when len(shape) is 3
@@ -37,7 +41,11 @@ def get_topk_activations(
         return out_top_K_idxs
 
     activations_info = get_activations_info(
-        model, model_inputs, get_activations_idxs_fn, la_layers_config
+        model,
+        model_inputs,
+        get_activations_idxs_fn,
+        la_layers_config,
+        process_maxtoken_only=process_maxtoken_only,
     )
 
     # We can look at the algorithm as on the map/reduce pattern:
@@ -64,14 +72,19 @@ def get_topk_activations(
     return activations_info
 
 
-def get_activations_over_threshold(model, model_inputs, threshold=2.0):
+def get_activations_over_threshold(
+    model, model_inputs, threshold=2.0, process_maxtoken_only: bool = True
+):
     def get_activations_idxs_fn(activations):
         out_abs = activations.abs()
         out_i = torch.nonzero(out_abs.flatten() > threshold).flatten()
         return out_i
 
     activations_info = get_activations_info(
-        model, model_inputs, get_activations_idxs_fn
+        model,
+        model_inputs,
+        get_activations_idxs_fn,
+        process_maxtoken_only=process_maxtoken_only,
     )
 
     return activations_info

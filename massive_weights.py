@@ -1178,14 +1178,6 @@ def get_activations_info(
     la_layers_config: LALayersConfig | None = None,
     process_maxtoken_only: bool = True,
 ):
-    # # TODO?: add block_idx to have maxabs_all_layers_activations[block_idx][name]
-    # def get_maxabs_all_layers_hook(block_idx, name):
-    #     def hook_fn(module, input, output):
-    #         activations = output
-    #         maxabs_all_layers_activations_arr[block_idx][name] = activations.abs().max().detach().cpu()
-
-    #     return hook_fn
-
     # for some reason, the array of such dicts is not working: probably, we somehow modify
     # model weights just by registering hooks
     la_hook_dict_arr = [

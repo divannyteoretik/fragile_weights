@@ -2,10 +2,15 @@ from torch.utils.data import DataLoader
 import torch
 import numpy as np
 import dataclasses
+from dataclasses import dataclass
+from itertools import product
+from typing import Any
 import os
 import enum
 from datasets import load_dataset
 import logging
+from lm_eval import simple_evaluate
+import lm_eval
 
 from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
 
@@ -138,10 +143,6 @@ def get_maxtoken_data(activations, inputs=None):
         return activations
 
 
-from lm_eval import simple_evaluate
-import lm_eval
-
-
 def eval_tasks(model, tasks, limit=None):
     model_eval_wrapped = lm_eval.models.huggingface.HFLM(pretrained=model)
     results = simple_evaluate(
@@ -195,6 +196,70 @@ def get_collate_fn_codeparrot(tokenizer):
     return lambda batch: collate_fn_codeparrot(batch, tokenizer)
 
 
+@dataclass
+class NamedGridSearchParam:
+    name: str
+    value: Any
+
+
+# layertype = {"norms_only": smth "linear_only": smth_else}
+# n_blocks_to_hook = [1, 2]
+# grid_search_dict = {"layertype": layertype, "n_blocks_to_hook": n_blocks_to_hook}
+# grid_search_dict_named = paramdict_to_named_paramdict(grid_search_dict)
+# result:
+# {
+#   "layertype": [NamedGridSearchParam(name="norms_only", value=smth), NamedGridSearchParam(name="linear_only", value=smth_else)],
+#   "n_blocks_to_hook": [NamedGridSearchParam(name="1", value=1), NamedGridSearchParam(name="2", value=2)
+# }
+# Then, we can describe experiment with strings like "layertype=norms_only__n_blocks_to_hook=1"
+# and also save readable experiment info in a file
+def paramdict_to_named_paramdict(grid_search_dict):
+    res = {}
+    for param_name, param_values in grid_search_dict.items():
+        if isinstance(param_values, dict):
+            res[param_name] = [
+                NamedGridSearchParam(name=k, value=v) for k, v in param_values.items()
+            ]
+        elif isinstance(param_values, list):
+            res[param_name] = [
+                NamedGridSearchParam(name=str(v), value=v) for v in param_values
+            ]
+        else:
+            raise ValueError(f"Invalid type: {type(param_values)}")
+    return res
+
+
+def grid_search_named(param_grid, experiment_fn):
+    param_names = param_grid.keys()
+    param_values = param_grid.values()
+
+    values_combinations = list(product(*param_values))
+    log.info(f"n_experiments: {len(values_combinations)}")
+    for values in values_combinations:
+        # print(f"values: {values}")
+        # print(f"param_names: {param_names}")
+        # print()
+        param_vals = [v.value for v in values]
+        param_val_names = [v.name for v in values]
+        param_val_names_dict = dict(zip(param_names, param_val_names))
+        param_vals_dict = dict(zip(param_names, param_vals))
+        # print(f"param names: {param_val_names_dict}")
+        # print(f"param vals: {param_vals_dict}")
+
+        experiment_str_parts = map(
+            lambda x: f"{x[0]}={x[1]}", param_val_names_dict.items()
+        )
+        experiment_str = "__".join(sorted(experiment_str_parts))
+        experiment_info = {
+            "experiment_str": experiment_str,
+            "experiment_params": param_vals_dict,
+            "experiment_params_names": param_val_names_dict,
+        }
+        # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
+        experiment_fn(experiment_info)
+
+
+# TODO?: either receive a loaded dataset, or cache loaded datasets in a global dict?
 # taken from https://github.com/huggingface/evaluate/blob/main/measurements/perplexity/perplexity.py#L193
 def compute_perplexity(
     model,

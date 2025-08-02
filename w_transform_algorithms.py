@@ -19,10 +19,15 @@ def get_activation_dynamics_topk_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model_wrapper: ModelWrapper, model_inputs):
         return get_topk_activations(
-            model_wrapper, model_inputs, k_activations_per_iteration, la_layers_config
+            model_wrapper,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_influential_weights_fn(large_activations):
@@ -48,10 +53,15 @@ def get_activation_dynamics_topkglobal_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model_wrapper: ModelWrapper, model_inputs):
         return get_topk_activations(
-            model_wrapper, model_inputs, k_activations_per_iteration, la_layers_config
+            model_wrapper,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_influential_weights_fn(large_activations):
@@ -78,10 +88,15 @@ def get_activation_dynamics_zeroing_topkactivations_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model_wrapper: ModelWrapper, model_inputs):
         return get_topk_activations(
-            model_wrapper, model_inputs, k_activations_per_iteration, la_layers_config
+            model_wrapper,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_influential_weights_fn(large_activations):
@@ -98,7 +113,7 @@ def get_activation_dynamics_zeroing_topkactivations_weights(
     )
 
 
-def get_activation_dynamics_massive_weights(
+def get_activation_dynamics_remove_rows(
     model_wrapper: ModelWrapper,
     model_inputs,
     k_activations_per_iteration=1,
@@ -106,10 +121,15 @@ def get_activation_dynamics_massive_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_activations_per_iteration, la_layers_config
+            model,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_massive_weights_fn(large_activations):
@@ -135,10 +155,15 @@ def get_activation_dynamics_maxinput_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_activations_per_iteration, la_layers_config
+            model,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_maxinput_weights_fn(large_activations):
@@ -164,10 +189,15 @@ def get_activation_dynamics_maxinputglobal_weights(
     eval_fn=None,
     n_iterations=100,
     la_layers_config: LALayersConfig | None = None,
+    process_maxtoken_only: bool = False,
 ):
     def get_activations_fn(model, model_inputs):
         return get_topk_activations(
-            model, model_inputs, k_activations_per_iteration, la_layers_config
+            model,
+            model_inputs,
+            k_activations_per_iteration,
+            la_layers_config,
+            process_maxtoken_only=process_maxtoken_only,
         )
 
     def get_maxinput_weights_fn(large_activations):
