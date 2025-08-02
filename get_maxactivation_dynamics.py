@@ -11,6 +11,7 @@ import dotenv
 from util import log
 import util
 
+
 dotenv.load_dotenv()
 
 from massive_weights import (
@@ -18,6 +19,7 @@ from massive_weights import (
     LALayerType,
     BlockSelectionType,
     BlockSelection,
+    SimpleBlockSelection,
     LALayersConfig,
 )
 from w_transform_algorithms import (
@@ -71,7 +73,7 @@ MODEL_LIST = [
 
 EVAL_ACC_TASKS = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
 EVAL_PPL_TASKS = [
-    {"dataset": "emozilla/pg19", "dataset_field": "text", "limit": N_SAMPLES},
+    # {"dataset": "emozilla/pg19", "dataset_field": "text", "limit": N_SAMPLES},
     # {"dataset": "allenai/c4", "dataset_subset": "en", "dataset_field": "text", "limit": N_SAMPLES},
     {
         "dataset": "codeparrot/codeparrot-clean-valid",
@@ -91,12 +93,15 @@ def remove_la_weights_and_inputs(inference_info):
 def get_maxactivation_dynamics(experiment_info):
     print(experiment_info)
     checkpoint = experiment_info["checkpoint"]
-    experiment_name = experiment_info["fname"]
+    fname_suffix = experiment_info["fname_suffix"]
     getinfo_fn = experiment_info["algorithm"]
     getinfo_fn_args = experiment_info["algorithm_args"]
+    log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
 
     checkpoint_name = checkpoint.replace("/", "_")
-    result_fname = f"inference_infos__{checkpoint_name}__{experiment_name}.msgpack.lz4"
+    result_fname = f"inference_infos__{checkpoint_name}__{fname_suffix}.msgpack.lz4"
+    experiment_info["fname"] = result_fname
+
     if os.path.exists(result_fname):
         print(f"Skipping {checkpoint} because {result_fname} already exists")
         return
@@ -110,6 +115,14 @@ def get_maxactivation_dynamics(experiment_info):
     model.requires_grad_(False)
     model_wrapper = ModelWrapper(model)
 
+    la_layers_config = LALayersConfig(
+        layer_type=experiment_info["la_layer_type"],
+        block_selection=experiment_info["block_selection"].get_block_selection(
+            model_wrapper
+        ),
+    )
+    getinfo_fn_args["la_layers_config"] = la_layers_config
+
     device = next(model.parameters()).device
 
     # bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
@@ -121,22 +134,26 @@ def get_maxactivation_dynamics(experiment_info):
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
 
-    def eval_fn(model):
+    def eval_fn():
         log.info("performing evaluation")
         ppl_results = {}
         for task in EVAL_PPL_TASKS:
             ppl_results[task["dataset"]] = compute_perplexity(model, tokenizer, **task)
+
         mean_ppl = sum(ppl_results.values()) / len(ppl_results)
         log.info(f"============= mean_ppl: {mean_ppl}")
 
+        acc_results_short = {}
         # tasks from the "House of cards: Massive weights..." paper
-        tasks = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
-        # tasks = ["arc_challenge"]
-        arc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
+        # tasks = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
+        # # tasks = ["arc_challenge"]
+        # arc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
 
-        acc_results_short = {t: arc_results["results"][t]["acc,none"] for t in tasks}
-        mean_acc = sum(acc_results_short.values()) / len(acc_results_short)
-        log.info(f"============= mean_acc: {mean_acc}")
+        # acc_results_short = {t: arc_results["results"][t]["acc,none"] for t in tasks}
+        # mean_acc = sum(acc_results_short.values()) / len(acc_results_short)
+
+        # log.info(f"============= mean_acc: {mean_acc}")
+
         res = {
             "ppl": ppl_results,
             "acc": acc_results_short,
@@ -228,29 +245,6 @@ if __name__ == "__main__":
     ]
     experiments = []
 
-    layer_selection_the_first_layer = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[0]
-    )
-    layer_selection_2_first_layers = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[0, 1]
-    )
-    layer_selection_3_first_layers = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[0, 1, 2]
-    )
-    layer_selection_5_first_layers = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[0, 1, 2, 3, 4]
-    )
-    layer_selection_10_first_layers = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[*range(10)]
-    )
-    layer_selection_3_last_layers = BlockSelection(
-        type=BlockSelectionType.HOOK, idxs=[-3, -2, -1]
-    )
-    layer_selection_all_but_3_last_layers = BlockSelection(
-        type=BlockSelectionType.SKIP, idxs=[-3, -2, -1]
-    )
-    layer_selection_all_layers = None
-
     layer_type = (
         LALayerType._UNUSED
         # linear layers
@@ -271,15 +265,11 @@ if __name__ == "__main__":
     )
 
     la_blocks_selection_dict = {
-        # "qwen": BlockSelection(type=BlockSelectionType.HOOK, idxs=[*range(28)]),
-        # "all_layers": layer_selection_all_layers,
-        # "the_first_layer": layer_selection_the_first_layer,
-        # "2_first_layers": layer_selection_2_first_layers,
-        # "3_first_layers": layer_selection_3_first_layers,
-        # "5_first_layers": layer_selection_5_first_layers,
-        "10_first_layers": layer_selection_10_first_layers,
-        "3_last_layers": layer_selection_3_last_layers,
-        "all_but_3_last_layers": layer_selection_all_but_3_last_layers,
+        # "10_first_blocks": SimpleBlockSelection(n_hooked_blocks=10),
+        # "0.3_blocks": SimpleBlockSelection(hooked_ratio=0.3),
+        # "0.5_blocks": SimpleBlockSelection(hooked_ratio=0.5),
+        # "0.7_blocks": SimpleBlockSelection(hooked_ratio=0.7),
+        "all_blocks": SimpleBlockSelection(hooked_ratio=1.0),
     }
 
     topk_fn_dict = {
@@ -291,23 +281,23 @@ if __name__ == "__main__":
         # "maxinput_global": get_activation_dynamics_maxinputglobal_weights,
     }
     for algorithm_name, algorithm_fn in topk_fn_dict.items():
-        for lc_name, block_selection in la_blocks_selection_dict.items():
-            layers_config = LALayersConfig(
-                layer_type=layer_type, block_selection=block_selection
-            )
+        for s_name, simple_block_selection in la_blocks_selection_dict.items():
+            # layers_config = LALayersConfig(
+            #     layer_type=layer_type, block_selection=block_selection
+            # )
             for k_per_iter in topk_k_per_iter_arr:
-                experiment_name = f"{algorithm_name}__{k_per_iter}_per_iter__{n_iterations}_iter__{lc_name}"
+                fname_suffix = f"{algorithm_name}__{k_per_iter}_per_iter__{n_iterations}_iter__{s_name}"
                 experiment_info = {
-                    "fname": experiment_name,
+                    "fname_suffix": fname_suffix,
                     "n_iterations": n_iterations,
                     "algorithm": algorithm_fn,
-                    "layers_config": layers_config,
+                    "block_selection": simple_block_selection,
                     "algorithm_str": algorithm_name,
+                    "la_layer_type": layer_type,
                     "algorithm_args": {
                         # "k_activations_per_iteration": k_per_iter,
                         # "k_weights_per_iteration": k_per_iter,
                         "n_iterations": n_iterations,
-                        "la_layers_config": layers_config,
                         # "transform_weights_fn": model_wrapper.remove_weights,
                     },
                 }

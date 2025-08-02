@@ -79,15 +79,30 @@ class LALayerType(enum.Flag):
 
 @dataclass
 class SingleLargeActivationInfo:
+    # Used for accessing activations in the model: it's passed to WeightInfo,
+    # and then used in ModelWrapper.transform_weights
     layer_name: str
+
+    # Used to filter repeated activations
+    # Also used for accessing activations on serialized Activation Layers (i.e., for plots)
     layer_type: LALayerType
+    block_idx: int
+
+    # index in the LALayerData (e.g., model_blocks_data[0].layers[LALayerType.MLP_DOWN].tensors['weight'])
+    # It can't be used for accessing activations in the original model tensor
+    # (e.g., '0.mlp.down_proj'). We have to add offset to get the index in the original model tensor.
     idx: list[int]
+
     value: float
+
+    offset: int = 0
+
     weights: torch.Tensor | None = None
     bias: torch.Tensor | None = None
+
     inputs: torch.Tensor | None = None
+
     weights_transposed: bool = True  # false for gpt2 (and for all conv1d layers?)
-    offset: int = 0
     one_dimensional_weight: bool = False
 
     def __str__(self):
@@ -254,26 +269,6 @@ class WeightInfo:
     activation_value: torch.Tensor
     weight_value: torch.Tensor
     influence: float | None = None
-
-
-# It would be nice to have an arbitrary function (as an argument to get_activations_info)
-# that would get all activations and return a list of layer idxs or layer names to process
-# It would require storing all activations, and it might be really expensive for large models
-# So, for now, let's simplify the problem and set layers explicitly instead.
-# skip - don't work with that layer
-# hook - work with that layer
-class BlockSelectionType(enum.Enum):
-    SKIP = enum.auto()
-    HOOK = enum.auto()
-
-
-# idxs might be negative, in which case we take layers from the end of the model
-# this class represent 'blocks' that we iterate over in the get_activations_info
-# function.
-@dataclass
-class BlockSelection:
-    idxs: list[int]
-    type: BlockSelectionType | None = None
 
 
 # TODO: hook layers via sublayers (not by iterating over blocks)
@@ -476,6 +471,79 @@ class ModelWrapper:
         return self.transform_weights(weightinfo_arr, transform_fn)
 
 
+# It would be nice to have an arbitrary function (as an argument to get_activations_info)
+# that would get all activations and return a list of layer idxs or layer names to process
+# For now, let's simplify the problem and set layers explicitly instead.
+# skip - don't work with that layer
+# hook - work with that layer
+class BlockSelectionType(enum.Enum):
+    SKIP = enum.auto()
+    HOOK = enum.auto()
+
+
+# idxs might be negative, in which case we take layers from the end of the model
+# this class represent 'blocks' that we iterate over in the get_activations_info
+# function.
+# Examples:
+# layer_selection_the_first_layer = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[0]
+# )
+# layer_selection_2_first_layers = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[0, 1]
+# )
+# layer_selection_3_first_layers = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[0, 1, 2]
+# )
+# layer_selection_5_first_layers = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[0, 1, 2, 3, 4]
+# )
+# layer_selection_10_first_layers = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[*range(10)]
+# )
+# layer_selection_3_last_layers = BlockSelection(
+#     type=BlockSelectionType.HOOK, idxs=[-3, -2, -1]
+# )
+# layer_selection_all_but_3_last_layers = BlockSelection(
+#     type=BlockSelectionType.SKIP, idxs=[-3, -2, -1]
+# )
+# layer_selection_all_layers = None
+@dataclass
+class BlockSelection:
+    idxs: list[int]
+    type: BlockSelectionType | None = None
+
+
+@dataclass
+class SimpleBlockSelection:
+    # e.g., 0.5 means the first 50% of the blocks are hooked
+    hooked_ratio: float | None = None
+
+    # e.g., 10 means the first 10 blocks are hooked (or less if there are less than 10 blocks)
+    n_hooked_blocks: int | None = None
+
+    def __post_init__(self):
+        if self.hooked_ratio is not None and self.n_hooked_blocks is not None:
+            raise ValueError(
+                "Only one of hooked_ratio or n_hooked_blocks should be provided"
+            )
+        if self.hooked_ratio is None and self.n_hooked_blocks is None:
+            raise ValueError(
+                "One of hooked_ratio or n_hooked_blocks should be provided"
+            )
+
+    def get_block_selection(self, model_wrapper: ModelWrapper):
+        n_total_blocks = len(model_wrapper.blocks)
+        log.info(f"n_total_blocks in the model: {n_total_blocks}")
+        if self.hooked_ratio is not None:
+            n_hooked_blocks = int(np.round(n_total_blocks * self.hooked_ratio))
+        elif self.n_hooked_blocks is not None:
+            n_hooked_blocks = min(self.n_hooked_blocks, n_total_blocks)
+        log.info(f"hooking the first {n_hooked_blocks} blocks")
+        return BlockSelection(
+            idxs=list(range(n_hooked_blocks)), type=BlockSelectionType.HOOK
+        )
+
+
 @dataclass
 class LALayersConfig:
     layer_type: LALayerType
@@ -539,7 +607,7 @@ def compute_maxactivation_dynamics(
     start_time = time.time()
     # removed_weights = []
     if eval_fn is not None:
-        eval_results = eval_fn(model_wrapper._model_original)
+        eval_results = eval_fn()
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
     # working with a single batch only is supported
@@ -586,7 +654,7 @@ def compute_maxactivation_dynamics(
 
         eval_results = None
         if eval_fn is not None:
-            eval_results = eval_fn(model_wrapper._model_original)
+            eval_results = eval_fn()
             log.info(f"===== eval_results: {eval_results} =====")
         log.info(f"===== n_weights_removed_total: {n_weights_removed_total} =====")
         cumulative_time_taken += time.time() - start_time
@@ -716,7 +784,7 @@ def compute_random_dynamics(
 
         perplexity = None
         if eval_fn is not None:
-            perplexity = eval_fn(model_wrapper._model_original)
+            perplexity = eval_fn()
             print("perplexity: ", perplexity)
 
         cumulative_time_taken += time.time() - start_time
@@ -756,8 +824,8 @@ def filter_repeating_activations(
     log.info(f"==================== filtering repeating activations")
     res = []
     for la in activation_arr:
-        idx_no_batch_no_token = tuple(la.idx[:token_dim]) + (la.idx[token_dim:],)
-        activation_descr = (la.layer_type, la.layer_name, idx_no_batch_no_token)
+        idx_no_token = tuple(la.idx[:token_dim]) + (la.idx[token_dim:],)
+        activation_descr = (la.layer_type, la.block_idx, idx_no_token)
         if activation_descr in added_idxs:
             log.info(
                 f"skipping repeating activation: {activation_descr}, full idx: {la.idx}"
@@ -1071,6 +1139,7 @@ class ModelActivationData:
                     la = SingleLargeActivationInfo(
                         layer_name=layer_name,
                         layer_type=layer_type,
+                        block_idx=block_idx,
                         idx=idx,
                         weights=la_weights,
                         bias=la_bias,
