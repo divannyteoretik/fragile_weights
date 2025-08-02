@@ -167,9 +167,9 @@ def get_maxactivation_dynamics(experiment_info):
         acc_results_short = {}
         if EVAL_ACC:
             tasks = EVAL_ACC_TASKS
-            arc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
+            acc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
             acc_results_short = {
-                t: arc_results["results"][t]["acc,none"] for t in tasks
+                t: acc_results["results"][t]["acc,none"] for t in tasks
             }
             mean_acc = sum(acc_results_short.values()) / len(acc_results_short)
         res_short = {

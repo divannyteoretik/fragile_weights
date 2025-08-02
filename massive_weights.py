@@ -655,7 +655,6 @@ def compute_maxactivation_dynamics(
         eval_results = None
         if eval_fn is not None:
             eval_results = eval_fn()
-            log.info(f"===== eval_results: {eval_results} =====")
         log.info(f"===== n_weights_removed_total: {n_weights_removed_total} =====")
         cumulative_time_taken += time.time() - start_time
         inference_infos.append(
