@@ -954,7 +954,7 @@ class ModelActivationData:
         for block_idx, la_hook_info in enumerate(la_hook_info_arr):
             expert_blocks = None
             if experts_info:
-                expert_blocks = [None] * n_experts
+                expert_blocks = [{} for _ in range(n_experts)]
             log.debug(f"block_idx: {block_idx}")
             block_layers = {}
             # log.info(f"la_hook_info: {util.get_dict_structure(la_hook_info)}")
@@ -1038,8 +1038,8 @@ class ModelActivationData:
                         if name.startswith(expert_prefix):
                             expert_suffix = name[len(expert_prefix) :]
                             expert_idx = int(expert_suffix.split(".")[0])
-                            assert expert_blocks[expert_idx] is None
-                            expert_blocks[expert_idx] = layer_data
+                            assert sublayer not in expert_blocks[expert_idx]
+                            expert_blocks[expert_idx][sublayer] = layer_data
                     else:
                         block_layers[sublayer] = layer_data
                     log.debug(f"adding {sublayer} to hooked_layers")
@@ -1121,44 +1121,6 @@ class ModelActivationData:
         # we can make a dict for block and non-block layers:
         # {"blocks": res_blocks, "non_blocks": {"some_layer": [...], "another_layer": [...], }}
         return res_blocks
-
-    # def get_grouped_activations(
-    #     self, layer_type: LALayerType | None = None, maxtoken_only: bool = False
-    # ):
-    #     layers_to_group = set()
-    #     # return all layers we hooked by default
-    #     if layer_type is None:
-    #         layers_to_group = self.hooked_layers
-    #         log.debug(f"hooked_layers: {layers_to_group}")
-    #     else:
-    #         # or only specific layers when layer_type is specified (e.g., ATTN_K | ATTN_Q)
-    #         for l_type in LALayerType:
-    #             if l_type in layer_type:
-    #                 layers_to_group.add(l_type)
-
-    #     blocks = {"data"
-
-    #     for block in self.blocks:
-    #         for layer_type, layer_data in block.layers.items():
-    #             if layer_type not in layers_to_group:
-    #                 log.debug(
-    #                     f"skipping {layer_type} since it's not in {layers_to_group}"
-    #                 )
-    #                 continue
-
-    #             activations = layer_data.tensors["activations"].data
-    #             if maxtoken_only:
-    #                 log.debug(f"getting maxtoken for {layer_type}")
-    #                 activations = util.get_maxtoken_data(activations)
-    #             if layer_type in blocks:
-    #                 blocks[layer_type].append(activations)
-    #             else:
-    #                 blocks[layer_type] = [activations]
-    #     res = {
-    #         "blocks": blocks,
-    #         "experts": block.expert_blocks,
-    #     }
-    #     return res
 
     def __str__(self):
         blocks_str = "\n"
@@ -1319,6 +1281,15 @@ class ModelActivationData:
                     )
                     large_activations.extend(expert_block_la_arr)
 
+        # so we add largest values first, and skip smaller one when we filter repeating activations
+        # TODO: we can reduce computational complexity and remove this sorting by filtering each
+        # layer separately. It will work if we receive activations in descending order of their values
+        # for each layer. It's already the case for torch.topk, but I leave this sorting for now
+        # just as a redundant operation
+        log.info(f"sorting large activations by value")
+        large_activations = sorted(
+            large_activations, key=lambda x: abs(x.value), reverse=True
+        )
         # WARNING: is it always necessary to filter repeating activations?
         size_before_filtering = len(large_activations)
         large_activations = self.filter_repeating_activations(large_activations)

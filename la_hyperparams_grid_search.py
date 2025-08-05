@@ -59,12 +59,12 @@ class InputTokensType(enum.Enum):
 
 
 MODEL_LIST = [
-    "HuggingFaceTB/SmolLM2-135M",
+    # "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
     # "HuggingFaceTB/SmolLM3-3B-Base"
     # "facebook/opt-125m",
     # "facebook/opt-1.3b",
-    "gpt2",
+    # "gpt2",
     # "Qwen/Qwen3-0.6B",
     # "Qwen/Qwen3-1.7B",
     # "Qwen/Qwen3-8B",
@@ -72,11 +72,11 @@ MODEL_LIST = [
     # "Qwen/Qwen3-32B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
-    # "microsoft/Phi-3-mini-4k-instruct",
+    "microsoft/Phi-3-mini-4k-instruct",
     # "microsoft/Phi-3-medium-128k-instruct",
     # # require license
     # "meta-llama/Llama-2-13b-hf",
-    "meta-llama/Llama-3.2-1B",
+    # "meta-llama/Llama-3.2-1B",
     # "meta-llama/Llama-4-Scout-17B-16E",
     # "mistralai/Mistral-7B-v0.1",
     # "mistralai/Mixtral-8x7B-v0.1",
@@ -102,6 +102,8 @@ EVAL_PPL_TASKS = [
         "dataset_partition": "train",
     },
 ]
+
+from eval_util import eval_tasks_cached
 
 
 def remove_la_weights_and_inputs(inference_info):
@@ -195,7 +197,8 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
         acc_results_short = {}
         if EVAL_ACC:
             tasks = EVAL_ACC_TASKS
-            acc_results = util.eval_tasks(model, tasks, limit=n_samples)
+            # acc_results = util.eval_tasks(model, tasks, limit=n_samples)
+            acc_results = eval_tasks_cached(model, tasks, limit=n_samples)
             acc_results_short = {
                 t: acc_results["results"][t]["acc,none"] for t in tasks
             }
@@ -368,7 +371,7 @@ if __name__ == "__main__":
         "all": layer_type_all,
         # "postattn_norms_only": layer_type_postattn_norms_only,
         "norms_only": layer_type_norms_only,
-        # "linear_only": layer_type_linear_only,
+        "linear_only": layer_type_linear_only,
     }
 
     la_blocks_selection_dict = {
