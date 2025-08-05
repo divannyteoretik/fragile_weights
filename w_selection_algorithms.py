@@ -26,6 +26,7 @@ def get_topk_maxinput_weights(
             WeightInfo(
                 layer_name=la.layer_name,
                 idx=idx,
+                type="weight",
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
             )
@@ -39,7 +40,10 @@ def get_topk_maxinput_weights_global(
     topk_weights = []
 
     topk_inputs = []
-    # some weights might be zero, so we need to take more inputs to be sure
+    # some weights might already be zero, so we need to take more inputs to be sure
+    # that we don't process the same weight multiple times
+    # WARNING: it works only with weight zeroing, and doesn't work with
+    # general weight transformation (e.g., negation)
     n_topk_inputs_to_take = max(2 * n_topk_weights, 20)
     for la_idx, la in enumerate(large_activations):
         la_topk_inputs = torch.argsort(torch.abs(la.inputs), descending=True)[
@@ -65,6 +69,7 @@ def get_topk_maxinput_weights_global(
             WeightInfo(
                 layer_name=la.layer_name,
                 idx=idx,
+                type="weight",
                 activation_value=val,
                 weight_value=weight_val,
             )

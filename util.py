@@ -85,52 +85,46 @@ def argmax_multidim(arr):
         argmax_flattened = torch.argmax(arr.abs().flatten())
         return tuple(map(int, torch.torch.unravel_index(argmax_flattened, arr.shape)))
     elif isinstance(arr, np.ndarray):
-        argmax_flattened = np.argmax(arr.abs().flatten())
+        argmax_flattened = np.argmax(np.abs(arr).flatten())
         return tuple(map(int, np.unravel_index(argmax_flattened, arr.shape)))
     else:
         raise ValueError(f"Unsupported type: {type(arr)}")
 
 
-def get_maxtoken_data(activations, inputs=None):
-    # TODO: check that token dimension is always in the `-2`` dim
-    #
-    # gemma3 inputs:
-    # 0.self_attn.v_proj: [1, 22, 1152]
-    # 0.self_attn.q_norm: [1, 4, 22, 256]
-    # 0.self_attn.k_norm: [1, 1, 22, 256]
-    # 0.self_attn.o_proj: [1, 22, 1024]
-    # 0.post_attention_layernorm: [1, 22, 1152]
-    # 0.pre_feedforward_layernorm: [1, 22, 1152]
-    # 0.mlp.gate_proj: [1, 22, 1152]
-    # 0.mlp.up_proj: [1, 22, 1152]
-    # 0.mlp.down_proj: [1, 22, 6912]
-    # 0.post_feedforward_layernorm: [1, 22, 1152]
-
+def get_maxtoken_data(activations, inputs=None, token_dim=1):
     activations_argmax = argmax_multidim(activations)
     # log.info(f"activations_argmax: {activations_argmax}")
     # if inputs is not None:
     #     log.info(f"inputs shape: {inputs.shape}")
     # log.info(f"activations shape: {activations.shape}")
 
-    if len(activations.shape) == 4:
-        token_argmax = activations_argmax[2]
-        activations = activations[:, :, token_argmax, :]
-        if inputs is not None:
-            inputs = inputs[:, :, token_argmax, :]
-    elif len(activations.shape) == 3:
-        # mlp layer (MLP_UP, MLP_DOWN, MLP_GATE)
-        token_argmax = activations_argmax[1]
-        activations = activations[:, token_argmax, :]
-        if inputs is not None:
-            inputs = inputs[:, token_argmax, :]
-    elif len(activations.shape) == 2:
-        # attention layer (ATTN_K, ATTN_Q, ATTN_V)
-        token_argmax = activations_argmax[0]
-        activations = activations[token_argmax, :]
-        if inputs is not None:
-            inputs = inputs[token_argmax, :]
-    else:
-        pass
+    # WARNING: we select everything with slices since we have to preserve
+    # the original len(shape(activations))
+    # If activations shape is different the filter_repeating_activations
+    # function will not work
+    n_dims_before = len(activations.shape)
+    token_argmax = activations_argmax[token_dim]
+
+    # Create a list of slice objects, all full slices except for token_dim
+    slices = []
+    token_dim_nonnegative = (
+        token_dim if token_dim >= 0 else len(activations.shape) + token_dim
+    )
+    token_dim = token_dim_nonnegative
+    for i in range(len(activations.shape)):
+        if i == token_dim:
+            cur_slice = slice(token_argmax, token_argmax + 1)
+            slices.append(cur_slice)
+        else:
+            cur_slice = slice(None)
+            slices.append(cur_slice)
+    slices = tuple(slices)
+    activations = activations[slices]
+    if inputs is not None:
+        inputs = inputs[slices]
+    n_dims_after = len(activations.shape)
+    assert n_dims_after == n_dims_before, "n_dims_after != n_dims_before"
+    assert activations.shape[token_dim] == 1, "activations.shape[token_dim] != 1"
     # log.info(f"after argmax")
     # log.info(f"activations_argmax: {activations_argmax}")
     # if inputs is not None:
@@ -148,10 +142,20 @@ def eval_tasks(model, tasks, limit=None):
     results = simple_evaluate(
         model=model_eval_wrapped,
         tasks=tasks,
+        cache_requests=True,
         # num_fewshot=0,
         limit=limit,
     )
     return results
+
+
+def get_dict_structure(d):
+    if isinstance(d, dict):
+        return {k: get_dict_structure(v) for k, v in d.items()}
+    elif isinstance(d, (list, tuple)):
+        return [get_dict_structure(x) for x in d]
+    else:
+        return str(type(d))
 
 
 # device_map = infer_auto_device_map(my_model, max_memory={0: "48GiB", "cpu": "10GiB"})
@@ -261,10 +265,13 @@ def grid_search_named(param_grid, experiment_fn):
 
 # TODO?: either receive a loaded dataset, or cache loaded datasets in a global dict?
 # taken from https://github.com/huggingface/evaluate/blob/main/measurements/perplexity/perplexity.py#L193
+PPL_DATASET_CACHE = {}
+
+
 def compute_perplexity(
     model,
     tokenizer,
-    dataset,
+    dataset_name,
     dataset_subset=None,
     dataset_field="text",
     dataset_partition="test",
@@ -276,9 +283,13 @@ def compute_perplexity(
     use_dataloader=False,
     n_dataloader_workers=2,
 ):
-    dataset = load_dataset(dataset, dataset_subset)[dataset_partition]
-    if limit is not None:
-        dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
+    if dataset_name not in PPL_DATASET_CACHE:
+        dataset = load_dataset(dataset_name, dataset_subset)[dataset_partition]
+        if limit is not None:
+            dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
+        PPL_DATASET_CACHE[dataset_name] = dataset
+    else:
+        dataset = PPL_DATASET_CACHE[dataset_name]
 
     data = dataset[dataset_field]
 

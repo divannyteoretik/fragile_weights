@@ -38,12 +38,12 @@ from util import get_collate_fn_codeparrot, compute_perplexity
 
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
-N_SAMPLES = 5
-N_ITERATIONS = 5
+N_ITERATIONS = 25
 
+# TODO: add this
 # when n_weights_per_iter is less than this value, we use this value, and we use n_weights_per_iter otherwise
 # this is another hyperparameter, but we just fix it for now.
-ACTIVATIONS_PER_ITER = 100
+TOPK_ACTIVATIONS_PER_ITER = 100
 
 TOPK_MAX_ACTIVATIONS_REMOVED = (
     10000  # max activations removed in total, over N_ITERATIONS
@@ -55,10 +55,10 @@ class InputTokensType(enum.Enum):
     BOS_OR_EOS_OR_0 = enum.auto()
     BOS_OR_0_THEN_EOS_OR_0 = enum.auto()
     BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20 = enum.auto()
+    BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0 = enum.auto()
 
 
 MODEL_LIST = [
-    # "facebook/opt-1.3b",
     "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
     # "HuggingFaceTB/SmolLM3-3B-Base"
@@ -76,13 +76,14 @@ MODEL_LIST = [
     # "microsoft/Phi-3-medium-128k-instruct",
     # # require license
     # "meta-llama/Llama-2-13b-hf",
-    # "meta-llama/Llama-3.2-1B",
+    "meta-llama/Llama-3.2-1B",
     # "meta-llama/Llama-4-Scout-17B-16E",
     # "mistralai/Mistral-7B-v0.1",
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
     # "google/gemma-2b",
-    # "google/gemma-3-1b-it",
+    # "google/gemma-2-2b-it"
+    "google/gemma-3-1b-it",
     # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
@@ -90,14 +91,15 @@ MODEL_LIST = [
 EVAL_ACC = True
 # tasks from the "House of cards: Massive weights..." paper
 EVAL_ACC_TASKS = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
+# C4 and PG19 are also from the "House of cards: Massive weights..." paper
+# codeparrot just for testing (it's small)
 EVAL_PPL_TASKS = [
-    # {"dataset": "emozilla/pg19", "dataset_field": "text", "limit": N_SAMPLES},
-    # {"dataset": "allenai/c4", "dataset_subset": "en", "dataset_field": "text", "limit": N_SAMPLES},
+    {"dataset_name": "emozilla/pg19", "dataset_field": "text"},
+    # {"dataset_name": "allenai/c4", "dataset_subset": "en", "dataset_field": "text"},
     {
-        "dataset": "codeparrot/codeparrot-clean-valid",
+        "dataset_name": "codeparrot/codeparrot-clean-valid",
         "dataset_field": "content",
         "dataset_partition": "train",
-        "limit": N_SAMPLES,
     },
 ]
 
@@ -108,7 +110,7 @@ def remove_la_weights_and_inputs(inference_info):
         large_activation.weights = None
 
 
-def get_maxactivation_dynamics(experiment_info):
+def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
     print(experiment_info)
     fname_base = experiment_info["experiment_str"]
     experiment_params = experiment_info["experiment_params"]
@@ -122,7 +124,7 @@ def get_maxactivation_dynamics(experiment_info):
     n_iterations = N_ITERATIONS
     if "k_weights_per_iteration" in experiment_params:
         w_per_iter = experiment_params["k_weights_per_iteration"]
-        n_iterations = TOPK_MAX_ACTIVATIONS_REMOVED // w_per_iter
+        n_iterations = min(n_iterations, TOPK_MAX_ACTIVATIONS_REMOVED // w_per_iter)
 
     log.info(f"n_iterations: {n_iterations}")
     result_fname = f"{fname_base}__{n_iterations}iters.msgpack.lz4"
@@ -131,7 +133,40 @@ def get_maxactivation_dynamics(experiment_info):
         log.info(f"Skipping {checkpoint} because {result_fname} already exists")
         return
 
+    process_maxtoken_only = experiment_params["process_maxtoken_only"]
+
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+
+    bos_or_0 = tokenizer.bos_token_id or 0
+    eos_or_0 = tokenizer.eos_token_id or 0
+    bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
+    if input_tokens_type == InputTokensType.BOS_OR_0:
+        input_tokens = [bos_or_0]
+        # if we perform full grid search, we will have the same experiment
+        # with process_maxtoken_only=True and process_maxtoken_only=False
+        # when we have only one token
+        if process_maxtoken_only and skip_repeated_experiments:
+            log.warning(
+                "process_maxtoken_only is True, and we have only one token, skipping"
+            )
+            return
+    elif input_tokens_type == InputTokensType.BOS_OR_EOS_OR_0:
+        # TODO? handle bos_or_0 == bos_or_eos_or_0, and skip repeated experiments in such cases.
+        # For now, we just don't include BOS_OR_EOS_OR_0 in the grid search
+        input_tokens = [bos_or_eos_or_0]
+        if process_maxtoken_only and skip_repeated_experiments:
+            log.warning(
+                "process_maxtoken_only is True, and we have only one token, skipping"
+            )
+            return
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0:
+        input_tokens = [bos_or_0, eos_or_0]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20:
+        input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
+        input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
+    else:
+        raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
 
     model = util.load_model(checkpoint, device_map="sequential")
     model.eval()
@@ -139,25 +174,18 @@ def get_maxactivation_dynamics(experiment_info):
     model_wrapper = ModelWrapper(model)
     device = next(model.parameters()).device
 
-    bos_or_0 = tokenizer.bos_token_id or 0
-    eos_or_0 = tokenizer.eos_token_id or 0
-    if input_tokens_type == InputTokensType.BOS_OR_0:
-        input_tokens = [bos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0, eos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20:
-        input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
-    else:
-        raise ValueError(f"Invalid input tokens type: {input_tokens_type}")
-
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
+
+    n_samples = experiment_params["n_samples"]
 
     def eval_fn():
         log.info("performing evaluation")
         ppl_results = {}
         for task in EVAL_PPL_TASKS:
-            ppl_results[task["dataset"]] = compute_perplexity(model, tokenizer, **task)
+            ppl_results[task["dataset_name"]] = compute_perplexity(
+                model, tokenizer, limit=n_samples, **task
+            )
 
         mean_ppl = sum(ppl_results.values()) / len(ppl_results)
         log.info(f"============= mean_ppl: {mean_ppl}")
@@ -167,7 +195,7 @@ def get_maxactivation_dynamics(experiment_info):
         acc_results_short = {}
         if EVAL_ACC:
             tasks = EVAL_ACC_TASKS
-            acc_results = util.eval_tasks(model, tasks, limit=N_SAMPLES)
+            acc_results = util.eval_tasks(model, tasks, limit=n_samples)
             acc_results_short = {
                 t: acc_results["results"][t]["acc,none"] for t in tasks
             }
@@ -188,6 +216,7 @@ def get_maxactivation_dynamics(experiment_info):
 
     getinfo_fn_args = {**experiment_params}
     getinfo_fn_args["n_iterations"] = n_iterations
+    del getinfo_fn_args["n_samples"]
     del getinfo_fn_args["model"]
     del getinfo_fn_args["input_tokens_type"]
     del getinfo_fn_args["la_layer_type"]
@@ -274,6 +303,12 @@ def nothing(experiment_info):
 if __name__ == "__main__":
     model_dict = {m.replace("/", "_"): m for m in MODEL_LIST}
 
+    n_samples_arr = [
+        10,
+        50,
+        # 1000,
+    ]
+
     topk_k_per_iter_arr = [
         1,
         10,
@@ -304,8 +339,11 @@ if __name__ == "__main__":
     #     | LALayerType.Q_NORM
     # )
 
+    layer_type_postattn_norms_only = LALayerType._UNUSED | LALayerType.POST_ATTN_NORM
+
     layer_type_norms_only = (
-        LALayerType.POST_ATTN_NORM
+        LALayerType._UNUSED
+        | LALayerType.POST_ATTN_NORM
         | LALayerType.INPUT_NORM
         | LALayerType.PRE_FEEDFORWARD_NORM
         | LALayerType.POST_FEEDFORWARD_NORM
@@ -314,7 +352,8 @@ if __name__ == "__main__":
     )
 
     layer_type_linear_only = (
-        LALayerType.ATTN_OUT
+        LALayerType._UNUSED
+        | LALayerType.ATTN_OUT
         | LALayerType.ATTN_V
         # | LALayerType.ATTN_Q
         # | LALayerType.ATTN_K
@@ -327,8 +366,9 @@ if __name__ == "__main__":
 
     layer_type_dict = {
         "all": layer_type_all,
+        # "postattn_norms_only": layer_type_postattn_norms_only,
         "norms_only": layer_type_norms_only,
-        "linear_only": layer_type_linear_only,
+        # "linear_only": layer_type_linear_only,
     }
 
     la_blocks_selection_dict = {
@@ -342,6 +382,7 @@ if __name__ == "__main__":
     input_tokens_type_dict = {
         "bos": InputTokensType.BOS_OR_0,
         "bos_eos_range20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
+        # "bos_range20_eos": InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0,
     }
 
     maxtoken_only_arr = [True, False]
@@ -365,6 +406,7 @@ if __name__ == "__main__":
 
     base_grid_search_dict = {
         "model": model_dict,
+        "n_samples": n_samples_arr,
         "la_layer_type": layer_type_dict,
         "block_selection": la_blocks_selection_dict,
         "input_tokens_type": input_tokens_type_dict,
@@ -406,6 +448,7 @@ if __name__ == "__main__":
 
     # select top-N activations and remove top-K weights on them
     # util.grid_search_named(named_topk_grid_search_dict, nothing)
+    util.grid_search_named(named_topk_grid_search_dict, get_maxactivation_dynamics)
 
     # remove whole activation rows
     util.grid_search_named(named_remove_rows_grid_search_dict, nothing)

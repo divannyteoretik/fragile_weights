@@ -5,28 +5,41 @@ from massive_weights import (
     SingleLargeActivationInfo,
     LALayersConfig,
     get_activations_info,
-    filter_repeating_activations,
+    ModelWrapper,
 )
+
+# dumb check so we don't get a wrong dimension
+# For example, if we have activation layer with shape [1, 22, 1152]
+# and we take the last dimension as tokens, we will get an error.
+# `102` because we might have something like [eos] + range(100) + [bos]
+MAX_TOKENS_TO_CHECK = 102
 
 
 def get_topk_activations(
-    model,
+    model_wrapper: ModelWrapper,
     model_inputs,
-    n_topk,
+    n_topk: int,
     la_layers_config: LALayersConfig | None = None,
     process_maxtoken_only: bool = True,
 ):
+    # TODO: Add token_dim to LALayerData,
+    # then pass `map` (function that takes LALayerData and computes LA idxs on each layer)
+    # and `reduce` (function that selects result LAs from LA list from all layers)
+    # functions to get_activations_info, and use get_activations_info directly
+    # in the compute_maxactivation_dynamics function (so we can get rid of this
+    # get_topk_activations wrapper there)
     def get_activations_idxs_fn(activations):
-        # TODO: check we have tokens dimension only when len(shape) is 3
-        if len(activations.shape) == 3:
-            n_tokens = activations.shape[1]
-        else:
-            n_tokens = 1
+        token_dim = model_wrapper.get_tokendim(len(activations.shape))
+        n_tokens = activations.shape[token_dim]
+        log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
+        if n_tokens > MAX_TOKENS_TO_CHECK:
+            raise ValueError(
+                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+            )
+
         out_abs = activations.flatten().abs()
 
-        # If we work with multiple tokens, we have an additional dimension in the
-        # `activations` tensor:
-        # (batch_size, n_tokens, ...)
+        # Usually we have shape like (batch_size, n_tokens, ...)
         # We may have large activations at repeating indices across different tokens
         # (say, we may have large activations at the same index in token 0 and 1).
         # Thus, we need to account for that and get extra amount of activations to
@@ -41,7 +54,7 @@ def get_topk_activations(
         return out_top_K_idxs
 
     activations_info = get_activations_info(
-        model,
+        model_wrapper,
         model_inputs,
         get_activations_idxs_fn,
         la_layers_config,
@@ -51,17 +64,7 @@ def get_topk_activations(
     # We can look at the algorithm as on the map/reduce pattern:
     # the get_activations_idxs_fn is the map function (we apply it to each layer output),
     # and the below code is the reduce function (we apply it to the map outputs).
-    # TODO: should we write the below code as a function, and pass the 'reduce' function
-    # as an argument to the get_activations_info function?
-    size_before_filtering = len(activations_info.large_activations)
-    activations_info.large_activations = filter_repeating_activations(
-        activations_info.large_activations
-    )
-    size_after_filtering = len(activations_info.large_activations)
-    log.info(
-        f"size_before_filtering: {size_before_filtering}, size_after_filtering: {size_after_filtering}"
-    )
-
+    # But it's not exactly the map/reduce since we get idxs in `map` phase, not Large Activations
     activations_info.large_activations = sorted(
         activations_info.large_activations, key=lambda x: abs(x.value), reverse=True
     )
@@ -73,7 +76,10 @@ def get_topk_activations(
 
 
 def get_activations_over_threshold(
-    model, model_inputs, threshold=2.0, process_maxtoken_only: bool = True
+    model_wrapper: ModelWrapper,
+    model_inputs,
+    threshold=2.0,
+    process_maxtoken_only: bool = True,
 ):
     def get_activations_idxs_fn(activations):
         out_abs = activations.abs()
@@ -81,7 +87,7 @@ def get_activations_over_threshold(
         return out_i
 
     activations_info = get_activations_info(
-        model,
+        model_wrapper,
         model_inputs,
         get_activations_idxs_fn,
         process_maxtoken_only=process_maxtoken_only,

@@ -47,7 +47,7 @@ def get_activation_dynamics_topk_weights(
 def get_activation_dynamics_topkglobal_weights(
     model_wrapper: ModelWrapper,
     model_inputs,
-    k_activations_per_iteration=50,
+    k_activations_per_iteration=100,
     k_weights_per_iteration=1,
     transform_weights_fn=None,
     eval_fn=None,
