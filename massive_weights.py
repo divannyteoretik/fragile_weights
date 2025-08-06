@@ -176,6 +176,7 @@ class SingleLargeActivationInfo:
                     activation_value=float(self.value),
                     weight_value=self.weights[self.idx[-1]].detach().cpu(),
                     influence=float(self.value),
+                    activation_idx=self.idx,
                 )
             ]
             if self.bias is not None:
@@ -188,6 +189,7 @@ class SingleLargeActivationInfo:
                         activation_value=float(self.value),
                         weight_value=self.bias,
                         influence=abs(float(self.bias)),
+                        activation_idx=self.idx,
                     )
                 )
             return res
@@ -244,6 +246,7 @@ class SingleLargeActivationInfo:
                 activation_value=float(self.value),
                 weight_value=self.weights[k].detach().cpu(),
                 influence=float(influence),
+                activation_idx=self.idx,
             )
             res.append(weight_info)
 
@@ -262,6 +265,7 @@ class SingleLargeActivationInfo:
                 activation_value=float(self.value),
                 weight_value=bias_value,
                 influence=abs(float(bias_value)),
+                activation_idx=self.idx,
             )
             res.append(bias_info)
 
@@ -278,22 +282,22 @@ class ActivationInfo:
 @dataclass
 class WeightInfo:
     layer_name: str
+    activation_idx: tuple  # to count number of affected (e.g., removed) activations
     type: str  # 'weight' or 'bias'
     idx: tuple[int, int] | int
     activation_value: torch.Tensor
     weight_value: torch.Tensor
     influence: float | None = None
 
+
+# TODO: hook layers via sublayers (not by iterating over blocks)
+# so we can hook the first normalization layer that goes before blocks
+class ModelWrapper:
     # We define map in "reverse" way (original layer name -> layer types)
     # so we have order in cases when multiple layers are joined together
     # We could define it like a usual dict in (layer type -> original layer name),
     # and then compute "reverse" array as below, but we still would need to define
     # the layers order ([k,q,v] or [up, gate]) in this case.
-
-
-# TODO: hook layers via sublayers (not by iterating over blocks)
-# so we can hook the first normalization layer that goes before blocks
-class ModelWrapper:
     # TODO: add mixtral, add expert_idx to SingleLargeActivationInfo
     # https://github.com/huggingface/transformers/blob/main/src/transformers/models/mixtral/modeling_mixtral.py
     # block_sparse_moe.gate
@@ -663,6 +667,15 @@ class InferenceInfo:
     activation_info: ActivationInfo
     iteration: int | None = None
 
+    # set of (layer_name, activation_idx) tuples
+    # we keep (layer_name, idx) without values and other LA info so we
+    # can intersect all sets and get the total number of modified activations.
+    # We can get modified activations with all info via filtering
+    # activation_info.large_activations
+    # We don't set this field when we randomize weights, because when we
+    # change weight idx the activation idx might change, too.
+    modified_activations: set[tuple[str, tuple]] | None = None
+
 
 def compute_maxactivation_dynamics(
     model_wrapper: ModelWrapper,
@@ -700,7 +713,10 @@ def compute_maxactivation_dynamics(
     )
 
     n_weights_removed_total = 0
+    modified_activations_total = set()
     for i in range(1, n_iterations + 1):
+        modified_activations = set()
+
         log.info(f"========== Iteration {i} ==========")
         activation_info = get_activation_info_fn(model_wrapper, model_inputs)
 
@@ -730,8 +746,22 @@ def compute_maxactivation_dynamics(
         eval_results = None
         if eval_fn is not None:
             eval_results = eval_fn()
+
+        # we count activations given that
+        # 1. they can be repeated
+        # 2. we can skip some activations from activation_info.large_activations during weights selection
+        for wi in new_weights_to_remove:
+            activation_descr = (wi.layer_name, wi.activation_idx)
+            modified_activations.add(activation_descr)
+            modified_activations_total.add(activation_descr)
+
         log.info(f"===== n_weights_removed_total: {n_weights_removed_total} =====")
         cumulative_time_taken = time.time() - start_time
+        log.info(f"n_modified_activations: {len(modified_activations)} =====")
+        log.info(
+            f"===== n_modified_activations_total: {len(modified_activations_total)} ====="
+        )
+
         inference_infos.append(
             InferenceInfo(
                 iteration=i,
@@ -740,6 +770,7 @@ def compute_maxactivation_dynamics(
                 cumulative_time_taken=cumulative_time_taken,
                 weights_removed=new_weights_to_remove,
                 activation_info=activation_info,
+                modified_activations=modified_activations,
             )
         )
     log.info("computed inference_infos")
@@ -1225,7 +1256,6 @@ class ModelActivationData:
                     la_bias = biases[idx[-1]].detach().cpu()
 
                 la = SingleLargeActivationInfo(
-                    # model_type=self.model_wrapper.model_type,
                     layer_name=layer_name,
                     layer_type=layer_type,
                     block_idx=block_idx,

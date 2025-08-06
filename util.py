@@ -50,10 +50,14 @@ def convert_to_serializable(obj, chunk_size=100):
         for i in range(0, len(items), chunk_size):
             chunk = items[i : i + chunk_size]
             for k, v in chunk:
-                if isinstance(k, (enum.Enum, enum.Flag)):
-                    k = k.value
+                k = convert_to_serializable(k)
                 result[k] = convert_to_serializable(v)
             del chunk
+        return result
+    elif isinstance(obj, set):
+        result = []
+        for x in obj:
+            result.append(convert_to_serializable(x))
         return result
     elif dataclasses.is_dataclass(obj):
         # to_dict() comsumes **a lot** of memory (it takes it all), so we process it manually

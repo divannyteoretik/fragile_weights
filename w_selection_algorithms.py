@@ -29,6 +29,7 @@ def get_topk_maxinput_weights(
                 type="weight",
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
+                activation_idx=la.idx,
             )
         )
     return topk_weights
@@ -72,6 +73,7 @@ def get_topk_maxinput_weights_global(
                 type="weight",
                 activation_value=val,
                 weight_value=weight_val,
+                activation_idx=la.idx,
             )
         )
         n_weights_added += 1
@@ -135,6 +137,7 @@ def get_topk_massive_weights(large_activations, n_topk_activations):
                 idx=idx,
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
+                activation_idx=la.idx,
             )
             weights.append(w)
         res.extend(weights)

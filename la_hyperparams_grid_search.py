@@ -38,7 +38,7 @@ from util import get_collate_fn_codeparrot, compute_perplexity
 
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
-N_ITERATIONS = 25
+N_ITERATIONS = 10
 
 # TODO: add this
 # when n_weights_per_iter is less than this value, we use this value, and we use n_weights_per_iter otherwise
@@ -59,6 +59,7 @@ class InputTokensType(enum.Enum):
 
 
 MODEL_LIST = [
+    "openai/gpt-oss-20b",
     # "HuggingFaceTB/SmolLM2-135M",
     # "HuggingFaceTB/SmolLM2-1.7B",
     # "HuggingFaceTB/SmolLM3-3B-Base"
@@ -72,7 +73,7 @@ MODEL_LIST = [
     # "Qwen/Qwen3-32B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
-    "microsoft/Phi-3-mini-4k-instruct",
+    # "microsoft/Phi-3-mini-4k-instruct",
     # "microsoft/Phi-3-medium-128k-instruct",
     # # require license
     # "meta-llama/Llama-2-13b-hf",
@@ -82,8 +83,8 @@ MODEL_LIST = [
     # "mistralai/Mixtral-8x7B-v0.1",
     # "google/gemma-7b",
     # "google/gemma-2b",
-    # "google/gemma-2-2b-it"
-    "google/gemma-3-1b-it",
+    "google/gemma-2-2b-it",
+    # "google/gemma-3-1b-it",
     # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
@@ -307,7 +308,7 @@ if __name__ == "__main__":
     model_dict = {m.replace("/", "_"): m for m in MODEL_LIST}
 
     n_samples_arr = [
-        10,
+        # 10,
         50,
         # 1000,
     ]
