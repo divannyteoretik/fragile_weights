@@ -22,6 +22,8 @@ from transformers.models.olmo.modeling_olmo import OlmoLayerNorm
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 from transformers.models.mistral.modeling_mistral import MistralRMSNorm
 from transformers.models.mixtral.modeling_mixtral import MixtralRMSNorm
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts, GptOssTopKRouter
 
 # from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
@@ -42,6 +44,7 @@ NORM_CLASSES = (
     MistralRMSNorm,
     MixtralRMSNorm,
     # SmolLM3RMSNorm,
+    GptOssRMSNorm,
 )
 
 from util import log
@@ -80,6 +83,9 @@ class LALayerType(enum.Flag):
     # find argmax(abs(norm(pre_attn_layer))) and remove the corresponding weights
     # from out
     # ATTN_VIA_NORM = enum.auto()
+
+    GPT_OSS_EXPERTS = enum.auto()
+    GPT_OSS_ROUTER = enum.auto()
 
 
 @dataclass
@@ -362,6 +368,18 @@ class ModelWrapper:
             # "block_sparse_moe.experts.w3": [LALayerType.MLP_GATE],
             # "block_sparse_moe.experts.w2": [LALayerType.MLP_DOWN],
             "block_sparse_moe.gate": [LALayerType.MOE_GATE],
+        },
+        "gpt_oss": {
+            "self_attn.k_proj": [LALayerType.ATTN_K],
+            "self_attn.q_proj": [LALayerType.ATTN_Q],
+            "self_attn.v_proj": [LALayerType.ATTN_V],
+            "self_attn.o_proj": [LALayerType.ATTN_OUT],
+            "post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
+            "input_layernorm": [LALayerType.INPUT_NORM],
+            # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61
+            # we have to hook GptOssExperts and
+            "mlp.experts": [LALayerType.GPT_OSS_EXPERTS],
+            "mlp.experts.router": [LALayerType.GPT_OSS_ROUTER],
         },
     }
 
@@ -1269,7 +1287,7 @@ class ModelActivationData:
                     is_one_dimensional_weight=is_one_dimensional_weight,
                     expert_block_idx=expert_block_idx,
                 )
-                if np.any(np.array(la_weights) == 0):
+                if torch.any(la_weights == 0):
                     log.debug(f"some weights are zero on activation: {la}")
                 large_activations.append(la)
         return large_activations
@@ -1415,6 +1433,42 @@ def get_activations_info(
 
         return hook_fn
 
+    def get_gpt_oss_experts_hook(block_idx, experts_name):
+        def hook_fn(module, hidden_states, output):
+            # TODO? Handle biases, handle up and gate
+            # mlp_gate_name = f"{experts_name}.gate_up_proj"
+            # mlp_up_name = f"{experts_name}.gate_up_proj"
+            mlp_down_name = f"{experts_name}.down_proj"
+
+            hidden_states = hidden_states.repeat(num_experts, 1)
+            hidden_states = hidden_states.view(num_experts, -1, module.hidden_size)
+            gate_up = (
+                torch.bmm(hidden_states, module.gate_up_proj)
+                + module.gate_up_proj_bias[..., None, :]
+            )
+            gate, up = gate_up[..., ::2], gate_up[..., 1::2]
+
+            gate = gate.clamp(min=None, max=module.limit)
+            up = up.clamp(min=-module.limit, max=module.limit)
+            glu = gate * torch.sigmoid(gate * module.alpha)
+            down_inputs = (up + 1) * glu
+            next_states = torch.bmm(down_inputs, module.down_proj)
+            la_hook_dict_arr[block_idx]["activations"][mlp_down_name] = next_states
+            la_hook_dict_arr[block_idx]["inputs"][mlp_down_name] = down_inputs
+            la_hook_dict_arr[block_idx]["weights"][mlp_down_name] = module.down_proj
+            la_hook_dict_arr[block_idx]["biases"][mlp_down_name] = module.down_proj_bias
+            la_hook_dict_arr[block_idx]["w_transposed"][mlp_down_name] = False
+            la_hook_dict_arr[block_idx]["sublayers"][mlp_down_name] = [
+                LALayerType.MLP_DOWN
+            ]
+
+            # next_states = next_states + module.down_proj_bias[..., None, :]
+            # next_states = next_states.view(num_experts, batch_size, -1, module.hidden_size)
+            # next_states = next_states * routing_weights.transpose(0, 1).view(num_experts, batch_size, -1)[..., None]
+            # next_states = next_states.sum(dim=0)
+
+        return hook_fn
+
     hooks = []
 
     if la_layers_config is None:
@@ -1432,15 +1486,23 @@ def get_activations_info(
                 isinstance(sublayer, nn.Linear)
                 or isinstance(sublayer, pytorch_utils.Conv1D)
                 or isinstance(sublayer, NORM_CLASSES)
+                or isinstance(sublayer, GptOssExperts)  # Add this line
             ):
                 # current layer name is "{block_idx}"
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
                 # full_layer_name = f"{block_idx}.{sublayer_name}"
-                hooks.append(
-                    sublayer.register_forward_hook(
-                        get_large_activations_hook(block_idx, sublayer_name)
+                if isinstance(sublayer, GptOssExperts):
+                    hooks.append(
+                        sublayer.register_forward_hook(
+                            get_gpt_oss_experts_hook(block_idx, sublayer_name)
+                        )
                     )
-                )
+                else:
+                    hooks.append(
+                        sublayer.register_forward_hook(
+                            get_large_activations_hook(block_idx, sublayer_name)
+                        )
+                    )
 
     log.info(f"inferencing with inputs: {model_inputs}")
 

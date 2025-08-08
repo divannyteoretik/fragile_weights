@@ -36,6 +36,8 @@ def convert_to_serializable(obj, chunk_size=100):
     elif isinstance(obj, np.ndarray):
         return obj.item() if obj.size == 1 else obj.tolist()
     # process lists and dicts in chunks
+    # TODO: check that we really need to process them in chunks.
+    # I added it because I thought that list comprehension would be too memory-intensive
     elif isinstance(obj, (list, tuple)):
         result = []
         for i in range(0, len(obj), chunk_size):
@@ -165,17 +167,19 @@ def get_dict_structure(d):
 # device_map = infer_auto_device_map(my_model, max_memory={0: "48GiB", "cpu": "10GiB"})
 # I can't make device_map="auto" work: the results are different from launch to launch
 # even with the same seed. Meanwhile I get the same results with a single cpu/gpu
-def load_model(checkpoint, device_map=None):
+def load_model(checkpoint, dtype=torch.bfloat16, device_map=None):
     if "gemma-3" in checkpoint:
+        log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
         model = Gemma3ForCausalLM.from_pretrained(
             checkpoint,
-            torch_dtype=torch.float16,
+            torch_dtype=torch.bfloat16,
             device_map=device_map,
         )
     else:
         model = AutoModelForCausalLM.from_pretrained(
             checkpoint,
-            torch_dtype=torch.float16,
+            # torch_dtype=torch.float16,
+            torch_dtype=dtype,
             device_map=device_map,
             # offload_folder="offload_folder",
             # offload_state_dict=True,  # offload weights to disk
@@ -254,13 +258,9 @@ def grid_search_named(param_grid, experiment_fn):
         # print(f"param names: {param_val_names_dict}")
         # print(f"param vals: {param_vals_dict}")
 
-        experiment_str_parts = map(
-            lambda x: f"{x[0]}={x[1]}", param_val_names_dict.items()
-        )
-        experiment_str = "__".join(sorted(experiment_str_parts))
         experiment_info = {
-            "experiment_str": experiment_str,
             "experiment_params": param_vals_dict,
+            # "named_params" probably would be better
             "experiment_params_names": param_val_names_dict,
         }
         # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
@@ -287,13 +287,16 @@ def compute_perplexity(
     use_dataloader=False,
     n_dataloader_workers=2,
 ):
-    if dataset_name not in PPL_DATASET_CACHE:
+    dataset_params = (dataset_name, dataset_subset, dataset_partition, limit)
+    if dataset_params not in PPL_DATASET_CACHE:
+        log.info(f"Loading dataset: {dataset_name} {dataset_subset}")
         dataset = load_dataset(dataset_name, dataset_subset)[dataset_partition]
-        if limit is not None:
+        log.info(f"dataset: {dataset}")
+        if limit is not None and dataset.num_rows > limit:
             dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
-        PPL_DATASET_CACHE[dataset_name] = dataset
+        PPL_DATASET_CACHE[dataset_params] = dataset
     else:
-        dataset = PPL_DATASET_CACHE[dataset_name]
+        dataset = PPL_DATASET_CACHE[dataset_params]
 
     data = dataset[dataset_field]
 
@@ -416,6 +419,9 @@ def compute_perplexity(
             loss_fct(shift_logits.transpose(1, 2), shift_labels)
             * shift_attention_mask_batch
         ).sum(1)
-        total_loss += loss_batch.sum().cpu().numpy()
+
+        # .numpy() doesn't work with bfloat16, so we use float() on tensor directly
+        total_loss += float(loss_batch.sum().cpu())
+
         n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
     return np.exp(total_loss / n_tokens)
