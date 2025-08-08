@@ -1369,6 +1369,9 @@ def get_activations_info(
     la_layers_config: LALayersConfig | None = None,
     process_maxtoken_only: bool = True,
 ):
+    model_wrapper.model.eval()
+    model_wrapper.model.requires_grad_(False)
+
     # for some reason, the array of such dicts is not working: probably, we somehow modify
     # model weights just by registering hooks
     la_hook_dict_arr = [

@@ -7,10 +7,8 @@ from itertools import product
 from typing import Any
 import os
 import enum
-from datasets import load_dataset
 import logging
-from lm_eval import simple_evaluate
-import lm_eval
+
 
 from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
 
@@ -23,7 +21,7 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
-def convert_to_serializable(obj, chunk_size=100):
+def convert_to_serializable(obj, chunk_size=1000):
     if isinstance(obj, (enum.Enum, enum.Flag)):
         # int value is not interpretable, but we can easily restore the original value
         # via EnumClass(int_value) when necessary
@@ -86,6 +84,12 @@ def convert_to_serializable(obj, chunk_size=100):
         raise TypeError(f"Unsupported type: {type(obj)}")
 
 
+def remove_la_weights_and_inputs(inference_info):
+    for large_activation in inference_info.activation_info.large_activations:
+        large_activation.inputs = None
+        large_activation.weights = None
+
+
 def argmax_multidim(arr):
     if isinstance(arr, torch.Tensor):
         argmax_flattened = torch.argmax(arr.abs().flatten())
@@ -111,7 +115,7 @@ def get_maxtoken_data(activations, inputs=None, token_dim=1):
     n_dims_before = len(activations.shape)
     token_argmax = activations_argmax[token_dim]
 
-    # Create a list of slice objects, all full slices except for token_dim
+    # create a list of slice objects, all full slices except for token_dim
     slices = []
     token_dim_nonnegative = (
         token_dim if token_dim >= 0 else len(activations.shape) + token_dim
@@ -141,18 +145,6 @@ def get_maxtoken_data(activations, inputs=None, token_dim=1):
         return activations, inputs
     else:
         return activations
-
-
-def eval_tasks(model, tasks, limit=None):
-    model_eval_wrapped = lm_eval.models.huggingface.HFLM(pretrained=model)
-    results = simple_evaluate(
-        model=model_eval_wrapped,
-        tasks=tasks,
-        cache_requests=True,
-        # num_fewshot=0,
-        limit=limit,
-    )
-    return results
 
 
 def get_dict_structure(d):
@@ -196,18 +188,6 @@ def load_model(checkpoint, dtype=torch.bfloat16, device_map=None):
     return model
 
 
-def collate_fn_codeparrot(batch, tokenizer):
-    # Move the collate function logic here
-    # This should contain the same logic that was inside get_collate_fn_codeparrot
-    texts = [item["text"] for item in batch]
-    encodings = tokenizer(texts, padding=True, truncation=True, return_tensors="pt")
-    return encodings
-
-
-def get_collate_fn_codeparrot(tokenizer):
-    return lambda batch: collate_fn_codeparrot(batch, tokenizer)
-
-
 @dataclass
 class NamedGridSearchParam:
     name: str
@@ -242,6 +222,7 @@ def paramdict_to_named_paramdict(grid_search_dict):
 
 
 def grid_search_named(param_grid, experiment_fn):
+    param_grid = paramdict_to_named_paramdict(param_grid)
     param_names = param_grid.keys()
     param_values = param_grid.values()
 
@@ -265,163 +246,3 @@ def grid_search_named(param_grid, experiment_fn):
         }
         # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
         experiment_fn(experiment_info)
-
-
-# TODO?: either receive a loaded dataset, or cache loaded datasets in a global dict?
-# taken from https://github.com/huggingface/evaluate/blob/main/measurements/perplexity/perplexity.py#L193
-PPL_DATASET_CACHE = {}
-
-
-def compute_perplexity(
-    model,
-    tokenizer,
-    dataset_name,
-    dataset_subset=None,
-    dataset_field="text",
-    dataset_partition="test",
-    seed=0,
-    limit=None,
-    batch_size=2,
-    max_length=512,
-    add_start_token=True,
-    use_dataloader=False,
-    n_dataloader_workers=2,
-):
-    dataset_params = (dataset_name, dataset_subset, dataset_partition, limit)
-    if dataset_params not in PPL_DATASET_CACHE:
-        log.info(f"Loading dataset: {dataset_name} {dataset_subset}")
-        dataset = load_dataset(dataset_name, dataset_subset)[dataset_partition]
-        log.info(f"dataset: {dataset}")
-        if limit is not None and dataset.num_rows > limit:
-            dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
-        PPL_DATASET_CACHE[dataset_params] = dataset
-    else:
-        dataset = PPL_DATASET_CACHE[dataset_params]
-
-    data = dataset[dataset_field]
-
-    # TODO: fix `The current process just got forked, after parallelism has already been used. Disabling parallelism to avoid deadlocks...`
-    if use_dataloader:
-
-        def collate_fn(batch):
-            texts = [item[dataset_field] for item in batch]
-            encodings = tokenizer(
-                texts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=max_length,
-                return_attention_mask=True,
-            )
-            return encodings
-
-        data = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            collate_fn=collate_fn,
-            pin_memory=True,
-            num_workers=n_dataloader_workers,
-        )
-
-    device = next(model.parameters()).device.type
-
-    # if batch_size > 1 (which generally leads to padding being required), and
-    # if there is not an already assigned pad_token, assign an existing
-    # special token to also be the padding token
-    if tokenizer.pad_token is None and batch_size > 1:
-        existing_special_tokens = list(tokenizer.special_tokens_map_extended.values())
-        # check that the model already has at least one special token defined
-        assert len(existing_special_tokens) > 0, (
-            "If batch_size > 1, model must have at least one special token to use for padding. Please use a different model or set batch_size=1."
-        )
-        # assign one of the special tokens to also be the pad token
-        tokenizer.add_special_tokens({"pad_token": existing_special_tokens[0]})
-
-    if add_start_token and max_length:
-        # leave room for <BOS> token to be added:
-        # assert (
-        #     tokenizer.bos_token is not None
-        # ), "Input model must already have a BOS token if using add_start_token=True. Please use a different model, or set add_start_token=False"
-        max_tokenized_len = max_length - 1
-        if tokenizer.bos_token is None:
-            log.warning("tokenizer.bos_token is None, setting add_start_token=False")
-            add_start_token = False
-    else:
-        max_tokenized_len = max_length
-
-    if use_dataloader:
-        data_iter = data
-    else:
-        encodings = tokenizer(
-            data,
-            add_special_tokens=False,
-            padding=True,
-            truncation=True if max_tokenized_len else False,
-            max_length=max_tokenized_len,
-            return_tensors="pt",
-            return_attention_mask=True,
-        ).to(device)
-
-        encoded_texts = encodings["input_ids"]
-        attn_masks = encodings["attention_mask"]
-        data_iter = range(0, len(encoded_texts), batch_size)
-
-        # check that each input is long enough:
-        if add_start_token:
-            assert torch.all(torch.ge(attn_masks.sum(1), 1)), (
-                "Each input text must be at least one token long."
-            )
-        else:
-            assert torch.all(torch.ge(attn_masks.sum(1), 2)), (
-                "When add_start_token=False, each input text must be at least two tokens long. Run with add_start_token=True if inputting strings of only one token, and remove all empty input strings."
-            )
-
-    ppls = []
-    loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
-
-    total_loss = np.float64(0.0)
-    n_tokens = np.int64(0)
-
-    for iter in data_iter:
-        if not use_dataloader:
-            end_index = min(iter + batch_size, len(encoded_texts))
-            encoded_batch = encoded_texts[iter:end_index]
-            attn_mask = attn_masks[iter:end_index]
-        else:
-            iter = {k: v.to(device) for k, v in iter.items()}
-            encoded_batch = iter["input_ids"]
-            attn_mask = iter["attention_mask"]
-
-        if add_start_token:
-            bos_tokens_tensor = torch.tensor(
-                [[tokenizer.bos_token_id]] * encoded_batch.size(dim=0)
-            ).to(device)
-            encoded_batch = torch.cat([bos_tokens_tensor, encoded_batch], dim=1)
-            attn_mask = torch.cat(
-                [
-                    torch.ones(bos_tokens_tensor.size(), dtype=torch.int64).to(device),
-                    attn_mask,
-                ],
-                dim=1,
-            )
-
-        labels = encoded_batch
-
-        with torch.no_grad():
-            out_logits = model(encoded_batch, attention_mask=attn_mask).logits
-
-        shift_logits = out_logits[..., :-1, :].contiguous()
-        shift_labels = labels[..., 1:].contiguous()
-        shift_attention_mask_batch = attn_mask[..., 1:].contiguous()
-
-        loss_batch = (
-            loss_fct(shift_logits.transpose(1, 2), shift_labels)
-            * shift_attention_mask_batch
-        ).sum(1)
-
-        # .numpy() doesn't work with bfloat16, so we use float() on tensor directly
-        total_loss += float(loss_batch.sum().cpu())
-
-        n_tokens += shift_attention_mask_batch.sum().cpu().numpy()
-    return np.exp(total_loss / n_tokens)
