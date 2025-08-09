@@ -1003,7 +1003,7 @@ class ModelActivationData:
         for block_idx, la_hook_info in enumerate(la_hook_info_arr):
             expert_blocks = None
             if experts_info:
-                expert_blocks = [{} for _ in range(n_experts)]
+                expert_block_layers = [{} for _ in range(n_experts)]
             log.debug(f"block_idx: {block_idx}")
             block_layers = {}
             # log.info(f"la_hook_info: {util.get_dict_structure(la_hook_info)}")
@@ -1083,17 +1083,28 @@ class ModelActivationData:
                         },
                         is_w_transposed=is_w_transposed,
                     )
-                    if experts_info:
-                        if name.startswith(expert_prefix):
-                            expert_suffix = name[len(expert_prefix) :]
-                            expert_idx = int(expert_suffix.split(".")[0])
-                            assert sublayer not in expert_blocks[expert_idx]
-                            expert_blocks[expert_idx][sublayer] = layer_data
+                    if experts_info and name.startswith(expert_prefix):
+                        # log.info(f"name: {name}, expert_prefix: {expert_prefix}")
+                        expert_suffix = name[len(expert_prefix) + 1 :]
+                        # log.info(f"expert_suffix: {expert_suffix}")
+                        # log.info(f"sublayer: {sublayer}")
+                        expert_idx = int(expert_suffix.split(".")[0])
+                        assert sublayer not in expert_block_layers[expert_idx]
+                        expert_block_layers[expert_idx][sublayer] = layer_data
                     else:
                         block_layers[sublayer] = layer_data
+
                     log.debug(f"adding {sublayer} to hooked_layers")
                     hooked_layers.add(sublayer)
 
+            if experts_info:
+                expert_blocks = [
+                    ModelBlockLAData(layers=exp_layers)
+                    for exp_layers in expert_block_layers
+                ]
+
+            # log.info(f"============= block_layers: {block_layers}")
+            # log.info(f"============= expert_blocks: {expert_blocks}")
             model_blocks_data.append(
                 ModelBlockLAData(layers=block_layers, expert_blocks=expert_blocks)
             )
@@ -1317,9 +1328,11 @@ class ModelActivationData:
             large_activations.extend(block_la_arr)
 
             if block_data.expert_blocks is not None:
+                log.info(f"expert_blocks: {type(block_data.expert_blocks)}")
                 for expert_block_idx, expert_block in enumerate(
                     block_data.expert_blocks
                 ):
+                    log.info(f"expert_block: {type(expert_block)}")
                     expert_block_la_arr = self.get_la_from_layers(
                         expert_block.layers,
                         get_activations_idxs_fn,
@@ -1489,7 +1502,7 @@ def get_activations_info(
                 isinstance(sublayer, nn.Linear)
                 or isinstance(sublayer, pytorch_utils.Conv1D)
                 or isinstance(sublayer, NORM_CLASSES)
-                or isinstance(sublayer, GptOssExperts)  # Add this line
+                or isinstance(sublayer, GptOssExperts)
             ):
                 # current layer name is "{block_idx}"
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
