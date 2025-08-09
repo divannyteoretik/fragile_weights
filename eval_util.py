@@ -494,7 +494,6 @@ def eval_tasks(model, tasks, limit=None):
     return results
 
 
-# TODO?: either receive a loaded dataset, or cache loaded datasets in a global dict?
 # taken from https://github.com/huggingface/evaluate/blob/main/measurements/perplexity/perplexity.py#L193
 PPL_DATASET_CACHE = {}
 
@@ -514,7 +513,17 @@ def compute_perplexity(
     use_dataloader=False,
     n_dataloader_workers=2,
 ):
-    dataset_params = (dataset_name, dataset_subset, dataset_partition, limit)
+    dataset_params = (
+        dataset_name,
+        dataset_subset,
+        dataset_field,
+        dataset_partition,
+        limit,
+        max_length,
+        add_start_token,
+        seed,
+    )
+
     if dataset_params not in PPL_DATASET_CACHE:
         log.info(f"Loading dataset: {dataset_name} {dataset_subset}")
         dataset = load_dataset(dataset_name, dataset_subset)[dataset_partition]
@@ -522,8 +531,11 @@ def compute_perplexity(
         if limit is not None and dataset.num_rows > limit:
             dataset = dataset.train_test_split(test_size=limit, seed=seed)["test"]
         if limit is not None and dataset.num_rows < limit:
+            n_rows = dataset.num_rows
+            # TODO: we could cache via (dataset_name, dataset_subset, dataset_partition, n_used_rows)
+            # and save some memory, but it's not worth it for now
             log.warning(
-                f"dataset.num_rows < limit, using only {limit} rows. dataset.num_rows: {dataset.num_rows}, limit: {limit}"
+                f"dataset.num_rows < limit, using only {n_rows} rows. dataset.num_rows: {n_rows}, limit: {limit}"
             )
         PPL_DATASET_CACHE[dataset_params] = dataset
     else:

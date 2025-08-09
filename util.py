@@ -241,7 +241,6 @@ def grid_search_named(param_grid, experiment_fn):
 
         experiment_info = {
             "experiment_params": param_vals_dict,
-            # "named_params" probably would be better
             "experiment_params_names": param_val_names_dict,
         }
         # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")

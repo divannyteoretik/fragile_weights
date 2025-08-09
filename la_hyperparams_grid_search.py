@@ -36,8 +36,6 @@ from eval_util import eval_ppl_and_acc
 
 SAVE_LA_INPUTS_AND_WEIGHTS = False
 
-
-# TODO: add this for topk algorithms
 # We select K1 topk activations first, then K2 topk weights based on those activations
 # We might want to use K1 > K2 when K2 is small (say, K2=1). For example, if we take
 # top-k weights based on their influence, some smaller activation (not the largest one) might
@@ -48,8 +46,7 @@ SAVE_LA_INPUTS_AND_WEIGHTS = False
 TOPK_ACTIVATIONS_PER_ITER = 100
 
 # max activations removed in total, over N_ITERATIONS
-# that's hyperparameter, too.
-# TODO: add this to the grid search
+# TODO: add this to the grid search?
 TOPK_MAX_ACTIVATIONS_REMOVED = 10000
 
 
@@ -117,12 +114,13 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
     # To have shorter file names (otherwise FS won't allow us to create them)
     # hash(exp_params) would give us shorter names with arbitrary number of params,
     # but I prefer to have readable fnames
+    # Be aware that long model names will make fnames too long (>255 chars)
     short_params_dict = {
-        "k_weights_per_iteration": "k_w_per_iter",
-        "k_activations_per_iteration": "k_la_per_iter",
-        "la_layer_type": "la_layer_type",
+        "k_weights_per_iteration": "w_per_iter",
+        "k_activations_per_iteration": "la_per_iter",
+        "la_layer_type": "la_layers",
         "block_selection": "blocks",
-        "input_tokens_type": "input_tokens",
+        "input_tokens_type": "input",
         "process_maxtoken_only": "maxtoken_only",
         "n_iterations": "n_iters",
     }
@@ -445,6 +443,7 @@ if __name__ == "__main__":
         **base_grid_search_dict,
         "algorithm": topk_activations_algorithm_dict,
         "k_weights_per_iteration": topk_k_per_iter_arr,
+        "k_activations_per_iteration": [TOPK_ACTIVATIONS_PER_ITER],
     }
 
     remove_rows_grid_search_dict = {
