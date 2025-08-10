@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 from dataclasses import dataclass
 
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
 from transformers import pytorch_utils
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
@@ -24,10 +24,11 @@ from transformers.models.mistral.modeling_mistral import MistralRMSNorm
 from transformers.models.mixtral.modeling_mixtral import MixtralRMSNorm
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts, GptOssTopKRouter
-
-# from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
+from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
 import util
+
+USE_COMPILED_MODEL = True
 
 # gpt2 and opt use nn.LayerNorm
 NORM_CLASSES = (
@@ -43,7 +44,7 @@ NORM_CLASSES = (
     Qwen3RMSNorm,
     MistralRMSNorm,
     MixtralRMSNorm,
-    # SmolLM3RMSNorm,
+    SmolLM3RMSNorm,
     GptOssRMSNorm,
 )
 
@@ -434,14 +435,31 @@ class ModelWrapper:
     # need to specify expert blocks on models without experts
     EXPERTS_INFO = {"mixtral": {"prefix": "block_sparse_moe.experts", "n_experts": 8}}
 
-    def __init__(self, model):
-        self._model_original = model
-        self.model_type = str(model.config.model_type)
-
-        self.blocks = None
-        self.init_model_info()
+    def __init__(
+        self, checkpoint, dtype=torch.bfloat16, device_map=None, use_cache=True
+    ):
+        self.checkpoint = checkpoint
+        self.dtype = dtype
+        self.device_map = device_map
+        self.use_cache = use_cache
+        self.reload_model()
+        if USE_COMPILED_MODEL:
+            self.recompile_model()
 
         log.info(f"n_blocks: {len(self.blocks)}")
+
+    def reload_model(self):
+        self._model_original = self.load_model()
+        self.model_type = str(self._model_original.config.model_type)
+        self.init_model_info()
+
+    def recompile_model(self):
+        start_time = time.time()
+        self.compiled_model = torch.compile(
+            self._model_original, mode="reduce-overhead", fullgraph=True
+        )
+        end_time = time.time()
+        log.info(f"============= torch.compile time: {end_time - start_time} seconds")
 
     def init_model_info(self):
         model = self._model_original
@@ -482,6 +500,39 @@ class ModelWrapper:
         #             self.layer_map[layer_type] = []
         #         self.layer_map[layer_type].append(layer_name)
         # log.info(f"layer_map: {self.layer_map}")
+
+    # WARNING: I can't make device_map="auto" work (transformers>=4.51.3): the results
+    # are different from launch to launch  even with the same seed.
+    # Meanwhile I get the same results with a single cpu/gpu
+    def load_model(self):
+        checkpoint = self.checkpoint
+        device_map = self.device_map
+        dtype = self.dtype
+        if "gemma-3" in checkpoint:
+            log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
+            model = Gemma3ForCausalLM.from_pretrained(
+                checkpoint,
+                torch_dtype=torch.bfloat16,
+                device_map=device_map,
+                use_cache=self.use_cache,
+            )
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                checkpoint,
+                # torch_dtype=torch.float16,
+                torch_dtype=dtype,
+                device_map=device_map,
+                use_cache=self.use_cache,
+            )
+
+        if device_map is None:
+            device = "cpu"
+            if torch.cuda.is_available():
+                device = "cuda"
+            if torch.backends.mps.is_available():
+                device = "mps"
+            model.to(device)
+        return model
 
     # TODO: test it on miXtral
     def get_tokendim(self, activations_ndim: int):
@@ -542,6 +593,9 @@ class ModelWrapper:
                     layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
                 elif weightinfo.type == "bias":
                     layer.bias[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+
+        if USE_COMPILED_MODEL:
+            self.recompile_model()
 
     def remove_weights(self, weightinfo_arr: list[WeightInfo]):
         log.info(f"removing {len(weightinfo_arr)} weights from model")
@@ -713,7 +767,10 @@ def compute_maxactivation_dynamics(
     start_time = time.time()
     # removed_weights = []
     if eval_fn is not None:
-        eval_results = eval_fn()
+        if USE_COMPILED_MODEL:
+            eval_results = eval_fn(model_wrapper.compiled_model)
+        else:
+            eval_results = eval_fn(model_wrapper._model_original)
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
     # working with a single batch only is supported
@@ -763,7 +820,10 @@ def compute_maxactivation_dynamics(
 
         eval_results = None
         if eval_fn is not None:
-            eval_results = eval_fn()
+            if USE_COMPILED_MODEL:
+                eval_results = eval_fn(model_wrapper.compiled_model)
+            else:
+                eval_results = eval_fn(model_wrapper._model_original)
 
         # we count activations given that
         # 1. they can be repeated
@@ -905,17 +965,19 @@ def compute_random_dynamics(
 
         transform_weights_fn(model_wrapper, iinfo.weights_removed)
 
-        perplexity = None
+        eval_results = None
         if eval_fn is not None:
-            perplexity = eval_fn()
-            print("perplexity: ", perplexity)
+            if USE_COMPILED_MODEL:
+                eval_results = eval_fn(model_wrapper.compiled_model)
+            else:
+                eval_results = eval_fn(model_wrapper._model_original)
 
         cumulative_time_taken += time.time() - start_time
         random_inference_infos.append(
             InferenceInfo(
                 iteration=iinfo.iteration,
                 input_tokens=iinfo.input_tokens,
-                perplexity=perplexity,
+                eval_results=eval_results,
                 cumulative_time_taken=cumulative_time_taken,
                 weights_removed=iinfo.weights_removed,
                 activation_info=None,

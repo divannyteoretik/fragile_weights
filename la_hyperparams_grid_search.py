@@ -66,7 +66,7 @@ MODEL_LIST = [
     # "HuggingFaceTB/SmolLM3-3B-Base"
     # "facebook/opt-125m",
     # "facebook/opt-1.3b",
-    "gpt2",
+    # "gpt2",
     # "Qwen/Qwen3-0.6B",
     # "Qwen/Qwen3-1.7B",
     # "Qwen/Qwen3-8B",
@@ -74,7 +74,7 @@ MODEL_LIST = [
     # "Qwen/Qwen3-32B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
-    "microsoft/Phi-3-mini-4k-instruct",
+    # "microsoft/Phi-3-mini-4k-instruct",
     # "microsoft/Phi-3-medium-128k-instruct",
     # # require license
     # "meta-llama/Llama-2-13b-hf",
@@ -194,8 +194,8 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
     else:
         raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
 
-    model = util.load_model(checkpoint, device_map="sequential")
-    model_wrapper = ModelWrapper(model)
+    model_wrapper = ModelWrapper(checkpoint, device_map="sequential")
+    model = model_wrapper._model_original
     device = next(model.parameters()).device
 
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
@@ -203,10 +203,10 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
 
     n_samples = experiment_params["n_samples"]
 
-    def eval_fn():
+    def eval_fn(some_model):
         acc_tasks = EVAL_ACC_TASKS if EVAL_ACC else None
         return eval_ppl_and_acc(
-            model,
+            some_model,
             tokenizer=tokenizer,
             n_samples=n_samples,
             acc_tasks=acc_tasks,
@@ -311,8 +311,8 @@ if __name__ == "__main__":
 
     n_samples_arr = [
         # 1,
-        # 10,
-        50,
+        10,
+        # 50,
         100,
         1000,
     ]

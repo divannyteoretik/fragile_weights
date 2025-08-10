@@ -9,9 +9,6 @@ import os
 import enum
 import logging
 
-
-from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
-
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 logging.basicConfig(
@@ -154,38 +151,6 @@ def get_dict_structure(d):
         return [get_dict_structure(x) for x in d]
     else:
         return str(type(d))
-
-
-# device_map = infer_auto_device_map(my_model, max_memory={0: "48GiB", "cpu": "10GiB"})
-# I can't make device_map="auto" work: the results are different from launch to launch
-# even with the same seed. Meanwhile I get the same results with a single cpu/gpu
-def load_model(checkpoint, dtype=torch.bfloat16, device_map=None):
-    if "gemma-3" in checkpoint:
-        log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
-        model = Gemma3ForCausalLM.from_pretrained(
-            checkpoint,
-            torch_dtype=torch.bfloat16,
-            device_map=device_map,
-        )
-    else:
-        model = AutoModelForCausalLM.from_pretrained(
-            checkpoint,
-            # torch_dtype=torch.float16,
-            torch_dtype=dtype,
-            device_map=device_map,
-            # offload_folder="offload_folder",
-            # offload_state_dict=True,  # offload weights to disk
-            # low_cpu_mem_usage=True
-        )
-
-    if device_map is None:
-        device = "cpu"
-        if torch.cuda.is_available():
-            device = "cuda"
-        if torch.backends.mps.is_available():
-            device = "mps"
-        model.to(device)
-    return model
 
 
 @dataclass
