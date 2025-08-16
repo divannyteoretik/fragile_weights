@@ -674,6 +674,7 @@ def eval_ppl_and_acc(
     model, tokenizer, n_samples, acc_tasks: list[str], ppl_tasks: list[str]
 ):
     log.info("performing evaluation")
+    start_time = time.time()
     ppl_results = {}
     for task in ppl_tasks:
         ppl_results[task["dataset_name"]] = compute_perplexity(
@@ -697,7 +698,8 @@ def eval_ppl_and_acc(
         "acc": acc_results_short,
     }
     log.info(f"============= mean_acc: {mean_acc}")
-
+    end_time = time.time()
+    log.info(f"============= eval time: {end_time - start_time} seconds")
     log.info(f"============= eval results summary: {res_short}")
 
     res = {

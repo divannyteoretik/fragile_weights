@@ -9,6 +9,9 @@ import os
 import enum
 import logging
 
+import msgpack
+import lz4.frame
+
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
 logging.basicConfig(
@@ -16,6 +19,21 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(module)s %(funcName)s %(message)s",
 )
 log = logging.getLogger(__name__)
+
+
+def save_experiment_data(experiment_data, fname):
+    with open(fname, "wb") as f:
+        msg_packed = msgpack.packb(experiment_data)
+        msg_compressed = lz4.frame.compress(msg_packed)
+        f.write(msg_compressed)
+
+
+def load_experiment_data(fname):
+    with open(fname, "rb") as f:
+        msg_compressed = f.read()
+        msg_packed = lz4.frame.decompress(msg_compressed)
+        experiment_data = msgpack.unpackb(msg_packed, strict_map_key=False)
+    return experiment_data
 
 
 def convert_to_serializable(obj, chunk_size=1000):
@@ -81,10 +99,49 @@ def convert_to_serializable(obj, chunk_size=1000):
         raise TypeError(f"Unsupported type: {type(obj)}")
 
 
+def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
+    # To have shorter file names (otherwise FS won't allow us to create them)
+    # hash(exp_params) would give us shorter names with arbitrary number of params,
+    # but I prefer to have readable fnames
+    # Be aware that long model names will make fnames too long
+    # (too long is >255 chars)
+    short_params_dict = {
+        "k_weights_per_iteration": "w_per_iter",
+        "k_activations_per_iteration": "la_per_iter",
+        "la_layer_type": "la_layers",
+        "block_selection": "blocks",
+        "input_tokens_type": "input",
+        "process_maxtoken_only": "maxtoken_only",
+        "n_iterations": "n_iters",
+    }
+    short_named_params = {}
+    for k, v in named_params.items():
+        if k in short_params_dict:
+            k = short_params_dict[k]
+        short_named_params[k] = v
+
+    experiment_str_parts = map(lambda x: f"{x[0]}={x[1]}", short_named_params.items())
+    res = "__".join(sorted(experiment_str_parts))
+    return res
+
+
 def remove_la_weights_and_inputs(inference_info):
-    for large_activation in inference_info.activation_info.large_activations:
-        large_activation.inputs = None
-        large_activation.weights = None
+    if isinstance(inference_info, dict):
+        for large_activation in inference_info["activation_info"]["large_activations"]:
+            large_activation["inputs"] = None
+            large_activation["weights"] = None
+    else:
+        if isinstance(inference_info.activation_info, dict):
+            large_activations = inference_info.activation_info["large_activations"]
+        else:
+            large_activations = inference_info.activation_info.large_activations
+        for large_activation in large_activations:
+            if isinstance(large_activation, dict):
+                large_activation["inputs"] = None
+                large_activation["weights"] = None
+            else:
+                large_activation.inputs = None
+                large_activation.weights = None
 
 
 def argmax_multidim(arr):
@@ -210,3 +267,24 @@ def grid_search_named(param_grid, experiment_fn):
         }
         # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
         experiment_fn(experiment_info)
+
+
+# to estimate the number of experiments
+def nothing(*args, **kwargs):
+    pass
+
+
+def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
+    res = ""
+    for func in functions:
+        res += f"{func.__name__}: {func(nparr)}, "
+    sorted_nparr = np.sort(nparr.flatten())
+    res += f"n_elements: {nparr.size} "
+    res += f"99 percentile: {np.percentile(nparr, 99)} "
+    res += f"top 20: {sorted_nparr[-20:]} "
+    res += f"top 50th: {sorted_nparr[-50]} "
+    res += f"top 100th: {sorted_nparr[-100]} "
+    res += f"top 500th: {sorted_nparr[-500]} "
+    res += f"top 1000th: {sorted_nparr[-1000]} "
+    res += f"top 2000th: {sorted_nparr[-2000]} "
+    return res

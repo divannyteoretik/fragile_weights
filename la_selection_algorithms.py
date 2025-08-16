@@ -8,12 +8,6 @@ from massive_weights import (
     ModelWrapper,
 )
 
-# dumb check so we don't get a wrong dimension
-# For example, if we have activation layer with shape [1, 22, 1152]
-# and we take the last dimension as tokens, we will get an error.
-# `102` because we might have something like [eos] + range(100) + [bos]
-MAX_TOKENS_TO_CHECK = 102
-
 
 def get_topk_activations(
     model_wrapper: ModelWrapper,

@@ -1,15 +1,14 @@
 import os
 import enum
+import copy
 
 from transformers import AutoTokenizer
 import torch
-import msgpack
-import lz4.frame
 
-import dotenv
 from util import log
 import util
 
+import dotenv
 
 dotenv.load_dotenv()
 
@@ -29,35 +28,19 @@ from w_transform_algorithms import (
     get_activation_dynamics_topkglobal_weights,
     get_activation_dynamics_zeroing_topkactivations_weights,
 )
-from massive_weights import compute_random_dynamics
+from massive_weights import InputTokensType, get_input_tokens
 
 import massive_weights
 from eval_util import eval_ppl_and_acc
 
-SAVE_LA_INPUTS_AND_WEIGHTS = False
-
-# We select K1 topk activations first, then K2 topk weights based on those activations
-# We might want to use K1 > K2 when K2 is small (say, K2=1). For example, if we take
-# top-k weights based on their influence, some smaller activation (not the largest one) might
-# have weights with larger influence.
-# I don't know which selection strategy is better: remove weights from largest activations,
-# or remove weights with largest influcence, but the below parameter was intended to be used
-# as K1
-TOPK_ACTIVATIONS_PER_ITER = 100
-
-# max activations removed in total, over N_ITERATIONS
-# TODO: add this to the grid search?
-TOPK_MAX_ACTIVATIONS_REMOVED = 10000
-
-
-class InputTokensType(enum.Enum):
-    BOS_OR_0 = enum.auto()
-    BOS_OR_EOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_BOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_EOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20 = enum.auto()
-    BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0 = enum.auto()
-
+from global_config import (
+    SAVE_LA_INPUTS_AND_WEIGHTS,
+    TOPK_ACTIVATIONS_PER_ITER,
+    TOPK_MAX_ACTIVATIONS_REMOVED,
+    EVAL_ACC,
+    EVAL_ACC_TASKS,
+    EVAL_PPL_TASKS,
+)
 
 MODEL_LIST = [
     # "openai/gpt-oss-20b",
@@ -74,7 +57,7 @@ MODEL_LIST = [
     # "Qwen/Qwen3-32B",
     # "allenai/OLMo-1B-0724-hf",
     # # "allenai/OLMo-7B-0724-hf",
-    # "microsoft/Phi-3-mini-4k-instruct",
+    "microsoft/Phi-3-mini-4k-instruct",
     # "microsoft/Phi-3-medium-128k-instruct",
     # # require license
     # "meta-llama/Llama-2-13b-hf",
@@ -90,53 +73,14 @@ MODEL_LIST = [
     # "google/gemma-3-1b-pt-qat-q4_0-gguf",
 ]
 
-# TODO: move to config
-EVAL_ACC = True
-# tasks from the "House of cards: Massive weights..." paper
-EVAL_ACC_TASKS = ["arc_challenge", "arc_easy", "piqa", "winogrande", "boolq"]
-# C4 and PG19 are also from the "House of cards: Massive weights..." paper
-# codeparrot just for testing (it's small)
-EVAL_PPL_TASKS = [
-    {"dataset_name": "emozilla/pg19", "dataset_field": "text"},
-    # {"dataset_name": "allenai/c4", "dataset_subset": "en", "dataset_field": "text"},
-    {
-        "dataset_name": "codeparrot/codeparrot-clean-valid",
-        "dataset_field": "content",
-        "dataset_partition": "train",
-    },
-]
-
 
 def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
-    print(experiment_info)
-    # fname_base = experiment_info["experiment_str"]
-
-    # To have shorter file names (otherwise FS won't allow us to create them)
-    # hash(exp_params) would give us shorter names with arbitrary number of params,
-    # but I prefer to have readable fnames
-    # Be aware that long model names will make fnames too long (>255 chars)
-    short_params_dict = {
-        "k_weights_per_iteration": "w_per_iter",
-        "k_activations_per_iteration": "la_per_iter",
-        "la_layer_type": "la_layers",
-        "block_selection": "blocks",
-        "input_tokens_type": "input",
-        "process_maxtoken_only": "maxtoken_only",
-        "n_iterations": "n_iters",
-    }
-
-    short_named_params = {}
+    log.info(f"Processing {experiment_info}")
     named_params = experiment_info["experiment_params_names"]
-    for k, v in named_params.items():
-        if k in short_params_dict:
-            k = short_params_dict[k]
-        short_named_params[k] = v
+    fname_base = util.get_short_fname_from_named_params(named_params)
 
-    experiment_str_parts = map(lambda x: f"{x[0]}={x[1]}", short_named_params.items())
-    fname_base = "__".join(sorted(experiment_str_parts))
     log.info(f"fname_base: {fname_base}")
     experiment_params = experiment_info["experiment_params"]
-    log.info(f"Processing {experiment_params}")
 
     checkpoint = experiment_params["model"]
     la_layer_type = experiment_params["la_layer_type"]
@@ -152,7 +96,7 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
     result_fname = f"{fname_base}.msgpack.lz4"
 
     if os.path.exists(result_fname):
-        log.info(f"Skipping {checkpoint} because {result_fname} already exists")
+        log.info(f"Skipping experiment because {result_fname} already exists")
         return
 
     process_maxtoken_only = experiment_params["process_maxtoken_only"]
@@ -175,24 +119,7 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
 
-    bos_or_0 = tokenizer.bos_token_id or 0
-    eos_or_0 = tokenizer.eos_token_id or 0
-    bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
-
-    if input_tokens_type == InputTokensType.BOS_OR_0:
-        input_tokens = [bos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_EOS_OR_0:
-        input_tokens = [bos_or_eos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_BOS_OR_0:
-        input_tokens = [bos_or_0, bos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0, eos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20:
-        input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
-    else:
-        raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
+    input_tokens = get_input_tokens(tokenizer, input_tokens_type)
 
     model_wrapper = ModelWrapper(checkpoint, device_map="sequential")
     model = model_wrapper._model_original
@@ -276,7 +203,7 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
         for iinfo in inference_infos:
             util.remove_la_weights_and_inputs(iinfo)
 
-    print("converting inference infos to serializable object")
+    log.info("converting inference infos to serializable object")
 
     experiment_res = {}
     experiment_res["info"] = experiment_info
@@ -284,26 +211,16 @@ def get_maxactivation_dynamics(experiment_info, skip_repeated_experiments=True):
     # experiment_res["random_inference_infos"] = random_inference_infos
 
     experiment_res = util.convert_to_serializable(experiment_res)
-    # print(experiment_res)
 
-    print(f"Saving results to {result_fname}")
-    # TODO: pack experiment params with the experiment info
-    with open(result_fname, "wb") as f:
-        msg_packed = msgpack.packb(experiment_res)
-        msg_compressed = lz4.frame.compress(msg_packed)
-        f.write(msg_compressed)
-
-
-# to estimate the number of experiments
-def nothing(experiment_info):
-    pass
+    log.info(f"Saving results to {result_fname}")
+    util.save_experiment_data(experiment_res, result_fname)
 
 
 if __name__ == "__main__":
     model_dict = {m.replace("/", "_"): m for m in MODEL_LIST}
 
     n_iterations_arr = [
-        # 1,
+        1,
         10,
         # 50,
         # 100,
@@ -319,35 +236,19 @@ if __name__ == "__main__":
 
     topk_k_per_iter_arr = [
         # 1,
-        10,
+        # 10,
         # 20,
-        # 100,
+        100,
         # 500,
         # 1000,
     ]
     massive_weights_k_per_iter_arr = [1, 2, 5]
-    # experiments = []
-
-    # layer_type = (
-    #     LALayerType._UNUSED
-    #     # linear layers
-    #     # | LALayerType.ATTN_OUT
-    #     # | LALayerType.ATTN_V
-    #     # # | LALayerType.ATTN_Q
-    #     # # | LALayerType.ATTN_K
-    #     # | LALayerType.MLP_UP
-    #     # | LALayerType.MLP_DOWN
-    #     # | LALayerType.MLP_GATE
-    #     # layernorms
-    #     | LALayerType.POST_ATTN_NORM
-    #     | LALayerType.INPUT_NORM
-    #     | LALayerType.PRE_FEEDFORWARD_NORM
-    #     | LALayerType.POST_FEEDFORWARD_NORM
-    #     | LALayerType.K_NORM
-    #     | LALayerType.Q_NORM
-    # )
 
     layer_type_postattn_norms_only = LALayerType.POST_ATTN_NORM
+
+    layer_type_attn_out_only = LALayerType.ATTN_OUT
+
+    layer_type_input_norms_only = LALayerType.INPUT_NORM
 
     layer_type_norms_only = (
         LALayerType._UNUSED
@@ -373,10 +274,12 @@ if __name__ == "__main__":
     layer_type_all = layer_type_norms_only | layer_type_linear_only
 
     layer_type_dict = {
-        "all": layer_type_all,
+        # "all": layer_type_all,
+        # "attn_out_only": layer_type_attn_out_only,
         # "postattn_norms_only": layer_type_postattn_norms_only,
-        "norms_only": layer_type_norms_only,
-        # "linear_only": layer_type_linear_only,
+        # "input_norms_only": layer_type_input_norms_only,
+        # "norms_only": layer_type_norms_only,
+        "linear_only": layer_type_linear_only,
     }
 
     la_blocks_selection_dict = {
@@ -453,13 +356,13 @@ if __name__ == "__main__":
     }
 
     # try to remove minimal amount of weight so they become zeroed, on topk activations
-    util.grid_search_named(zeroing_grid_search_dict, nothing)
+    util.grid_search_named(zeroing_grid_search_dict, util.nothing)
     util.grid_search_named(zeroing_grid_search_dict, get_maxactivation_dynamics)
 
     # select top-N activations and remove top-K weights on them
-    util.grid_search_named(topk_grid_search_dict, nothing)
+    util.grid_search_named(topk_grid_search_dict, util.nothing)
     # util.grid_search_named(topk_grid_search_dict, get_maxactivation_dynamics)
 
     # remove whole activation rows
-    util.grid_search_named(remove_rows_grid_search_dict, nothing)
+    util.grid_search_named(remove_rows_grid_search_dict, util.nothing)
     # util.grid_search_named(remove_rows_grid_search_dict, get_maxactivation_dynamics)

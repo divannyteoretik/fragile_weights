@@ -15,7 +15,6 @@ from transformers import pytorch_utils
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
 from transformers.models.gemma.modeling_gemma import GemmaRMSNorm
-
 from transformers.models.phi3.modeling_phi3 import Phi3RMSNorm
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from transformers.models.olmo.modeling_olmo import OlmoLayerNorm
@@ -28,7 +27,6 @@ from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
 import util
 
-USE_COMPILED_MODEL = True
 
 # gpt2 and opt use nn.LayerNorm
 NORM_CLASSES = (
@@ -38,7 +36,7 @@ NORM_CLASSES = (
     Gemma3RMSNorm,
     Phi3RMSNorm,
     LlamaRMSNorm,
-    # olmo uses F.layer_norm, and I don't know how to hook its weights, so it's not supported
+    # olmo uses F.layer_norm without weights, so we can't hook it
     # https://github.com/huggingface/transformers/blob/main/src/transformers/models/olmo/modeling_olmo.py#L34
     # OlmoLayerNorm,
     Qwen3RMSNorm,
@@ -49,11 +47,45 @@ NORM_CLASSES = (
 )
 
 from util import log
+from global_config import (
+    MAX_TOKENS_TO_CHECK,
+    SAVE_MAXTOKEN_DATA_ONLY,
+    USE_COMPILED_MODEL,
+)
 
-DUMP_DIR = "INFERENCE_DUMP"
+
+class InputTokensType(enum.Enum):
+    BOS_OR_0 = enum.auto()
+    BOS_OR_EOS_OR_0 = enum.auto()
+    BOS_OR_0_THEN_BOS_OR_0 = enum.auto()
+    BOS_OR_0_THEN_EOS_OR_0 = enum.auto()
+    BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20 = enum.auto()
+    BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0 = enum.auto()
 
 
-SAVE_MAXTOKEN_DATA_ONLY = True
+def get_input_tokens(tokenizer, input_tokens_type: InputTokensType):
+    bos_or_0 = tokenizer.bos_token_id or 0
+    eos_or_0 = tokenizer.eos_token_id or 0
+    bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
+
+    if input_tokens_type == InputTokensType.BOS_OR_0:
+        input_tokens = [bos_or_0]
+    elif input_tokens_type == InputTokensType.BOS_OR_EOS_OR_0:
+        input_tokens = [bos_or_eos_or_0]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_BOS_OR_0:
+        input_tokens = [bos_or_0, bos_or_0]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0:
+        input_tokens = [bos_or_0, eos_or_0]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20:
+        input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
+    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
+        input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
+    else:
+        raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
+    assert len(input_tokens) <= MAX_TOKENS_TO_CHECK, (
+        f"input_tokens: {input_tokens}; len(input_tokens): {len(input_tokens)}"
+    )
+    return input_tokens
 
 
 class LALayerType(enum.Flag):
@@ -125,7 +157,7 @@ class SingleLargeActivationInfo:
     # model_type: str | None = None
 
     def __str__(self):
-        return f"LargeActivationInfo(layer_name={self.layer_name}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
+        return f"LargeActivationInfo(layer_name={self.layer_name}, layer_type={self.layer_type}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
 
     def __repr__(self):
         return self.__str__()
@@ -645,12 +677,6 @@ class BlockSelectionType(enum.Enum):
 # layer_selection_3_first_layers = BlockSelection(
 #     type=BlockSelectionType.HOOK, idxs=[0, 1, 2]
 # )
-# layer_selection_5_first_layers = BlockSelection(
-#     type=BlockSelectionType.HOOK, idxs=[0, 1, 2, 3, 4]
-# )
-# layer_selection_10_first_layers = BlockSelection(
-#     type=BlockSelectionType.HOOK, idxs=[*range(10)]
-# )
 # layer_selection_3_last_layers = BlockSelection(
 #     type=BlockSelectionType.HOOK, idxs=[-3, -2, -1]
 # )
@@ -853,153 +879,6 @@ def compute_maxactivation_dynamics(
         )
     log.info("computed inference_infos")
     return inference_infos
-
-
-# TODO: use a usual dict instead of this class
-@dataclass
-class WBInfo:
-    weight: any
-    bias: any
-
-
-def compute_random_dynamics(
-    model_wrapper: ModelWrapper,
-    model_inputs,
-    inference_infos: list[InferenceInfo],
-    transform_weights_fn=None,
-    eval_fn=None,
-    randomize_first_dim=True,
-    randomize_second_dim=True,
-    seed=0,
-):
-    cumulative_time_taken = 0
-    start_time = time.time()
-
-    # the first result without removed weights is the same as the original one
-    random_inference_infos = [inference_infos[0]]
-
-    torch.manual_seed(seed)
-
-    for iteration, iinfo in enumerate(inference_infos[1:]):
-        print(f"========== Iteration {iteration} ==========")
-
-        la_layer_names = [
-            la.layer_name for la in iinfo.activation_info.large_activations
-        ]
-        wb_shapes = {}
-        for la in iinfo.activation_info.large_activations:
-            layer = model_wrapper.get_layer_by_name(la.layer_name)
-            wb_shapes[la.layer_name] = WBInfo(
-                layer.weight.shape, layer.bias.shape if layer.bias is not None else None
-            )
-
-        n_wb_removed_dict = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
-        for wi in iinfo.weights_removed:
-            current_value = getattr(n_wb_removed_dict[wi.layer_name], wi.type)
-            setattr(n_wb_removed_dict[wi.layer_name], wi.type, current_value + 1)
-
-        n_total_weights_removed = len(iinfo.weights_removed)
-
-        wb_random_idxs = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
-        for l_name in la_layer_names:
-            n_wb_removed = n_wb_removed_dict[l_name]
-            if n_wb_removed.weight > 0:
-                w1_max_idx = wb_shapes[l_name].weight[0]
-                w1_idxs = np.random.randint(0, w1_max_idx, (n_wb_removed.weight,))
-                if len(wb_shapes[l_name].weight) > 1:
-                    w2_max_idx = wb_shapes[l_name].weight[1]
-                    w2_idxs = np.random.randint(0, w2_max_idx, (n_wb_removed.weight,))
-                    wb_random_idxs[l_name].weight = np.stack((w1_idxs, w2_idxs), axis=1)
-                else:
-                    wb_random_idxs[l_name].weight = w1_idxs
-            if n_wb_removed.bias > 0:
-                bias_shape = wb_shapes[l_name].bias
-                wb_random_idxs[l_name].bias = np.random.randint(
-                    0, bias_shape, (n_wb_removed.bias,)
-                )
-
-        cur_rand_idx_dict = {l_name: WBInfo(0, 0) for l_name in la_layer_names}
-        for i, wi in enumerate(iinfo.weights_removed):
-            layer = model_wrapper.get_layer_by_name(wi.layer_name)
-            full_weight_shape = layer.weight.shape
-            new_wi = copy.deepcopy(wi)
-
-            idx = util.convert_to_serializable(wi.idx)
-            if hasattr(idx, "__len__"):
-                if len(wi.idx) == 2:
-                    cur_idx_idx = cur_rand_idx_dict[wi.layer_name].weight
-                    rand_idx1, rand_idx2 = wi.idx
-                    if randomize_first_dim:
-                        rand_idx1 = wb_random_idxs[wi.layer_name].weight[cur_idx_idx][0]
-                    if randomize_second_dim:
-                        rand_idx2 = wb_random_idxs[wi.layer_name].weight[cur_idx_idx][1]
-                    new_wi.idx = (rand_idx1, rand_idx2)
-                    new_wi.weight_value = layer.weight[rand_idx1, rand_idx2]
-                    cur_rand_idx_dict[wi.layer_name].weight += 1
-                elif len(wi.idx) == 1:
-                    rand_idx1 = wi.idx
-                    cur_idx_idx = getattr(cur_rand_idx_dict[wi.layer_name], wi.type)
-                    if randomize_first_dim or randomize_second_dim:
-                        rand_idx1 = getattr(wb_random_idxs[wi.layer_name], wi.type)[
-                            cur_idx_idx
-                        ]
-                    new_wi.idx = rand_idx1
-
-                    setattr(new_wi, wi.type, rand_idx1)
-                    setattr(cur_rand_idx_dict[wi.layer_name], wi.type, cur_idx_idx + 1)
-                    new_wi.weight_value = getattr(layer, wi.type)[rand_idx1]
-            else:
-                if randomize_first_dim or randomize_second_dim:
-                    cur_idx_idx = getattr(cur_rand_idx_dict[wi.layer_name], wi.type)
-                    rand_idx1 = getattr(wb_random_idxs[wi.layer_name], wi.type)[
-                        cur_idx_idx
-                    ]
-                    new_wi.idx = rand_idx1
-                    log.info(
-                        f"layer name: {wi.layer_name}, type: {wi.type}, shape: {getattr(layer, wi.type).shape}, rand_idx1: {rand_idx1}"
-                    )
-                    new_wi.weight_value = getattr(layer, wi.type)[rand_idx1]
-                    setattr(cur_rand_idx_dict[wi.layer_name], wi.type, cur_idx_idx + 1)
-
-            iinfo.weights_removed[i] = new_wi
-
-        transform_weights_fn(model_wrapper, iinfo.weights_removed)
-
-        eval_results = None
-        if eval_fn is not None:
-            if USE_COMPILED_MODEL:
-                eval_results = eval_fn(model_wrapper.compiled_model)
-            else:
-                eval_results = eval_fn(model_wrapper._model_original)
-
-        cumulative_time_taken += time.time() - start_time
-        random_inference_infos.append(
-            InferenceInfo(
-                iteration=iinfo.iteration,
-                input_tokens=iinfo.input_tokens,
-                eval_results=eval_results,
-                cumulative_time_taken=cumulative_time_taken,
-                weights_removed=iinfo.weights_removed,
-                activation_info=None,
-            )
-        )
-    return random_inference_infos
-
-
-# def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
-#     res = ""
-#     for func in functions:
-#         res += f"{func.__name__}: {func(nparr)}, "
-#     sorted_nparr = np.sort(nparr.flatten())
-#     res += f"n_elements: {nparr.size} "
-#     res += f"99 percentile: {np.percentile(nparr, 99)} "
-#     res += f"top 20: {sorted_nparr[-20:]} "
-#     res += f"top 50th: {sorted_nparr[-50]} "
-#     res += f"top 100th: {sorted_nparr[-100]} "
-#     res += f"top 500th: {sorted_nparr[-500]} "
-#     res += f"top 1000th: {sorted_nparr[-1000]} "
-#     res += f"top 2000th: {sorted_nparr[-2000]} "
-#     return res
 
 
 @dataclass
@@ -1501,9 +1380,7 @@ def get_activations_info(
                 log.debug(
                     f"{name} biases shape: {biases.shape if biases is not None else None}"
                 )
-            # np.save(f"{DUMP_DIR}/activations_{name}.npy", activations.cpu().numpy())
-            # np.save(f"{DUMP_DIR}/weights_{name}.npy", weights.cpu().numpy())
-            # np.save(f"{DUMP_DIR}/inputs_{name}.npy", inputs.cpu().numpy())
+
             log.debug(f"{name} inp shape: {inputs.shape}; inputs dtype: {inputs.dtype}")
             log.debug(
                 f"{name} out shape: {activations.shape}; output dtype: {activations.dtype}"
