@@ -615,16 +615,17 @@ class ModelWrapper:
                 else:
                     raise ValueError(f"Unknown weight type: {weightinfo.type}")
 
-                log.debug(f"model weight value: {model_weight_value}")
-                log.debug(f"weight value:       {weightinfo.weight_value}")
-                log.debug(
-                    f"f(weight value):    {transform_fn(weightinfo.weight_value)}"
-                )
+                w_descr = (weightinfo.layer_name, weightinfo.idx)
+                # log.info(f"{w_descr}: model weight value: {model_weight_value}")
+                # log.info(f"{w_descr}: weight value:       {weightinfo.weight_value}")
+                # log.info(f"{w_descr}: f(weight value):    {transform_fn(weightinfo)}")
 
                 if weightinfo.type == "weight":
-                    layer.weight[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+                    layer.weight[weightinfo.idx] = transform_fn(weightinfo)
                 elif weightinfo.type == "bias":
-                    layer.bias[weightinfo.idx] = transform_fn(weightinfo.weight_value)
+                    layer.bias[weightinfo.idx] = transform_fn(weightinfo)
+                else:
+                    raise ValueError(f"Unknown weight type: {weightinfo.type}")
 
         if USE_COMPILED_MODEL:
             self.recompile_model()
@@ -632,24 +633,29 @@ class ModelWrapper:
     def remove_weights(self, weightinfo_arr: list[WeightInfo]):
         log.info(f"removing {len(weightinfo_arr)} weights from model")
 
-        def transform_fn(x):
-            return 0
+        def transform_fn(weightinfo):
+            if "gemma" in self.model_type and "norm" in weightinfo.layer_name:
+                # they multiply by (1 + weight), not by weight
+                # so we zeroing the corresponding activation by setting weight to -1
+                return -1
+            else:
+                return 0
 
         return self.transform_weights(weightinfo_arr, transform_fn)
 
     def negate_weights(self, weightinfo_arr: list[WeightInfo]):
         log.info(f"negating {len(weightinfo_arr)} weights from model")
 
-        def transform_fn(x):
-            return -x
+        def transform_fn(weightinfo):
+            return -weightinfo.weight_value
 
         return self.transform_weights(weightinfo_arr, transform_fn)
 
     def restore_weights(self, weightinfo_arr: list[WeightInfo]):
         log.info(f"restoring {len(weightinfo_arr)} weights to model")
 
-        def transform_fn(x):
-            return x
+        def transform_fn(weightinfo):
+            return weightinfo.weight_value
 
         return self.transform_weights(weightinfo_arr, transform_fn)
 
@@ -793,10 +799,7 @@ def compute_maxactivation_dynamics(
     start_time = time.time()
     # removed_weights = []
     if eval_fn is not None:
-        if USE_COMPILED_MODEL:
-            eval_results = eval_fn(model_wrapper.compiled_model)
-        else:
-            eval_results = eval_fn(model_wrapper._model_original)
+        eval_results = eval_fn(model_wrapper._model_original)
 
     activation_info = get_activation_info_fn(model_wrapper, model_inputs)
     # working with a single batch only is supported
@@ -846,10 +849,7 @@ def compute_maxactivation_dynamics(
 
         eval_results = None
         if eval_fn is not None:
-            if USE_COMPILED_MODEL:
-                eval_results = eval_fn(model_wrapper.compiled_model)
-            else:
-                eval_results = eval_fn(model_wrapper._model_original)
+            eval_results = eval_fn(model_wrapper._model_original)
 
         # we count activations given that
         # 1. they can be repeated
@@ -1385,6 +1385,7 @@ def get_activations_info(
             log.debug(
                 f"{name} out shape: {activations.shape}; output dtype: {activations.dtype}"
             )
+            # log.info(f"{block_idx}.{name} max abs: {torch.max(torch.abs(activations))}")
 
         return hook_fn
 

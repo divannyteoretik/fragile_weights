@@ -8,6 +8,8 @@ from massive_weights import (
     ModelWrapper,
 )
 
+from global_config import MAX_TOKENS_TO_CHECK
+
 
 def get_topk_activations(
     model_wrapper: ModelWrapper,
