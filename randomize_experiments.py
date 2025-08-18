@@ -25,6 +25,7 @@ import util
 from util import log
 
 
+# TODO?: re-use the compute_la_dynamics function
 def compute_random_dynamics(
     model_wrapper: ModelWrapper,
     model_inputs,

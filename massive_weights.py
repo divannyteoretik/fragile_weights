@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import numpy as np
 import enum
-
 import copy
 import time
 import torch
@@ -25,7 +24,8 @@ from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts, GptOssTopKRouter
 from transformers.models.smollm3.modeling_smollm3 import SmolLM3RMSNorm
 
-import util
+
+# TODO: split this module into smaller modules
 
 
 # gpt2 and opt use nn.LayerNorm
@@ -46,46 +46,13 @@ NORM_CLASSES = (
     GptOssRMSNorm,
 )
 
-from util import log
+from util import log, get_maxtoken_data, get_dict_structure
+
 from global_config import (
     MAX_TOKENS_TO_CHECK,
     SAVE_MAXTOKEN_DATA_ONLY,
     USE_COMPILED_MODEL,
 )
-
-
-class InputTokensType(enum.Enum):
-    BOS_OR_0 = enum.auto()
-    BOS_OR_EOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_BOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_EOS_OR_0 = enum.auto()
-    BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20 = enum.auto()
-    BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0 = enum.auto()
-
-
-def get_input_tokens(tokenizer, input_tokens_type: InputTokensType):
-    bos_or_0 = tokenizer.bos_token_id or 0
-    eos_or_0 = tokenizer.eos_token_id or 0
-    bos_or_eos_or_0 = tokenizer.bos_token_id or tokenizer.eos_token_id or 0
-
-    if input_tokens_type == InputTokensType.BOS_OR_0:
-        input_tokens = [bos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_EOS_OR_0:
-        input_tokens = [bos_or_eos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_BOS_OR_0:
-        input_tokens = [bos_or_0, bos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0, eos_or_0]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20:
-        input_tokens = [bos_or_0, eos_or_0] + [*range(20)]
-    elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
-    else:
-        raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
-    assert len(input_tokens) <= MAX_TOKENS_TO_CHECK, (
-        f"input_tokens: {input_tokens}; len(input_tokens): {len(input_tokens)}"
-    )
-    return input_tokens
 
 
 class LALayerType(enum.Flag):
@@ -108,7 +75,10 @@ class LALayerType(enum.Flag):
     Q_NORM = enum.auto()
     MOE_GATE = enum.auto()
 
-    # TODO:
+    # TODO: handle more complex activation selection strategies
+    # we probably should have a different enum for other strategies
+    # Examples:
+    #
     # find the argmax(abs(up*gate)) activation, and remove the corresponding weights
     # from up and gate
     # MLP_UP_AND_GATE_SAME_ACTIVATION = enum.auto()
@@ -117,6 +87,12 @@ class LALayerType(enum.Flag):
     # from out
     # ATTN_VIA_NORM = enum.auto()
 
+    # find argmax(attn_out_proj + mlp_down_proj) and remove the corresponding weights
+    # ATTN_O_AND_MLP_DOWN_SAME_ACTIVATION = enum.auto()
+
+    # TODO: separate implementation-agnostic layer types (ATTN_something/MLP_something, ...)
+    # and implementation-specific layer types (Linear, LayerNorm, GptOssExperts, ...)
+    # and fix gpt oss experts hook
     GPT_OSS_EXPERTS = enum.auto()
     GPT_OSS_ROUTER = enum.auto()
 
@@ -127,13 +103,14 @@ class SingleLargeActivationInfo:
     # and then used in ModelWrapper.transform_weights
     layer_name: str
 
-    # Used to filter repeated activations
-    # Also used for accessing activations on serialized Activation Layers (i.e., for plots)
+    # Used to filter repeated activations. Necessary when multiple layers are fused into
+    # one (e.g., kqv_proj)
+    # Also might be used for accessing activations on serialized experiment data (i.e., for plots)
     layer_type: LALayerType
     block_idx: int
 
     # index in the LALayerData (e.g., model_blocks_data[0].layers[LALayerType.MLP_DOWN].tensors['weight'])
-    # It can't be used for accessing activations in the original model tensor
+    # WARNING: it can't be used for accessing activations in the original model tensor
     # (e.g., '0.mlp.down_proj'). We have to add offset to get the index in the original model tensor.
     idx: list[int]
 
@@ -151,10 +128,6 @@ class SingleLargeActivationInfo:
     is_one_dimensional_weight: bool = False
 
     expert_block_idx: int | None = None
-
-    # # just because gemma3 uses different token dimension for q_norm and k_norm
-    # # and we have to handle it in filter_repeating_activations
-    # model_type: str | None = None
 
     def __str__(self):
         return f"LargeActivationInfo(layer_name={self.layer_name}, layer_type={self.layer_type}, value={self.value}, idx={self.idx}, weights_transposed={self.weights_transposed})"
@@ -184,13 +157,16 @@ class SingleLargeActivationInfo:
     # inputs = [-2000, -20, 20, 0, 0, 0, 0, 0]
     # weights = [1,      1,  1, 1, 0, 0, 0, 0]
     # result: {0: 2000} # the rest weights balance each other out
+    # WARNING: I'm not sure that having 20 instead of 40 in the
+    # first example is a good idea
+
     # TODO: make a more general mechanism: get weights with all influences
     # (not influences until we reach 0), including negative influences.
     # Then, add functions for taking only influences until we reach 0,
     # or only positive influences, or influences until the activation reaches
     # some threshold (including negative), and so on.
     # TODO: logically, it should be placed in w_selection_algorithms.py
-    def get_weights_by_influence(self):
+    def get_weights_by_influence(self, get_biases=True):
         inputs = self.inputs
         weights = self.weights
         bias = self.bias if self.bias is not None else 0
@@ -218,7 +194,7 @@ class SingleLargeActivationInfo:
                     activation_idx=self.idx,
                 )
             ]
-            if self.bias is not None:
+            if get_biases and self.bias is not None:
                 log.info(f"bias in norm {self.layer_name}: {self.bias}")
                 res.append(
                     WeightInfo(
@@ -226,7 +202,7 @@ class SingleLargeActivationInfo:
                         type="bias",
                         idx=self.get_bias_index(),
                         activation_value=float(self.value),
-                        weight_value=self.bias,
+                        weight_value=self.bias.detach().cpu(),
                         influence=abs(float(self.bias)),
                         activation_idx=self.idx,
                     )
@@ -289,7 +265,7 @@ class SingleLargeActivationInfo:
             )
             res.append(weight_info)
 
-        if self.bias and bias_has_same_sign_as_output:
+        if get_biases and self.bias and bias_has_same_sign_as_output:
             if self.bias.numel() > 1:
                 log.info(
                     f"================================================== bias shape: {self.bias.shape}, bias index: {self.get_bias_index()}"
@@ -409,14 +385,19 @@ class ModelWrapper:
             "self_attn.o_proj": [LALayerType.ATTN_OUT],
             "post_attention_layernorm": [LALayerType.POST_ATTN_NORM],
             "input_layernorm": [LALayerType.INPUT_NORM],
+            # TODO: separate implementation-agnostic layer types (ATTN_something/MLP_something, ...)
+            # and implementation-specific layer types (Linear, LayerNorm, GptOssExperts, ...)
+            # and fix gpt oss experts hook
             # https://github.com/huggingface/transformers/blob/main/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L61
             # we have to hook GptOssExperts and
-            "mlp.experts": [LALayerType.GPT_OSS_EXPERTS],
-            "mlp.experts.router": [LALayerType.GPT_OSS_ROUTER],
+            # "mlp.experts": [LALayerType.GPT_OSS_EXPERTS],
+            # "mlp.experts.router": [LALayerType.GPT_OSS_ROUTER],
         },
     }
 
-    # WARNING: experts code probably will not work with other models
+    # WARNING: experts code probably will not work with other models that have
+    # yet another experts structure: it might work with mixtral and it should
+    # work with qwen3 moe
     for expert_idx in range(8):
         REVERSE_LAYER_MAP["mixtral"][f"block_sparse_moe.experts.{expert_idx}.w1"] = [
             LALayerType.MLP_UP
@@ -522,16 +503,6 @@ class ModelWrapper:
         self.model = model
         self.reverse_layer_map = self.REVERSE_LAYER_MAP[self.model_type]
         self.default_tokendim = self.DEFAULT_TOKENDIM_MAP[self.model_type]
-        # self.layer_map = {}
-        # for layer_name, layer_type_arr in self.reverse_layer_map.items():
-        #     for layer_type in layer_type_arr:
-        #         # we have a list here so we can have multiple layers for the same type
-        #         # e.g., MLP_DOWN: [block_sparse_moe.experts.0.w2, block_sparse_moe.experts.1.w2, ...]
-        #         # it's necessary only for MoE models
-        #         if layer_type not in self.layer_map:
-        #             self.layer_map[layer_type] = []
-        #         self.layer_map[layer_type].append(layer_name)
-        # log.info(f"layer_map: {self.layer_map}")
 
     # WARNING: I can't make device_map="auto" work (transformers>=4.51.3): the results
     # are different from launch to launch  even with the same seed.
@@ -541,7 +512,8 @@ class ModelWrapper:
         device_map = self.device_map
         dtype = self.dtype
         if "gemma-3" in checkpoint:
-            log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
+            if dtype != torch.bfloat16:
+                log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
             model = Gemma3ForCausalLM.from_pretrained(
                 checkpoint,
                 torch_dtype=torch.bfloat16,
@@ -566,7 +538,14 @@ class ModelWrapper:
             model.to(device)
         return model
 
-    # TODO: test it on miXtral
+    # WARNING: it kind of works since we care only about topk selection
+    # (see la_selection_algorithms.py, get_topk_activations_idxs) and
+    # about qualitative info about max LA token dim (was the largest activation
+    # always at the first token?). Sometimes we select `batch` dimension,
+    # and not `token` dimension (in MLP layers?) but since batch_size is always 1
+    # in our experiments, it doesn't significantly affect the results
+    # TODO: go over all layers in all models (uncomment logs in the hook functions)
+    # and make dict of layer_name -> token_dim, where token_dim might be None
     def get_tokendim(self, activations_ndim: int):
         assert activations_ndim >= 2, "activations_ndim must be >= 2"
         if activations_ndim == 2:
@@ -781,106 +760,6 @@ class InferenceInfo:
     modified_activations: set[tuple[str, tuple]] | None = None
 
 
-def compute_maxactivation_dynamics(
-    model_wrapper: ModelWrapper,
-    model_inputs,
-    get_activation_info_fn,
-    get_weights_fn,
-    transform_weights_fn=None,
-    eval_fn=None,
-    n_iterations=100,
-    # randomize_activations=False,
-    # randomize_weights=False,
-):
-    print("model_inputs: ", model_inputs)
-
-    inference_infos = []
-    cumulative_time_taken = 0
-    start_time = time.time()
-    # removed_weights = []
-    if eval_fn is not None:
-        eval_results = eval_fn(model_wrapper._model_original)
-
-    activation_info = get_activation_info_fn(model_wrapper, model_inputs)
-    # working with a single batch only is supported
-    input_tokens_as_list = model_inputs["input_ids"][0].tolist()
-
-    inference_infos.append(
-        InferenceInfo(
-            iteration=0,
-            input_tokens=input_tokens_as_list,
-            eval_results=eval_results,
-            cumulative_time_taken=0,
-            weights_removed=[],
-            activation_info=activation_info,
-        )
-    )
-
-    n_weights_removed_total = 0
-    modified_activations_total = set()
-    for i in range(1, n_iterations + 1):
-        modified_activations = set()
-
-        log.info(f"========== Iteration {i} ==========")
-        activation_info = get_activation_info_fn(model_wrapper, model_inputs)
-
-        # if randomize_activations:
-        #     for la in activation_info.large_activations:
-        #         rand_idx = torch.randint(0, la.full_weight_shape[-1], (1,))
-        #         la.idx[-1] = rand_idx
-
-        # WARNING: we assume that the first large activation is the max activation
-        log.info(
-            f"largest activation on specified layers: {activation_info.large_activations[0]}"
-        )
-        new_weights_to_remove = get_weights_fn(activation_info.large_activations)
-        n_weights_removed_total += len(new_weights_to_remove)
-        # if randomize_weights:
-        #     for wi in new_weights_to_remove:
-        #         rand_idx1 = torch.randint(0, wi.full_weight_shape[0], (1,))
-        #         rand_idx2 = torch.randint(0, wi.full_weight_shape[1], (1,))
-        #         wi.idx = (rand_idx1, rand_idx2)
-
-        if transform_weights_fn is None:
-            log.warning("transform_weights_fn is None, using default remove_weights")
-            transform_weights_fn = model_wrapper.remove_weights
-
-        transform_weights_fn(new_weights_to_remove)
-
-        eval_results = None
-        if eval_fn is not None:
-            eval_results = eval_fn(model_wrapper._model_original)
-
-        # we count activations given that
-        # 1. they can be repeated
-        # 2. we can skip some activations from activation_info.large_activations during weights selection
-        for wi in new_weights_to_remove:
-            activation_descr = (wi.layer_name, wi.activation_idx)
-            modified_activations.add(activation_descr)
-            modified_activations_total.add(activation_descr)
-
-        log.info(f"===== n_weights_removed_total: {n_weights_removed_total} =====")
-        cumulative_time_taken = time.time() - start_time
-        log.info(f"n_modified_activations: {len(modified_activations)} =====")
-        log.info(
-            f"===== n_modified_activations_total: {len(modified_activations_total)} ====="
-        )
-
-        inference_infos.append(
-            InferenceInfo(
-                iteration=i,
-                input_tokens=input_tokens_as_list,
-                eval_results=eval_results,
-                cumulative_time_taken=cumulative_time_taken,
-                weights_removed=new_weights_to_remove,
-                activation_info=activation_info,
-                modified_activations=modified_activations,
-            )
-        )
-    log.info("computed inference_infos")
-    return inference_infos
-
-
 @dataclass
 class ModelTensor:
     # we store data of the particular tensor (say, ATTN_K)
@@ -905,6 +784,8 @@ class LALayerData:
     tensors: dict[str, ModelTensor]
 
     is_w_transposed: bool = False
+
+    token_dim: int | None = None
 
 
 @dataclass
@@ -995,6 +876,8 @@ class ModelActivationData:
                     bias_val_arr = [None] * n_sublayers
                     bias_offset_arr = [None] * n_sublayers
 
+                token_dim = model_wrapper.get_tokendim(len(activation_val_arr[0].shape))
+
                 for i, sublayer in enumerate(sublayer_arr):
                     activations_val = activation_val_arr[i]
                     weights_val = w_val_arr[i]
@@ -1023,6 +906,7 @@ class ModelActivationData:
                             ),
                         },
                         is_w_transposed=is_w_transposed,
+                        token_dim=token_dim,
                     )
                     if experts_info and name.startswith(expert_prefix):
                         # log.info(f"name: {name}, expert_prefix: {expert_prefix}")
@@ -1087,9 +971,7 @@ class ModelActivationData:
                 if maxtoken_only:
                     log.debug(f"getting maxtoken for {layer_type}")
                     token_dim = self.model_wrapper.get_tokendim(len(activations.shape))
-                    activations = util.get_maxtoken_data(
-                        activations, token_dim=token_dim
-                    )
+                    activations = get_maxtoken_data(activations, token_dim=token_dim)
                 res[layer_type] = activations
             return res
 
@@ -1145,7 +1027,6 @@ class ModelActivationData:
         self,
         layers: dict[LALayerType, LALayerData],
         get_activations_idxs_fn,
-        process_maxtoken_only=True,
         block_idx=None,
         expert_block_idx=None,
     ):
@@ -1164,19 +1045,8 @@ class ModelActivationData:
                 continue
             activations = layer_data.tensors["activations"].data
             inputs = layer_data.tensors["inputs"].data
-            if process_maxtoken_only:
-                log.debug(
-                    f"getting maxtoken for {layer_type} ({layer_data.layer_name})"
-                )
-                token_dim = self.model_wrapper.get_tokendim(len(activations.shape))
-                log.debug(
-                    f"token_dim: {token_dim}, activations.shape: {activations.shape}"
-                )
-                activations, inputs = util.get_maxtoken_data(
-                    activations, inputs=inputs, token_dim=token_dim
-                )
 
-            la_idxs_onedim = get_activations_idxs_fn(activations.contiguous())
+            la_idxs_onedim = get_activations_idxs_fn(layer_data)
             la_idxs = torch.stack(
                 torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
             )
@@ -1187,7 +1057,7 @@ class ModelActivationData:
             layer_name = layer_data.layer_name
 
             log.info(
-                f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}"
+                f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}; activations shape: {tuple(activations.shape)}"
             )
 
             activation_offset = layer_data.tensors["activations"].idx_offset
@@ -1246,7 +1116,8 @@ class ModelActivationData:
 
     # TODO: LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION
     def get_large_activations(
-        self, get_activations_idxs_fn, process_maxtoken_only=True
+        self,
+        get_activations_idxs_fn,
     ):
         large_activations = []
         blocks_to_hook = self.la_layers_config.get_blocks_to_hook(len(self.blocks))
@@ -1262,7 +1133,6 @@ class ModelActivationData:
             block_la_arr = self.get_la_from_layers(
                 block_data.layers,
                 get_activations_idxs_fn,
-                process_maxtoken_only=process_maxtoken_only,
                 block_idx=block_idx,
                 expert_block_idx=None,
             )
@@ -1277,7 +1147,6 @@ class ModelActivationData:
                     expert_block_la_arr = self.get_la_from_layers(
                         expert_block.layers,
                         get_activations_idxs_fn,
-                        process_maxtoken_only=process_maxtoken_only,
                         block_idx=block_idx,
                         expert_block_idx=expert_block_idx,
                     )
@@ -1320,8 +1189,8 @@ def get_activations_info(
     model_wrapper: ModelWrapper,
     model_inputs,
     get_activations_idxs_fn,
+    process_layer_activations_fn,
     la_layers_config: LALayersConfig | None = None,
-    process_maxtoken_only: bool = True,
 ):
     model_wrapper.model.eval()
     model_wrapper.model.requires_grad_(False)
@@ -1442,7 +1311,8 @@ def get_activations_info(
                 isinstance(sublayer, nn.Linear)
                 or isinstance(sublayer, pytorch_utils.Conv1D)
                 or isinstance(sublayer, NORM_CLASSES)
-                or isinstance(sublayer, GptOssExperts)
+                # TODO: fix gpt oss experts hook
+                # or isinstance(sublayer, GptOssExperts)
             ):
                 # current layer name is "{block_idx}"
                 # log.info(f"================ adding hook to layer: {sublayer_name}")
@@ -1477,16 +1347,15 @@ def get_activations_info(
     )
     log.debug(f"model_activation_data: {model_activation_data}")
 
-    large_activations = []
+    la_arr = []
     if get_activations_idxs_fn:
-        large_activations = model_activation_data.get_large_activations(
-            get_activations_idxs_fn,
-            process_maxtoken_only=process_maxtoken_only,
-        )
-        large_activations = sorted(
-            large_activations, key=lambda x: torch.abs(x.value), reverse=True
-        )
-        log.info(f"large_activations (up to 10 vals): {large_activations[:10]}")
+        la_arr = model_activation_data.get_large_activations(get_activations_idxs_fn)
+        la_arr = sorted(la_arr, key=lambda x: torch.abs(x.value), reverse=True)
+
+    if process_layer_activations_fn:
+        la_arr = process_layer_activations_fn(la_arr)
+
+    log.info(f"large activations (up to 10 vals): {la_arr[:10]}")
 
     # Remove hooks
     for h in hooks:
@@ -1508,6 +1377,6 @@ def get_activations_info(
     )
 
     return ActivationInfo(
-        large_activations=large_activations,
+        large_activations=la_arr,
         activation_layers=activations_data,
     )

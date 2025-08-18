@@ -106,6 +106,8 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
     # Be aware that long model names will make fnames too long
     # (too long is >255 chars)
     short_params_dict = {
+        "algorithm": "alg",
+        "algorithm_params": "alg_params",
         "k_weights_per_iteration": "w_per_iter",
         "k_activations_per_iteration": "la_per_iter",
         "la_layer_type": "la_layers",

@@ -1,92 +1,69 @@
 import torch
 from util import log
-from massive_weights import (
-    WeightInfo,
-    SingleLargeActivationInfo,
-    LALayersConfig,
-    get_activations_info,
-    ModelWrapper,
-)
+from massive_weights import LALayerData, SingleLargeActivationInfo
 
 from global_config import MAX_TOKENS_TO_CHECK
+from util import get_maxtoken_data
 
 
-def get_topk_activations(
-    model_wrapper: ModelWrapper,
-    model_inputs,
-    n_topk: int,
-    la_layers_config: LALayersConfig | None = None,
-    process_maxtoken_only: bool = True,
+# this function is just for logging purpose, we can use get_maxtoken_data directly
+def get_maxtoken_activations(activations, token_dim):
+    log.debug(f"getting maxtoken for {activations.shape}")
+    log.debug(f"token_dim: {token_dim}, activations.shape: {activations.shape}")
+    activations = get_maxtoken_data(activations, token_dim=token_dim)
+    return activations
+
+
+def get_activations_over_threshold_idxs(
+    layer_data: LALayerData, maxtoken_only: bool, threshold: float
 ):
-    # TODO: Add token_dim to LALayerData,
-    # then pass `map` (function that takes LALayerData and computes LA idxs on each layer)
-    # and `reduce` (function that selects result LAs from LA list from all layers)
-    # functions to get_activations_info, and use get_activations_info directly
-    # in the compute_maxactivation_dynamics function (so we can get rid of this
-    # get_topk_activations wrapper there)
-    def get_activations_idxs_fn(activations):
-        token_dim = model_wrapper.get_tokendim(len(activations.shape))
-        n_tokens = activations.shape[token_dim]
-        log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
-        if n_tokens > MAX_TOKENS_TO_CHECK:
-            raise ValueError(
-                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
-            )
+    # activations = layer_data.tensors["activations"].data
+    # WARNING: do we have to use contiguous() here?
+    activations = layer_data.tensors["activations"].data.contiguous()
 
-        out_abs = activations.flatten().abs()
+    if maxtoken_only:
+        activations = get_maxtoken_activations(activations, layer_data.token_dim)
 
-        # Usually we have shape like (batch_size, n_tokens, ...)
-        # We may have large activations at repeating indices across different tokens
-        # (say, we may have large activations at the same index in token 0 and 1).
-        # Thus, we need to account for that and get extra amount of activations to
-        # filter out the repeating ones. Since we don't have any guarantees on where
-        # the repeating activations are, we need to get k*n_tokens activations in total
-        # (the worst case: all activations are repeated across all tokens).
-        k_to_get = n_topk * n_tokens
-        k_to_get = min(k_to_get, out_abs.shape[0])
-        out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
-        out_top_K_idxs = out_top_K.indices
-        log.debug(f"out_top_K_idxs: {out_top_K_idxs}")
-        return out_top_K_idxs
-
-    activations_info = get_activations_info(
-        model_wrapper,
-        model_inputs,
-        get_activations_idxs_fn,
-        la_layers_config,
-        process_maxtoken_only=process_maxtoken_only,
-    )
-
-    # We can look at the algorithm as on the map/reduce pattern:
-    # the get_activations_idxs_fn is the map function (we apply it to each layer output),
-    # and the below code is the reduce function (we apply it to the map outputs).
-    # But it's not exactly the map/reduce since we get idxs in `map` phase, not Large Activations
-    activations_info.large_activations = sorted(
-        activations_info.large_activations, key=lambda x: abs(x.value), reverse=True
-    )
-    activations_info.large_activations = activations_info.large_activations[:n_topk]
-    log.debug(
-        f"activations_info.large_activations: {activations_info.large_activations}"
-    )
-    return activations_info
+    out_abs = activations.abs()
+    out_i = torch.nonzero(out_abs.flatten() > threshold).flatten()
+    return out_i
 
 
-def get_activations_over_threshold(
-    model_wrapper: ModelWrapper,
-    model_inputs,
-    threshold=2.0,
-    process_maxtoken_only: bool = True,
+def get_topk_activations_idxs(
+    layer_data: LALayerData, maxtoken_only: bool, n_topk: int
 ):
-    def get_activations_idxs_fn(activations):
-        out_abs = activations.abs()
-        out_i = torch.nonzero(out_abs.flatten() > threshold).flatten()
-        return out_i
+    # activations = layer_data.tensors["activations"].data
+    # WARNING: do we have to use contiguous() here?
+    activations = layer_data.tensors["activations"].data.contiguous()
 
-    activations_info = get_activations_info(
-        model_wrapper,
-        model_inputs,
-        get_activations_idxs_fn,
-        process_maxtoken_only=process_maxtoken_only,
-    )
+    if maxtoken_only:
+        activations = get_maxtoken_activations(activations, layer_data.token_dim)
 
-    return activations_info
+    token_dim = layer_data.token_dim
+    n_tokens = activations.shape[token_dim]
+    log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
+    if n_tokens > MAX_TOKENS_TO_CHECK:
+        raise ValueError(f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}")
+
+    out_abs = activations.flatten().abs()
+
+    # Usually we have shape like (batch_size, n_tokens, ...)
+    # We may have large activations at repeating indices across different tokens
+    # (say, we may have large activations at the same index in token 0 and 1).
+    # Thus, we need to account for that and get extra amount of activations to
+    # filter out the repeating ones. Since we don't have any guarantees on where
+    # the repeating activations are, we need to get k*n_tokens activations in total
+    # (the worst case: all activations are repeated across all tokens).
+    k_to_get = n_topk * n_tokens
+    k_to_get = min(k_to_get, out_abs.shape[0])
+    out_top_K = torch.topk(out_abs.flatten(), k=k_to_get)
+    out_top_K_idxs = out_top_K.indices
+    log.debug(f"out_top_K_idxs: {out_top_K_idxs}")
+    return out_top_K_idxs
+
+
+def get_topk_activations(la_arr: list[SingleLargeActivationInfo], n_topk: int):
+    la_arr = sorted(la_arr, key=lambda x: abs(x.value), reverse=True)
+    la_arr = la_arr[:n_topk]
+    log.debug(f"large_activations: {la_arr}")
+    return la_arr

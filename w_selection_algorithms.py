@@ -3,6 +3,69 @@ from util import log
 from massive_weights import WeightInfo, SingleLargeActivationInfo
 
 
+def get_zeroing_weights(
+    large_activations: list[SingleLargeActivationInfo], get_biases: bool = True
+):
+    all_influential_weights = []
+    for la in large_activations:
+        all_influential_weights.extend(
+            la.get_weights_by_influence(get_biases=get_biases)
+        )
+    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
+    return all_influential_weights
+
+
+# res = [get_weight_influence(w) for w in all_weights][:n_topk_weights]
+def get_topk_influential_weights_global(
+    large_activations: list[SingleLargeActivationInfo],
+    n_topk_weights: int,
+    get_biases: bool = True,
+):
+    all_influential_weights = []
+    for la in large_activations:
+        all_influential_weights.extend(
+            la.get_weights_by_influence(get_biases=get_biases)
+        )
+    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
+    return all_influential_weights[:n_topk_weights]
+
+
+# w_influence_arr = (list(get_weight_influence(largest_activation)) +
+#                    list(get_weight_influence(second_largest_activation)) + ...)
+# res = w_influence_arr[:n_topk_weights]
+def get_topk_influential_weights(
+    large_activations: list[SingleLargeActivationInfo],
+    n_topk_weights: int,
+    get_biases: bool = True,
+):
+    topk_influential_weights = []
+    # log.info(f"large_activations: {large_activations}")
+    for la in large_activations:
+        influential_weights = la.get_weights_by_influence(get_biases=get_biases)
+
+        for weight_info in influential_weights:
+            topk_influential_weights.append(weight_info)
+            if len(topk_influential_weights) >= n_topk_weights:
+                break
+        if len(topk_influential_weights) >= n_topk_weights:
+            break
+
+    # log.info(f"topk_influential_weights: {topk_influential_weights}")
+
+    topk_influential_weights.sort(key=lambda x: x.influence, reverse=True)
+    return topk_influential_weights
+
+
+################################################################################
+# WARNING: the below functions don't handle biases and might not work with
+# layernorm layers
+# I'm especially not sure about the maxinput functions
+################################################################################
+
+
+# inputs(I,K) @ weights(J,K).T = activations(I,K)
+# or
+# inputs(I,K) @ weights(K,J) = activations(I,J)
 def get_topk_maxinput_weights(
     large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
 ):
@@ -81,60 +144,21 @@ def get_topk_maxinput_weights_global(
     return topk_weights
 
 
-def get_zeroing_weights_global(large_activations: list[SingleLargeActivationInfo]):
-    all_influential_weights = []
-    for la in large_activations:
-        all_influential_weights.extend(la.get_weights_by_influence())
-    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
-    return all_influential_weights
-
-
-def get_topk_influential_weights_global(
-    large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
-):
-    all_influential_weights = []
-    for la in large_activations:
-        all_influential_weights.extend(la.get_weights_by_influence())
-    all_influential_weights.sort(key=lambda x: x.influence, reverse=True)
-    return all_influential_weights[:n_topk_weights]
-
-
-def get_topk_influential_weights(
-    large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
-):
-    topk_influential_weights = []
-    # print("large_activations: ", large_activations)
-    for la in large_activations:
-        influential_weights = la.get_weights_by_influence()
-
-        for weight_info in influential_weights:
-            topk_influential_weights.append(weight_info)
-            if len(topk_influential_weights) >= n_topk_weights:
-                break
-        if len(topk_influential_weights) >= n_topk_weights:
-            break
-
-    # print("topk_influential_weights: ", topk_influential_weights)
-
-    topk_influential_weights.sort(key=lambda x: x.influence, reverse=True)
-    return topk_influential_weights
-
-
 # massive weights is the whole weight row,
 # so we need to return W.shape[1] * n_topk_activations weights
-def get_topk_massive_weights(large_activations, n_topk_activations):
+def get_massive_weights(large_activations: list[SingleLargeActivationInfo]):
     res = []
-    for la in large_activations[:n_topk_activations]:
+    # WARNING: we don't remove biases since they were not mentioned in the
+    # "House of Cards..." paper
+    for la in large_activations:
         weights = []
-        print(f"la.weights.shape: {la.weights.shape}")
+        # log.info(f"la.weights.shape: {la.weights.shape}")
         for idx_k in range(int(la.weights.shape[0])):
-            idx_j = la.idx[-1]
-            idx = (idx_k, idx_j)
-            if la.weights_transposed:
-                idx = (idx_j, idx_k)
+            idx = la.get_full_weight_index(idx_k)
             w = WeightInfo(
                 layer_name=la.layer_name,
                 idx=idx,
+                type="weight",
                 activation_value=float(la.value),
                 weight_value=la.weights[idx_k].detach().cpu(),
                 activation_idx=la.idx,
