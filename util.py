@@ -276,17 +276,48 @@ def nothing(*args, **kwargs):
     pass
 
 
-def get_array_info(nparr, functions=[np.min, np.mean, np.median, np.max]):
-    res = ""
+def get_array_info(arr):
+    np_functions = [np.min, np.mean, np.median, np.max]
+    torch_functions = [torch.min, torch.mean, torch.median, torch.max]
+
+    if isinstance(arr, list):
+        arr = np.array(arr)
+
+    if isinstance(arr, torch.Tensor):
+        functions = torch_functions
+    elif isinstance(arr, np.ndarray):
+        functions = np_functions
+    else:
+        raise ValueError(f"Unsupported type: {type(arr)}")
+
+    if isinstance(arr, torch.Tensor):
+        sorted_arr = np.sort(arr.flatten())
+        n_elements = arr.numel()
+    elif isinstance(arr, np.ndarray):
+        sorted_arr = np.sort(arr.flatten())
+        n_elements = arr.size
+    else:
+        raise ValueError(f"Unsupported type: {type(arr)}")
+
+    res = f"n_elements: {n_elements}; "
     for func in functions:
-        res += f"{func.__name__}: {func(nparr)}, "
-    sorted_nparr = np.sort(nparr.flatten())
-    res += f"n_elements: {nparr.size} "
-    res += f"99 percentile: {np.percentile(nparr, 99)} "
-    res += f"top 20: {sorted_nparr[-20:]} "
-    res += f"top 50th: {sorted_nparr[-50]} "
-    res += f"top 100th: {sorted_nparr[-100]} "
-    res += f"top 500th: {sorted_nparr[-500]} "
-    res += f"top 1000th: {sorted_nparr[-1000]} "
-    res += f"top 2000th: {sorted_nparr[-2000]} "
+        res += f"{func.__name__}: {func(arr)}; "
+
+    res += f"99 percentile: {np.percentile(sorted_arr, 99)} "
+    res += f"top 20: {sorted_arr[-20:]} "
+    if len(sorted_arr) < 50:
+        return res
+    res += f"top 50th: {sorted_arr[-50]} "
+    if len(sorted_arr) < 100:
+        return res
+    res += f"top 100th: {sorted_arr[-100]} "
+    if len(sorted_arr) < 500:
+        return res
+    res += f"top 500th: {sorted_arr[-500]} "
+    if len(sorted_arr) < 1000:
+        return res
+    res += f"top 1000th: {sorted_arr[-1000]} "
+    if len(sorted_arr) < 2000:
+        return res
+    res += f"top 2000th: {sorted_arr[-2000]} "
     return res
