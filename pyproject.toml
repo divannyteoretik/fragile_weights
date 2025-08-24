@@ -16,8 +16,7 @@ dependencies = [
     "torch>=2.7.0",
     "torchmetrics>=1.7.4",
     "transformers>=4.55.0",
- #   "triton>=3.3.0
-    "triton>=3.4.0",
+    "triton>=3.4.0; sys_platform =='linux'",
 
 ]
 

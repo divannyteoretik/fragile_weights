@@ -203,13 +203,31 @@ def get_maxtoken_data(activations, inputs=None, token_dim=1):
         return activations
 
 
-def get_dict_structure(d):
+# works for lists and tuples, too
+def get_dict_structure(d, max_dict_len=10, max_list_len=10):
     if isinstance(d, dict):
-        return {k: get_dict_structure(v) for k, v in d.items()}
-    elif isinstance(d, (list, tuple)):
-        return [get_dict_structure(x) for x in d]
+        if len(d) > max_dict_len:
+            return str(type(d))
+        return {
+            k: get_dict_structure(v, max_dict_len, max_list_len) for k, v in d.items()
+        }
+    elif isinstance(d, list):
+        if len(d) > max_list_len:
+            return str(type(d))
+        return [get_dict_structure(x, max_dict_len, max_list_len) for x in d]
+    elif isinstance(d, tuple):
+        if len(d) > max_list_len:
+            return str(type(d))
+        return tuple(get_dict_structure(x, max_dict_len, max_list_len) for x in d)
     else:
         return str(type(d))
+
+
+def lists_to_tuples(obj):
+    if isinstance(obj, dict):
+        return {k: lists_to_tuples(v) for k, v in obj.items()}
+    elif isinstance(obj, (list, tuple)):
+        return tuple([lists_to_tuples(v) for v in obj])
 
 
 @dataclass
