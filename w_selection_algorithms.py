@@ -63,9 +63,10 @@ def get_topk_influential_weights(
 ################################################################################
 
 
-# inputs(I,K) @ weights(J,K).T = activations(I,K)
+# inputs(I,:) @ weights(J,:).T = activations(I,J)
 # or
-# inputs(I,K) @ weights(K,J) = activations(I,J)
+# inputs(I,:) @ weights(:,J) = activations(I,J)
+# K is index that goes over the row/column (`:` above)
 def get_topk_maxinput_weights(
     large_activations: list[SingleLargeActivationInfo], n_topk_weights: int
 ):
