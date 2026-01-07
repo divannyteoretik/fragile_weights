@@ -196,6 +196,81 @@ def get_experiment_stats(experiment_data):
     return res
 
 
+def get_experiment_stats_aggregated(experiment_data, acc_break_threshold=0.45):
+    # ouptuts:
+    # experiment params (named_params)
+    # for point in [fst, break, min_acc, last]:
+    # <point>_acc
+    # <point>_ppl
+    # <point>_kurtosis
+    # <point>_max_la
+    # <point>_absmax_la
+    # <point>_n_w_removed
+    # <point>_n_la_modified
+    # <point>_n_it
+
+    # ppl_acc_correlation
+
+    res = {}
+    n_weights_until_break = None
+    n_la_until_break = None
+    n_it_until_break = None
+    is_broken = False
+
+    min_acc = 1e9
+    min_acc_idx = None
+    for i, iinfo in enumerate(experiment_data["inference_infos"]):
+        eval_results = get_eval_results(iinfo)
+        if eval_results["avg_acc"] < min_acc:
+            min_acc = eval_results["avg_acc"]
+            min_acc_idx = i
+
+    assert min_acc_idx is not None
+    assert min_acc is not None
+
+    n_weights_removed_total = 0
+    for i, iinfo in enumerate(experiment_data["inference_infos"]):
+        eval_results = get_eval_results(iinfo)
+        la_layers = iinfo["activation_info"]["activation_layers"]
+        avg_kurtosis = get_avg_block_kurtosis(la_layers)
+        max_la_value = get_max_all(la_layers)
+        absmax_la_value = abs(max_la_value)
+        n_weights_removed = len(iinfo["weights_removed"])
+        n_weights_removed_total += n_weights_removed
+        point_type = []
+        if i == 0:
+            point_type.append("fst")
+        if eval_results["avg_acc"] < acc_break_threshold and not is_broken:
+            is_broken = True
+            point_type.append("break")
+        if i == len(experiment_data["inference_infos"]) - 1:
+            point_type.append("last")
+        if i == min_acc_idx:
+            point_type.append("min_acc")
+
+        for pt in point_type:
+            res[f"{pt}_acc"] = eval_results["avg_acc"]
+            res[f"{pt}_ppl"] = eval_results["avg_ppl"]
+            res[f"{pt}_kurtosis"] = avg_kurtosis
+            res[f"{pt}_max_la"] = max_la_value
+            res[f"{pt}_absmax_la"] = absmax_la_value
+            res[f"{pt}_n_w_removed"] = n_weights_removed_total
+            # res[f"{pt}_n_la_modified"] = len(iinfo["modified_activations"])
+            res[f"{pt}_n_it"] = i
+
+    if "break_acc" not in res:
+        pt = "break"
+        res[f"{pt}_acc"] = None
+        res[f"{pt}_ppl"] = None
+        res[f"{pt}_kurtosis"] = None
+        res[f"{pt}_max_la"] = None
+        res[f"{pt}_absmax_la"] = None
+        res[f"{pt}_n_w_removed"] = None
+        res[f"{pt}_n_it"] = None
+
+    return res
+
+
 def get_mean_relative_diff_by_min(col1, col2):
     assert np.all(col1 >= 0)
     assert np.all(col2 >= 0)
