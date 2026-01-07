@@ -39,7 +39,7 @@ if __name__ == "__main__":
     }
 
     la_blocks_selection_dict = {
-        "0.3": SimpleBlockSelection(hooked_ratio=0.5),
+        "0.3": SimpleBlockSelection(hooked_ratio=0.3),
         "0.5": SimpleBlockSelection(hooked_ratio=0.5),
         "all": SimpleBlockSelection(hooked_ratio=1.0),
     }
@@ -77,14 +77,14 @@ if __name__ == "__main__":
     )
     zeroing_grid_search_dict = get_zeroing_grid_search_dict(config_linear_and_norms)
     util.grid_search_named(zeroing_grid_search_dict, util.nothing)
-    # util.grid_search_named(zeroing_grid_search_dict, exp_fn)
+    util.grid_search_named(zeroing_grid_search_dict, exp_fn)
 
     # it doesn't make sense to run other algorithms on norm layers:
     # other algorithms
     topk_grid_search_dict = get_topk_weights_grid_search_dict(config_linear)
     util.grid_search_named(topk_grid_search_dict, util.nothing)
-    # util.grid_search_named(topk_grid_search_dict, exp_fn)
+    util.grid_search_named(topk_grid_search_dict, exp_fn)
 
     remove_rows_grid_search_dict = get_remove_rows_grid_search_dict(config_linear)
     util.grid_search_named(remove_rows_grid_search_dict, util.nothing)
-    # util.grid_search_named(remove_rows_grid_search_dict, exp_fn)
+    util.grid_search_named(remove_rows_grid_search_dict, exp_fn)
