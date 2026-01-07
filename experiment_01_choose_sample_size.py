@@ -65,9 +65,7 @@ if __name__ == "__main__":
         "norms_only": LAYER_TYPE_NORMS_ONLY,
     }
 
-    la_blocks_selection_dict = {
-        "0.5": SimpleBlockSelection(hooked_ratio=0.5),
-    }
+    la_blocks_selection_arr = [0.5]
 
     input_tokens_type_dict = {
         "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
@@ -78,7 +76,7 @@ if __name__ == "__main__":
         "n_iterations": [10],
         "n_samples": [10, 25, 50, 100, 1000],
         "la_layer_type": layer_type_dict,
-        "block_selection": la_blocks_selection_dict,
+        "block_selection": la_blocks_selection_arr,
         "input_tokens_type": input_tokens_type_dict,
         "dtype": {"bf16": torch.bfloat16},
         "maxtoken_only": [True],

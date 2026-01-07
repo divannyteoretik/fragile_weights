@@ -15,8 +15,11 @@ from transformers import AutoTokenizer
 import util
 from massive_weights import (
     ModelWrapper,
-    LALayersConfig,
+    SimpleLayerSelection,
+    SWlikeLayerSelection,
+    SWlikeLayerTypeSelectionType,
     LALayerData,
+    LayerSelection,
     SingleLargeActivationInfo,
     get_activations_info,
     InferenceInfo,
@@ -49,11 +52,10 @@ def compute_la_dynamics(
     model_inputs,
     algorithm_fn_dict,
     algorithm_params_dict,
+    la_layers_selection: LayerSelection,
     transform_weights_fn=None,
     eval_fn=None,
     n_iterations=100,
-    process_maxtoken_only=True,
-    la_layers_config: LALayersConfig | None = None,
     # randomize_activations=False,
     # randomize_weights=False,
 ):
@@ -103,7 +105,8 @@ def compute_la_dynamics(
         model_inputs=model_inputs,
         get_activations_idxs_fn=get_activations_idxs_fn,
         process_layer_activations_fn=process_layer_activations_fn,
-        la_layers_config=la_layers_config,
+        # la_layers_config=la_layers_config,
+        la_layers_selection=la_layers_selection,
     )
 
     # working with a single batch only is supported
@@ -131,7 +134,7 @@ def compute_la_dynamics(
             model_inputs=model_inputs,
             get_activations_idxs_fn=get_activations_idxs_fn,
             process_layer_activations_fn=process_layer_activations_fn,
-            la_layers_config=la_layers_config,
+            la_layers_selection=la_layers_selection,
         )
 
         # TODO: we might want to randomize activations and perform the rest of the
@@ -205,7 +208,10 @@ def compute_and_save_la_dynamics(
 
     checkpoint = experiment_params["model"]
     la_layer_type = experiment_params["la_layer_type"]
-    block_selection = experiment_params["block_selection"]
+
+    # TODO: change block_selection to layer_selection
+    # now block_selection is for backwards compatibility
+    layer_selection = experiment_params["block_selection"]
     input_tokens_type = experiment_params["input_tokens_type"]
 
     n_iterations = experiment_params["n_iterations"]
@@ -220,12 +226,7 @@ def compute_and_save_la_dynamics(
         log.info(f"Skipping experiment because {result_fname} already exists")
         return
 
-    process_maxtoken_only = experiment_params["algorithm_params"][
-        "get_activations_idxs_fn"
-    ].get("maxtoken_only", None)
-    if process_maxtoken_only is None:
-        log.warning("process_maxtoken_only is not specified, using True")
-        process_maxtoken_only = True
+    process_maxtoken_only = experiment_params["algorithm_params"]
 
     single_token = (
         input_tokens_type == InputTokensType.BOS_OR_0
@@ -234,7 +235,7 @@ def compute_and_save_la_dynamics(
 
     # TODO? handle bos_or_0 == bos_or_eos_or_0, and skip repeated experiments in such cases.
     # For now, we just don't include BOS_OR_EOS_OR_0 in the grid search
-    if single_token and process_maxtoken_only and skip_repeated_experiments:
+    if single_token and not process_maxtoken_only and skip_repeated_experiments:
         # if we perform full grid search, we will have the same experiment
         # with process_maxtoken_only=True and process_maxtoken_only=False
         # when we have only one token
@@ -276,11 +277,30 @@ def compute_and_save_la_dynamics(
     del la_dynamics_args["algorithm_params"]
     del la_dynamics_args["dtype"]
 
-    la_layers_config = LALayersConfig(
-        layer_type=experiment_params["la_layer_type"],
-        block_selection=block_selection.get_block_selection(model_wrapper),
-    )
-    la_dynamics_args["la_layers_config"] = la_layers_config
+    # TODO?: pass layer selection as a class instance
+    if isinstance(layer_selection, str) and "swlike" in layer_selection:
+        if "maxlayertype" in layer_selection:
+            selection_type = SWlikeLayerTypeSelectionType.MAX_LAYER_TYPE_ONLY
+        elif "all" in layer_selection:
+            selection_type = SWlikeLayerTypeSelectionType.ALL_LAYER_TYPES
+        else:
+            raise ValueError(f"Invalid layer selection: {layer_selection}")
+        la_layer_selection = SWlikeLayerSelection(
+            selection_type=selection_type,
+            layer_type=la_layer_type,
+        )
+    else:
+        selection_ratio = layer_selection
+        if selection_ratio == "all":
+            selection_ratio = 1.0
+        else:
+            selection_ratio = float(selection_ratio)
+        la_layer_selection = SimpleLayerSelection(
+            selection_ratio=selection_ratio,
+            layer_type=la_layer_type,
+        )
+
+    la_dynamics_args["la_layers_selection"] = la_layer_selection
 
     algorithm_fn_dict = experiment_params["algorithm"]
     algorithm_params_dict = experiment_params["algorithm_params"]

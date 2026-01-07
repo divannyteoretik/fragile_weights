@@ -38,10 +38,11 @@ if __name__ == "__main__":
         "norms_only": LAYER_TYPE_NORMS_ONLY,
     }
 
-    la_blocks_selection_dict = {
-        "0.3": SimpleBlockSelection(hooked_ratio=0.3),
-        "0.5": SimpleBlockSelection(hooked_ratio=0.5),
-        "all": SimpleBlockSelection(hooked_ratio=1.0),
+    la_blocks_selection_arr = {
+        0.3,
+        0.5,
+        "all",
+        "swlike_maxlayertype_only",
     }
 
     input_tokens_type_dict = {
@@ -54,7 +55,7 @@ if __name__ == "__main__":
         "n_iterations": [10],
         "n_samples": [25],
         "la_layer_type": layer_type_dict_linear_and_norms,
-        "la_blocks_selection": la_blocks_selection_dict,
+        "la_blocks_selection": la_blocks_selection_arr,
         "input_tokens_type": input_tokens_type_dict,
         "dtype": {"bf16": torch.bfloat16},
         "maxtoken_only": [True],
