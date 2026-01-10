@@ -68,6 +68,7 @@ if __name__ == "__main__":
     }
 
     base_config = {
+        "model": model_arr,
         "topk_k_per_iter": [10, 100],
         "maxtoken_only": [True],
         "n_iterations": [10],
@@ -79,9 +80,10 @@ if __name__ == "__main__":
     for layer_selection_config in [inplace_config, earlier_block_config]:
         for layer_type_config in [linear_layer_config, linear_and_norms_layer_config]:
             config = {
+                **base_config,
                 **layer_selection_config,
                 **layer_type_config,
             }
             grid_search_dict = get_gridsearch_dict(config=config)
             util.grid_search_named(grid_search_dict, util.nothing)
-            # util.grid_search_named(grid_search_dict, compute_and_save_la_dynamics)
+            util.grid_search_named(grid_search_dict, compute_and_save_la_dynamics)

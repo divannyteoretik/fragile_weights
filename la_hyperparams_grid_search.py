@@ -82,11 +82,13 @@ def get_base_grid_search_dict(config: dict = {}):
         # "google/gemma-3-1b-pt-qat-q4_0-gguf",
     ]
 
-    model_dict = {m.replace("/", "_"): m for m in model_arr}
-
     if "model" in config:
-        model_dict = config["model"]
+        log.info(f"!!!!!!!!!!!!!!!!!!!!!!!!!! config['model']: {config['model']}")
+        model_arr = config["model"]
 
+    model_dict = {m.replace("/", "_"): m for m in model_arr}
+    log.info(f"!!!!!!!!!!!!!!!!!!!!!!!!!! model_dict: {model_dict}")
+    
     n_iterations_arr = [
         # 1,
         10,
