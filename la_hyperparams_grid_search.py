@@ -2,19 +2,25 @@ from itertools import product
 
 import dotenv
 import torch
+
 dotenv.load_dotenv()
 
 import util
 from util import log
 from input_tokens_type import InputTokensType
 from massive_weights import LALayerType
-from la_selection_algorithms import get_topk_activations, get_topk_activations_first_large_layer, get_topk_activations_first_layer
-from w_selection_algorithms import (get_zeroing_weights, 
-                                    get_massive_weights,
-                                    get_topk_maxinput_weights,
-                                    get_topk_maxinput_weights_global,
-                                    get_topk_influential_weights,
-                                    get_topk_influential_weights_global
+from la_selection_algorithms import (
+    get_topk_activations,
+    get_topk_activations_first_large_layer,
+    get_topk_activations_first_layer,
+)
+from w_selection_algorithms import (
+    get_zeroing_weights,
+    get_massive_weights,
+    get_topk_maxinput_weights,
+    get_topk_maxinput_weights_global,
+    get_topk_influential_weights,
+    get_topk_influential_weights_global,
 )
 from la_dynamics import compute_and_save_la_dynamics
 
@@ -88,7 +94,7 @@ def get_base_grid_search_dict(config: dict = {}):
 
     model_dict = {m.replace("/", "_"): m for m in model_arr}
     log.info(f"!!!!!!!!!!!!!!!!!!!!!!!!!! model_dict: {model_dict}")
-    
+
     n_iterations_arr = [
         # 1,
         10,
@@ -196,7 +202,6 @@ def get_gridsearch_dict(config: dict = {}):
     if "get_biases" in config:
         get_biases_arr = config["get_biases"]
 
-
     laselection_fn_dict = {
         "topk_la": get_topk_activations,
         "topk_la_fst_large": get_topk_activations_first_large_layer,
@@ -204,7 +209,6 @@ def get_gridsearch_dict(config: dict = {}):
     }
     if "get_activations_fn" in config:
         laselection_fn_dict = config["get_activations_fn"]
-
 
     w_selection_fn_dict = {
         "zeroing_la": get_zeroing_weights,
@@ -217,15 +221,20 @@ def get_gridsearch_dict(config: dict = {}):
     if "get_weights_fn" in config:
         w_selection_fn_dict = config["get_weights_fn"]
 
-    la_selection_fn_params_dict = { f"nla={n_topk}_maxtokenonly={int(maxtoken_only)}": {
-        "n_topk": n_topk,
-        "maxtoken_only": maxtoken_only,
-    } for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)}
+    la_selection_fn_params_dict = {
+        f"nla={n_topk}_maxtokenonly={int(maxtoken_only)}": {
+            "n_topk": n_topk,
+            "maxtoken_only": maxtoken_only,
+        }
+        for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)
+    }
 
-    w_selection_fn_params_dict = { f"getbiases={int(get_biases)}": {
-        "get_biases": get_biases,
-    } for get_biases in get_biases_arr}
-    
+    w_selection_fn_params_dict = {
+        f"getbiases={int(get_biases)}": {
+            "get_biases": get_biases,
+        }
+        for get_biases in get_biases_arr
+    }
 
     base_grid_search_dict = get_base_grid_search_dict(config)
     grid_search_dict = {

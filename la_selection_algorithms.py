@@ -19,9 +19,10 @@ def get_maxtoken_activations(activations, token_dim):
 
 
 def get_activations_over_threshold(
-    model_activation_data: ModelActivationData, maxtoken_only: bool, threshold: float,
-    layer_selection: LayerSelection = None
-
+    model_activation_data: ModelActivationData,
+    maxtoken_only: bool,
+    threshold: float,
+    layer_selection: LayerSelection = None,
 ):
     # activations = layer_data.tensors["activations"].data
     # WARNING: do we have to use contiguous() here?
@@ -46,8 +47,10 @@ def get_activations_over_threshold(
 
 
 def get_topk_activations(
-    model_activation_data: ModelActivationData, maxtoken_only: bool, n_topk: int, 
-    layer_selection: LayerSelection = None, 
+    model_activation_data: ModelActivationData,
+    maxtoken_only: bool,
+    n_topk: int,
+    layer_selection: LayerSelection = None,
 ):
     tmp_la_arr = []
     # log.info(f"model_activation_data: {model_activation_data}")
@@ -64,7 +67,9 @@ def get_topk_activations(
         n_tokens = activations.shape[token_dim]
         log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
         if n_tokens > MAX_TOKENS_TO_CHECK:
-            raise ValueError(f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}")
+            raise ValueError(
+                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+            )
 
         out_abs = activations.flatten().abs()
 
@@ -83,17 +88,20 @@ def get_topk_activations(
             torch.unravel_index(top_K_la_idxs_onedim, activations.shape), dim=1
         )
 
-        top_K_la_arr = model_activation_data.get_la_from_layer(layer_data, top_K_la_idxs)
+        top_K_la_arr = model_activation_data.get_la_from_layer(
+            layer_data, top_K_la_idxs
+        )
         tmp_la_arr.extend(top_K_la_arr)
 
     res = sorted(tmp_la_arr, key=lambda x: abs(x.value), reverse=True)
     return res[:n_topk]
-    
 
 
 def get_topk_activations_first_layer(
-    model_activation_data: ModelActivationData, maxtoken_only: bool, n_topk: int, 
-    layer_selection: LayerSelection = None, 
+    model_activation_data: ModelActivationData,
+    maxtoken_only: bool,
+    n_topk: int,
+    layer_selection: LayerSelection = None,
 ):
     tmp_la_arr = []
     # tmp_la_original_arr = []
@@ -109,7 +117,9 @@ def get_topk_activations_first_layer(
         n_tokens = activations.shape[token_dim]
         log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
         if n_tokens > MAX_TOKENS_TO_CHECK:
-            raise ValueError(f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}")
+            raise ValueError(
+                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+            )
 
         out_abs = activations.flatten().abs()
 
@@ -128,12 +138,14 @@ def get_topk_activations_first_layer(
             torch.unravel_index(top_K_la_idxs_onedim, activations.shape), dim=1
         )
 
-        top_K_la_arr = model_activation_data.get_la_from_layer(layer_data, top_K_la_idxs)
+        top_K_la_arr = model_activation_data.get_la_from_layer(
+            layer_data, top_K_la_idxs
+        )
         tmp_la_arr.extend(top_K_la_arr)
 
         #################### the difference is here ########################
         # original_la_arr = model_activation_data.get_la_from_layer(layer_data, top_K_la_idxs)
-        
+
         # tmp_layer_idx = copy.deepcopy(layer_data.layer_idx)
         # tmp_layer_idx.block_idx = 0
         # layer_data_for_selection = model_activation_data.get_layer(tmp_layer_idx)
@@ -150,12 +162,17 @@ def get_topk_activations_first_layer(
         tmp_layer_idx = copy.deepcopy(layer_data.layer_idx)
         tmp_layer_idx.block_idx = 0
         tmp_layer_data = model_activation_data.get_layer(tmp_layer_idx)
-        la_from_layer = model_activation_data.get_la_from_layer(tmp_layer_data, [la.idx])
+        la_from_layer = model_activation_data.get_la_from_layer(
+            tmp_layer_data, [la.idx]
+        )
         res.extend(la_from_layer)
 
+
 def get_topk_activations_first_large_layer(
-    model_activation_data: ModelActivationData, maxtoken_only: bool, n_topk: int, 
-    layer_selection: LayerSelection = None, 
+    model_activation_data: ModelActivationData,
+    maxtoken_only: bool,
+    n_topk: int,
+    layer_selection: LayerSelection = None,
 ):
     tmp_la_arr = []
     topk_by_blocks = []
@@ -171,7 +188,9 @@ def get_topk_activations_first_large_layer(
         n_tokens = activations.shape[token_dim]
         log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
         if n_tokens > MAX_TOKENS_TO_CHECK:
-            raise ValueError(f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}")
+            raise ValueError(
+                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+            )
 
         out_abs = activations.flatten().abs()
 
@@ -192,7 +211,9 @@ def get_topk_activations_first_large_layer(
 
         topk_by_blocks.append(top_K_la_idxs)
 
-        top_K_la_arr = model_activation_data.get_la_from_layer(layer_data, top_K_la_idxs)
+        top_K_la_arr = model_activation_data.get_la_from_layer(
+            layer_data, top_K_la_idxs
+        )
         tmp_la_arr.extend(top_K_la_arr)
 
     sorted_activations = sorted(tmp_la_arr, key=lambda x: abs(x.value), reverse=True)
@@ -204,13 +225,17 @@ def get_topk_activations_first_large_layer(
         # choose the first block that have activation in its topk values
         # if we work with K=1, we go over maximums: find the first block that has activation with this index as a maximum
         for block_idx, block_topk_indexes in enumerate(topk_by_blocks):
-            log.info(f"la.idx: {la.idx}, block_topk_indexes: {block_topk_indexes.tolist()}")
+            log.info(
+                f"la.idx: {la.idx}, block_topk_indexes: {block_topk_indexes.tolist()}"
+            )
             if la.idx in block_topk_indexes.tolist():
                 tmp_layer_idx = copy.deepcopy(la.layer_idx)
                 tmp_layer_idx.block_idx = block_idx
                 tmp_layer_data = model_activation_data.get_layer(tmp_layer_idx)
 
-                la_from_layer = model_activation_data.get_la_from_layer(tmp_layer_data, [la.idx])
+                la_from_layer = model_activation_data.get_la_from_layer(
+                    tmp_layer_data, [la.idx]
+                )
                 res.extend(la_from_layer)
                 break
     return topk_activations

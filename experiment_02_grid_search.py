@@ -5,8 +5,19 @@ import util
 from la_hyperparams_grid_search import LAYER_TYPE_NORMS_ONLY, get_gridsearch_dict
 
 from massive_weights import LALayerType
-from la_selection_algorithms import get_topk_activations, get_topk_activations_first_large_layer, get_topk_activations_first_layer
-from w_selection_algorithms import get_zeroing_weights, get_topk_influential_weights, get_topk_influential_weights_global, get_topk_maxinput_weights, get_topk_maxinput_weights_global, get_massive_weights
+from la_selection_algorithms import (
+    get_topk_activations,
+    get_topk_activations_first_large_layer,
+    get_topk_activations_first_layer,
+)
+from w_selection_algorithms import (
+    get_zeroing_weights,
+    get_topk_influential_weights,
+    get_topk_influential_weights_global,
+    get_topk_maxinput_weights,
+    get_topk_maxinput_weights_global,
+    get_massive_weights,
+)
 
 from la_dynamics import compute_and_save_la_dynamics
 
@@ -16,7 +27,6 @@ if __name__ == "__main__":
         "google/gemma-2-9b-it",
         "meta-llama/Llama-2-13b-hf",
     ]
-
 
     # remove largest activations on the same layer where we found them
     # here we experiment with different block selections
@@ -49,11 +59,10 @@ if __name__ == "__main__":
             "maxinput_global": get_topk_maxinput_weights_global,
             "remove_rows": get_massive_weights,
         },
-
         "la_layer_type": {
             "mlpdown_attnoutproj": LALayerType.MLP_DOWN | LALayerType.ATTN_OUT,
             "mlpdown_only": LALayerType.MLP_DOWN,
-        }
+        },
     }
 
     # only on zeroing algorithm
@@ -61,10 +70,10 @@ if __name__ == "__main__":
         "get_weights_fn": {
             "zeroing_la": get_zeroing_weights,
         },
-        "la_layer_type": { 
+        "la_layer_type": {
             "norms_only": LAYER_TYPE_NORMS_ONLY,
             **linear_layers,
-        }
+        },
     }
 
     base_config = {

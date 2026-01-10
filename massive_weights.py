@@ -688,10 +688,14 @@ class SimpleLayerSelection(LayerSelection):
         for layer_data in model_activation_data.traverse_all_layers():
             layer_idx = layer_data.layer_idx
             if layer_idx.block_idx > n_hooked_blocks:
-                log.debug(f"skipping layer {layer_idx} since it's after the {n_hooked_blocks}th block")
+                log.debug(
+                    f"skipping layer {layer_idx} since it's after the {n_hooked_blocks}th block"
+                )
                 continue
             if layer_idx.layer_type not in self.layer_type:
-                log.debug(f"skipping layer {layer_idx} since it's not of type {self.layer_type}")
+                log.debug(
+                    f"skipping layer {layer_idx} since it's not of type {self.layer_type}"
+                )
                 continue
             layer_idxs.append(layer_idx)
             log.debug(f"adding layer {layer_idx} to the list")
@@ -1093,7 +1097,7 @@ class ModelActivationData:
                 log.debug(f"some weights are zero on activation: {la}")
             large_activations.append(la)
         return large_activations
-    
+
     # def get_la_from_layer(
     #     self,
     #     layer_data: LALayerData,
@@ -1190,7 +1194,6 @@ class ModelActivationData:
             layer_idxs = layer_selection.get_layers_idxs(self)
             for layer_idx in layer_idxs:
                 yield self.get_layer(layer_idx)
-
 
     def traverse_block_layers(self, block_data: ModelBlockLAData):
         for layer_type, layer_data in block_data.layers.items():
@@ -1427,9 +1430,7 @@ def get_activations_info(
 
     la_arr = []
     if get_activations_fn:
-        la_arr = model_activation_data.get_large_activations(
-            get_activations_fn
-        )
+        la_arr = model_activation_data.get_large_activations(get_activations_fn)
         la_arr = sorted(la_arr, key=lambda x: torch.abs(x.value), reverse=True)
 
     # if process_layer_activations_fn:

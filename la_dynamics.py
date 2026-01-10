@@ -49,7 +49,9 @@ from eval_util import eval_ppl_and_acc
 def compute_la_dynamics(
     model_wrapper: ModelWrapper,
     model_inputs,
-    get_activations_fn: Callable[[ModelActivationData], list[SingleLargeActivationInfo]],
+    get_activations_fn: Callable[
+        [ModelActivationData], list[SingleLargeActivationInfo]
+    ],
     get_weights_fn: Callable[[list[SingleLargeActivationInfo]], list[WeightInfo]],
     transform_weights_fn=None,
     eval_fn=None,
@@ -187,7 +189,9 @@ def compute_and_save_la_dynamics(
         log.info(f"Skipping experiment because {result_fname} already exists")
         return
 
-    process_maxtoken_only = experiment_params["get_activations_fn_params"].get("maxtoken_only", False)
+    process_maxtoken_only = experiment_params["get_activations_fn_params"].get(
+        "maxtoken_only", False
+    )
 
     single_token = (
         input_tokens_type == InputTokensType.BOS_OR_0
@@ -245,8 +249,12 @@ def compute_and_save_la_dynamics(
     get_weights_fn_params = experiment_params["get_weights_fn_params"]
 
     def get_activations_fn(model_activation_data: ModelActivationData):
-        return get_activations_fn_base(model_activation_data, layer_selection=la_layer_selection, **get_activations_fn_params)
-    
+        return get_activations_fn_base(
+            model_activation_data,
+            layer_selection=la_layer_selection,
+            **get_activations_fn_params,
+        )
+
     def get_weights_fn(large_activations: list[SingleLargeActivationInfo]):
         return get_weights_fn_base(large_activations, **get_weights_fn_params)
 
