@@ -269,7 +269,8 @@ def grid_search_named(param_grid, experiment_fn):
     param_values = param_grid.values()
 
     values_combinations = list(product(*param_values))
-    log.info(f"n_experiments: {len(values_combinations)}")
+    n_experiments = len(values_combinations)
+    log.info(f"n_experiments: {n_experiments}")
     for values in values_combinations:
         # print(f"values: {values}")
         # print(f"param_names: {param_names}")
@@ -287,6 +288,8 @@ def grid_search_named(param_grid, experiment_fn):
         }
         # log.info(f"experiment_info: {convert_to_serializable(experiment_info)}")
         experiment_fn(experiment_info)
+
+    return n_experiments
 
 
 # to estimate the number of experiments

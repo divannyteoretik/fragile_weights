@@ -975,8 +975,6 @@ class ModelActivationData:
                 block_data["experts"][layer_idx.expert_block_idx][
                     layer_idx.layer_type
                 ] = activations
-        return res_blocks
-
         # TODO: handle layers outside of blocks, too, e.g., the last norm in gemma3
         # we can make a dict for block and non-block layers:
         # {"blocks": res_blocks, "non_blocks": {"some_layer": [...], "another_layer": [...], }}
@@ -1052,7 +1050,8 @@ class ModelActivationData:
         # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
 
         for idx in la_idxs:
-            idx = idx.detach().cpu()
+            if not isinstance(idx, torch.Tensor):
+                idx = torch.tensor(idx)
             is_one_dimensional_weight = False
             if len(weights.shape) == 2:
                 if weights_transposed:
@@ -1245,7 +1244,7 @@ class ModelActivationData:
         #         self.get_la_from_layer(layer_data, get_activations_idxs_fn)
         #     )
         large_activations = get_activations_fn(self)
-        log.info(f"large_activations: {large_activations}")
+        log.debug(f"large_activations: {large_activations}")
 
         # so we add largest values first, and skip smaller one when we filter repeating activations
         # TODO: we can reduce computational complexity and remove this sorting by filtering each

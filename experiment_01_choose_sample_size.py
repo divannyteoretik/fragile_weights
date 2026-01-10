@@ -77,18 +77,26 @@ if __name__ == "__main__":
         "get_activations_fn": {
             "topk_la": get_topk_activations,
         },
+        "get_activations_fn_params": {
+            "nla=10_maxtokenonly=1": {
+                "n_topk": 10,
+                "maxtoken_only": True,
+            },
+        },
         "get_weights_fn": {
             "zeroing_la": get_zeroing_weights,
+        },
+        "get_weights_fn_params": {
+            "getbiases=1": {
+                "get_biases": True,
+            },
         },
         "n_iterations": [2],
         "n_samples": [10, 25, 50, 100, 1000],
         "la_layer_type": layer_type_dict,
-        "block_selection": la_blocks_selection_arr,
         "input_tokens_type": input_tokens_type_dict,
         "dtype": {"bf16": torch.bfloat16},
-        "maxtoken_only": [True],
-        "topk_k_per_iter": [10],
-        "get_biases": [True],
+        "block_selection": la_blocks_selection_arr,
     }
 
     res_dir = "exp_01_choose_sample_size"

@@ -9,10 +9,6 @@ SAVE_LA_INPUTS_AND_WEIGHTS = False
 # as K1
 TOPK_ACTIVATIONS_PER_ITER = 100
 
-# max activations removed in total, over N_ITERATIONS
-# TODO: add this to the grid search params, so we have it in fname?
-TOPK_MAX_ACTIVATIONS_REMOVED = 10000
-
 # dumb check so we don't get a wrong dimension
 # For example, if we have activation layer with shape [1, 22, 1152]
 # and we take the last dimension as tokens, we will get an error.

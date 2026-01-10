@@ -89,11 +89,11 @@ def get_base_grid_search_dict(config: dict = {}):
     ]
 
     if "model" in config:
-        log.info(f"!!!!!!!!!!!!!!!!!!!!!!!!!! config['model']: {config['model']}")
+        log.info(f"config['model']: {config['model']}")
         model_arr = config["model"]
 
     model_dict = {m.replace("/", "_"): m for m in model_arr}
-    log.info(f"!!!!!!!!!!!!!!!!!!!!!!!!!! model_dict: {model_dict}")
+    log.info(f"model_dict: {model_dict}")
 
     n_iterations_arr = [
         # 1,
@@ -228,6 +228,8 @@ def get_gridsearch_dict(config: dict = {}):
         }
         for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)
     }
+    if "get_activations_fn_params" in config:
+        la_selection_fn_params_dict = config["get_activations_fn_params"]
 
     w_selection_fn_params_dict = {
         f"getbiases={int(get_biases)}": {
@@ -235,6 +237,8 @@ def get_gridsearch_dict(config: dict = {}):
         }
         for get_biases in get_biases_arr
     }
+    if "get_weights_fn_params" in config:
+        w_selection_fn_params_dict = config["get_weights_fn_params"]
 
     base_grid_search_dict = get_base_grid_search_dict(config)
     grid_search_dict = {

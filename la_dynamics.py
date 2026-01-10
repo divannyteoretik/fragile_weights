@@ -1,18 +1,12 @@
 import os
 import time
 
-from global_config import (
-    EVAL_ACC,
-    EVAL_ACC_TASKS,
-    EVAL_PPL_TASKS,
-    SAVE_LA_INPUTS_AND_WEIGHTS,
-    TOPK_MAX_ACTIVATIONS_REMOVED,
-)
+from typing import Callable
 
 import torch
 from transformers import AutoTokenizer
 
-from typing import Callable
+
 import util
 from massive_weights import (
     ModelWrapper,
@@ -30,7 +24,6 @@ from global_config import (
     EVAL_ACC_TASKS,
     EVAL_PPL_TASKS,
     SAVE_LA_INPUTS_AND_WEIGHTS,
-    TOPK_MAX_ACTIVATIONS_REMOVED,
 )
 
 from eval_util import eval_ppl_and_acc
@@ -178,9 +171,6 @@ def compute_and_save_la_dynamics(
     input_tokens_type = experiment_params["input_tokens_type"]
 
     n_iterations = experiment_params["n_iterations"]
-    if "k_weights_per_iteration" in experiment_params:
-        w_per_iter = experiment_params["k_weights_per_iteration"]
-        n_iterations = min(n_iterations, TOPK_MAX_ACTIVATIONS_REMOVED // w_per_iter)
 
     log.info(f"n_iterations: {n_iterations}")
     result_fname = f"{results_dir}/{fname_base}.msgpack.lz4"

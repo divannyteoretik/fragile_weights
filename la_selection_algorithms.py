@@ -104,7 +104,6 @@ def get_topk_activations_first_layer(
     layer_selection: LayerSelection = None,
 ):
     tmp_la_arr = []
-    # tmp_la_original_arr = []
     for layer_data in model_activation_data.traverse_layer_selection(layer_selection):
         # activations = layer_data.tensors["activations"].data
         # WARNING: do we have to use contiguous() here?
@@ -143,16 +142,6 @@ def get_topk_activations_first_layer(
         )
         tmp_la_arr.extend(top_K_la_arr)
 
-        #################### the difference is here ########################
-        # original_la_arr = model_activation_data.get_la_from_layer(layer_data, top_K_la_idxs)
-
-        # tmp_layer_idx = copy.deepcopy(layer_data.layer_idx)
-        # tmp_layer_idx.block_idx = 0
-        # layer_data_for_selection = model_activation_data.get_layer(tmp_layer_idx)
-        # ####################################################################
-        # top_K_la_arr = model_activation_data.get_la_from_layer(layer_data_for_selection, top_K_la_idxs)
-        # tmp_la_arr.extend(zip(original_la_arr, top_K_la_arr))
-
     # sort by original LAs
     sorted_activations = sorted(tmp_la_arr, key=lambda x: abs(x.value), reverse=True)
     topk_activations = sorted_activations[:n_topk]
@@ -166,6 +155,7 @@ def get_topk_activations_first_layer(
             tmp_layer_data, [la.idx]
         )
         res.extend(la_from_layer)
+    return res
 
 
 def get_topk_activations_first_large_layer(
@@ -221,11 +211,11 @@ def get_topk_activations_first_large_layer(
 
     res = []
     for la in topk_activations:
-        # TODO: handle experts
+        # TODO: check that experts are handled correctly
         # choose the first block that have activation in its topk values
         # if we work with K=1, we go over maximums: find the first block that has activation with this index as a maximum
         for block_idx, block_topk_indexes in enumerate(topk_by_blocks):
-            log.info(
+            log.debug(
                 f"la.idx: {la.idx}, block_topk_indexes: {block_topk_indexes.tolist()}"
             )
             if la.idx in block_topk_indexes.tolist():
