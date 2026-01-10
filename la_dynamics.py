@@ -21,6 +21,7 @@ from massive_weights import (
 from util import log
 from input_tokens_type import get_input_tokens, InputTokensType
 from global_config import (
+    EVAL_ACC,
     EVAL_ACC_TASKS,
     EVAL_PPL_TASKS,
     SAVE_LA_INPUTS_AND_WEIGHTS,
