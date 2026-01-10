@@ -1,22 +1,14 @@
-from la_hyperparams_grid_search import (
-    get_zeroing_grid_search_dict,
-    get_topk_weights_grid_search_dict,
-    get_remove_rows_grid_search_dict,
-    LAYER_TYPE_ALL,
-    LAYER_TYPE_LINEAR_ONLY,
-    LAYER_TYPE_NORMS_ONLY,
-)
-from massive_weights import SimpleBlockSelection
-from input_tokens_type import InputTokensType
-from la_dynamics import compute_and_save_la_dynamics
-from massive_weights import LALayerType
 import torch
-import pandas as pd
-import tqdm
-import glob
+
 import util
 
-import analytics_util
+from la_hyperparams_grid_search import LAYER_TYPE_NORMS_ONLY, get_gridsearch_dict
+
+from massive_weights import LALayerType
+from la_selection_algorithms import get_topk_activations, get_topk_activations_first_large_layer, get_topk_activations_first_layer
+from w_selection_algorithms import get_zeroing_weights, get_topk_influential_weights, get_topk_influential_weights_global, get_topk_maxinput_weights, get_topk_maxinput_weights_global, get_massive_weights
+
+from la_dynamics import compute_and_save_la_dynamics
 
 if __name__ == "__main__":
     model_arr = [
@@ -24,68 +16,72 @@ if __name__ == "__main__":
         "google/gemma-2-9b-it",
         "meta-llama/Llama-2-13b-hf",
     ]
-    model_dict = {m.replace("/", "_"): m for m in model_arr}
 
-    layer_type_dict_linear = {
-        # "all": LAYER_TYPE_ALL,
+
+    # remove largest activations on the same layer where we found them
+    # here we experiment with different block selections
+    inplace_config = {
+        "block_selection": [0.3, 0.5, "all"],
+        "get_activations_fn": {
+            "topk": get_topk_activations,
+        },
+    }
+    # find largest activation and remove activation with the same index
+    # from an earlier block (e.g., from the first block)
+    earlier_block_config = {
+        "block_selection": ["all"],
+        "get_activations_fn": {
+            "topk_fst_large_lr": get_topk_activations_first_large_layer,
+            "topk_fst_lr": get_topk_activations_first_layer,
+        },
+    }
+
+    # on all algorithms except zeroing
+    linear_layers = {
         "mlpdown_attnoutproj": LALayerType.MLP_DOWN | LALayerType.ATTN_OUT,
-        # "linear_only": LAYER_TYPE_LINEAR_ONLY,
-        "mlp_down_only": LALayerType.MLP_DOWN,
+        "mlpdown_only": LALayerType.MLP_DOWN,
+    }
+    linear_layer_config = {
+        "get_weights_fn": {
+            "influential": get_topk_influential_weights,
+            "influential_global": get_topk_influential_weights_global,
+            "maxinput": get_topk_maxinput_weights,
+            "maxinput_global": get_topk_maxinput_weights_global,
+            "remove_rows": get_massive_weights,
+        },
+
+        "la_layer_type": {
+            "mlpdown_attnoutproj": LALayerType.MLP_DOWN | LALayerType.ATTN_OUT,
+            "mlpdown_only": LALayerType.MLP_DOWN,
+        }
     }
 
-    layer_type_dict_linear_and_norms = {
-        **layer_type_dict_linear,
-        "norms_only": LAYER_TYPE_NORMS_ONLY,
+    # only on zeroing algorithm
+    linear_and_norms_layer_config = {
+        "get_weights_fn": {
+            "zeroing_la": get_zeroing_weights,
+        },
+        "la_layer_type": { 
+            "norms_only": LAYER_TYPE_NORMS_ONLY,
+            **linear_layers,
+        }
     }
 
-    la_blocks_selection_arr = {
-        0.3,
-        0.5,
-        "all",
-        "swlike_maxlayertype_only",
-    }
-
-    input_tokens_type_dict = {
-        "bos": InputTokensType.BOS_OR_0,
-        "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
-    }
-
-    config_base = {
-        "model": model_dict,
+    base_config = {
+        "topk_k_per_iter": [10, 100],
+        "maxtoken_only": [True],
         "n_iterations": [10],
         "n_samples": [25],
-        "la_layer_type": layer_type_dict_linear_and_norms,
-        "la_blocks_selection": la_blocks_selection_arr,
-        "input_tokens_type": input_tokens_type_dict,
         "dtype": {"bf16": torch.bfloat16},
-        "maxtoken_only": [True],
-        "topk_k_per_iter": [10, 100],
         "get_biases": [True],
     }
 
-    config_linear = {
-        **config_base,
-        "la_layer_type": layer_type_dict_linear,
-    }
-    config_linear_and_norms = {
-        **config_base,
-        "la_layer_type": layer_type_dict_linear_and_norms,
-    }
-
-    res_dir = "exp_02_grid_search"
-    exp_fn = lambda params: compute_and_save_la_dynamics(
-        params, results_dir=res_dir, skip_repeated_experiments=False
-    )
-    zeroing_grid_search_dict = get_zeroing_grid_search_dict(config_linear_and_norms)
-    util.grid_search_named(zeroing_grid_search_dict, util.nothing)
-    util.grid_search_named(zeroing_grid_search_dict, exp_fn)
-
-    # it doesn't make sense to run other algorithms on norm layers:
-    # other algorithms
-    topk_grid_search_dict = get_topk_weights_grid_search_dict(config_linear)
-    util.grid_search_named(topk_grid_search_dict, util.nothing)
-    util.grid_search_named(topk_grid_search_dict, exp_fn)
-
-    remove_rows_grid_search_dict = get_remove_rows_grid_search_dict(config_linear)
-    util.grid_search_named(remove_rows_grid_search_dict, util.nothing)
-    util.grid_search_named(remove_rows_grid_search_dict, exp_fn)
+    for layer_selection_config in [inplace_config, earlier_block_config]:
+        for layer_type_config in [linear_layer_config, linear_and_norms_layer_config]:
+            config = {
+                **layer_selection_config,
+                **layer_type_config,
+            }
+            grid_search_dict = get_gridsearch_dict(config=config)
+            util.grid_search_named(grid_search_dict, util.nothing)
+            # util.grid_search_named(grid_search_dict, compute_and_save_la_dynamics)

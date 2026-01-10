@@ -1,9 +1,10 @@
 from la_hyperparams_grid_search import (
-    get_zeroing_grid_search_dict,
+    get_gridsearch_dict,
     LAYER_TYPE_ALL,
     LAYER_TYPE_NORMS_ONLY,
 )
-from massive_weights import SimpleBlockSelection
+from la_selection_algorithms import get_topk_activations
+from w_selection_algorithms import get_zeroing_weights
 from input_tokens_type import InputTokensType
 from la_dynamics import compute_and_save_la_dynamics
 import torch
@@ -73,7 +74,13 @@ if __name__ == "__main__":
 
     config = {
         "model": model_dict,
-        "n_iterations": [10],
+        "get_activations_fn": {
+            "topk_la": get_topk_activations,
+        },
+        "get_weights_fn": {
+            "zeroing_la": get_zeroing_weights,
+        },
+        "n_iterations": [2],
         "n_samples": [10, 25, 50, 100, 1000],
         "la_layer_type": layer_type_dict,
         "block_selection": la_blocks_selection_arr,
@@ -86,9 +93,9 @@ if __name__ == "__main__":
 
     res_dir = "exp_01_choose_sample_size"
     exp_fn = lambda params: compute_and_save_la_dynamics(params, results_dir=res_dir)
-    zeroing_grid_search_dict = get_zeroing_grid_search_dict(config)
-    util.grid_search_named(zeroing_grid_search_dict, util.nothing)
-    util.grid_search_named(zeroing_grid_search_dict, exp_fn)
+    grid_search_dict = get_gridsearch_dict(config)
+    util.grid_search_named(grid_search_dict, util.nothing)
+    util.grid_search_named(grid_search_dict, exp_fn)
 
     experiment_stats_arr = []
     for fname in tqdm.tqdm(glob.glob(f"{res_dir}/*lz4")):

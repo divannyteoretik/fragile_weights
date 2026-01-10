@@ -106,8 +106,8 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
     # Be aware that long model names will make fnames too long
     # (too long is >255 chars)
     short_params_dict = {
-        "algorithm": "alg",
-        "algorithm_params": "alg_params",
+        "get_weights_fn": "w_fn",
+        "get_activations_fn": "la_fn",
         "k_weights_per_iteration": "w_per_iter",
         "k_activations_per_iteration": "la_per_iter",
         "la_layer_type": "la_layers",
@@ -291,6 +291,7 @@ def grid_search_named(param_grid, experiment_fn):
 
 # to estimate the number of experiments
 def nothing(*args, **kwargs):
+    # print(f"args: {args}, kwargs: {kwargs}")
     pass
 
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
 from transformers import pytorch_utils
+from transformers.configuration_utils import layer_type_validation
 from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
 from transformers.models.gemma.modeling_gemma import GemmaRMSNorm
@@ -684,115 +685,17 @@ class SimpleLayerSelection(LayerSelection):
         log.info(f"hooking the first {n_hooked_blocks} blocks")
 
         layer_idxs = []
-        for layer_data in model_activation_data.traverse_layers():
+        for layer_data in model_activation_data.traverse_all_layers():
             layer_idx = layer_data.layer_idx
-            # log.info(f"layer_idx: {layer_idx}")
             if layer_idx.block_idx > n_hooked_blocks:
-                # log.info(f"skipping layer {layer_idx} since it's after the {n_hooked_blocks}th block")
+                log.debug(f"skipping layer {layer_idx} since it's after the {n_hooked_blocks}th block")
                 continue
             if layer_idx.layer_type not in self.layer_type:
-                # log.info(f"skipping layer {layer_idx} since it's not of type {self.layer_type}")
+                log.debug(f"skipping layer {layer_idx} since it's not of type {self.layer_type}")
                 continue
             layer_idxs.append(layer_idx)
-            # log.info(f"adding layer {layer_idx} to the list")
+            log.debug(f"adding layer {layer_idx} to the list")
         return layer_idxs
-
-
-class SWlikeLayerTypeSelectionType(enum.Enum):
-    # we return only layer type with the largest max activation even if we pass multiple layer types to get_layers_to_hook
-    MAX_LAYER_TYPE_ONLY = enum.auto()
-
-    # we return all layer types with the largest max activation, and might remove weights from multiple layer types in a single algorithm iteration
-    ALL_LAYER_TYPES = enum.auto()
-
-
-@dataclass
-class SwLikeMaxActivationHelper:
-    layer_idx: LayerIdx
-    value: float  # or torch.something
-    idx: int
-
-
-# it's layer selection (block + layer type), but we keep this name for consistency with hyperparam search
-@dataclass
-class SWlikeLayerSelection(LayerSelection):
-    layer_type: LALayerType
-    selection_type: SWlikeLayerTypeSelectionType
-
-    # get all max activations (for each block and layer type),
-    # then find the first block on which the largest max activation is located, and return only this block and layer type
-    def get_layers_idxs(self, model_activation_data: ModelActivationData):
-        # TODO: try other strategies for selecting expert layers
-        # now we get max from every usual layer and from one expert
-        # and also max from every exper block
-        # TODO: text experts code
-        # firstly, we collect all max activations for each layer type
-        all_max_activations = {layer_type: [] for layer_type in self.layer_type}
-        n_blocks = len(model_activation_data.blocks)
-        for layer_data in model_activation_data.traverse_layers():
-            layer_idx = layer_data.layer_idx
-            layer_type = layer_idx.layer_type
-            if layer_type not in self.layer_type:
-                continue
-            # we don't need offset here since we put only a necessary "subtensor" with activations (tensor.chunk(...))
-            # log.info(f"layer_data: {layer_data}")
-            activation_tensor = layer_data.tensors["activations"].data
-            argmax_idx = util.argmax_multidim(activation_tensor)
-            max_val = activation_tensor[argmax_idx]
-            log.info(f"argmax_idx: {argmax_idx}; argmax_val: {max_val}")
-            # we don't care about tokens/blocks here: we need an index in the activation tensor
-            for i, idx in enumerate(argmax_idx):
-                if i == layer_data.token_dim:
-                    continue
-                if idx != 0:
-                    argmax_idx = idx
-                    break
-            else:
-                argmax_idx = 0
-            # log.info(f"argmax_idx (internal): {argmax_idx}")
-            max_activation_helper = SwLikeMaxActivationHelper(
-                layer_idx=layer_idx, value=max_val, idx=argmax_idx
-            )
-            log.info(f"max activation helper: {max_activation_helper}")
-            all_max_activations[layer_type].append(max_activation_helper)
-
-        # then, we find the first block on which the largest max activation,
-        # and return only this block
-
-        largest_max_activation_value = 0
-        largest_max_activation = None
-        for layer_type, layer_type_max_activations in all_max_activations.items():
-            max_activation = max(layer_type_max_activations, key=lambda x: abs(x.value))
-            if abs(max_activation.value) > largest_max_activation_value:
-                largest_max_activation_value = abs(max_activation.value)
-                largest_max_activation = max_activation
-
-        if self.selection_type == SWlikeLayerTypeSelectionType.MAX_LAYER_TYPE_ONLY:
-            # remove all layer types except the one that contains the largest activation
-            layer_type_with_max = largest_max_activation.layer_idx.layer_type
-            cur_max_activations = all_max_activations[layer_type_with_max]
-            all_max_activations = {layer_type_with_max: cur_max_activations}
-
-        res_layer_idxs = []
-        for layer_type, layer_type_max_activations in all_max_activations.items():
-            layer_type_max_activations.sort(key=lambda x: abs(x.value), reverse=True)
-            max_activation = layer_type_max_activations[0]
-
-            log.info(f"{layer_type} global max: {max_activation}")
-            first_block_with_same_dim_idx = defaultdict(lambda: n_blocks)
-
-            max_layer_idx = None
-            for ma in layer_type_max_activations:
-                block_idx = ma.layer_idx.block_idx
-                expert_block_idx = ma.layer_idx.expert_block_idx
-                ma_index = (ma.idx, expert_block_idx)
-                if ma.idx != max_activation.idx:
-                    continue
-                if block_idx < first_block_with_same_dim_idx[ma_index]:
-                    first_block_with_same_dim_idx[ma_index] = block_idx
-                    max_layer_idx = ma.layer_idx
-            res_layer_idxs.append(max_layer_idx)
-        return res_layer_idxs
 
 
 # We get an aray of InferenceInfo as a result of one experiment
@@ -1055,7 +958,7 @@ class ModelActivationData:
         #             ...]
         # }
         res_blocks = [{"layers": {}, "experts": []} for _ in range(len(self.blocks))]
-        for layer_data in self.traverse_layers():
+        for layer_data in self.traverse_all_layers():
             layer_idx = layer_data.layer_idx
             activations = get_layer_activations(layer_data, maxtoken_only, to_cpu)
             block_data = res_blocks[layer_idx.block_idx]
@@ -1113,33 +1016,22 @@ class ModelActivationData:
     def __repr__(self):
         return self.__str__()
 
-    def get_la_from_layer(
-        self,
-        layer_data: LALayerData,
-        get_activations_idxs_fn,
-    ):
+    def get_la_from_layer(self, layer_data: LALayerData, la_idxs: list[int]):
         large_activations = []
 
         layer_type = layer_data.layer_idx.layer_type
         block_idx = layer_data.layer_idx.block_idx
         expert_block_idx = layer_data.layer_idx.expert_block_idx
 
-        # we don't copy data to cpu here
+        # we don't copy data to "cpu" here
         activations = layer_data.tensors["activations"].data
         inputs = layer_data.tensors["inputs"].data
-
-        la_idxs_onedim = get_activations_idxs_fn(layer_data)
-        la_idxs = torch.stack(
-            torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
-        )
-
         weights = layer_data.tensors["weights"].data
         biases = layer_data.tensors["biases"].data
-
         layer_name = layer_data.layer_name
 
         log.info(
-            f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}; activations shape: {tuple(activations.shape)}"
+            f"getting LAs from layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}; activations shape: {tuple(activations.shape)}"
         )
 
         activation_offset = layer_data.tensors["activations"].idx_offset
@@ -1201,22 +1093,130 @@ class ModelActivationData:
                 log.debug(f"some weights are zero on activation: {la}")
             large_activations.append(la)
         return large_activations
+    
+    # def get_la_from_layer(
+    #     self,
+    #     layer_data: LALayerData,
+    #     get_activations_idxs_fn,
+    # ):
+    #     large_activations = []
 
-    def traverse_layers(self):
-        for block_data in self.blocks:
-            for layer_type, layer_data in block_data.layers.items():
-                # if layer_type not in self.layer_types:
-                #     continue
-                # layer_idx = LayerIdx(block_idx=block_idx, layer_type=layer_type)
+    #     layer_type = layer_data.layer_idx.layer_type
+    #     block_idx = layer_data.layer_idx.block_idx
+    #     expert_block_idx = layer_data.layer_idx.expert_block_idx
+
+    #     # we don't copy data to cpu here
+    #     activations = layer_data.tensors["activations"].data
+    #     inputs = layer_data.tensors["inputs"].data
+
+    #     la_idxs_onedim = get_activations_idxs_fn(layer_data)
+    #     la_idxs = torch.stack(
+    #         torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
+    #     )
+
+    #     weights = layer_data.tensors["weights"].data
+    #     biases = layer_data.tensors["biases"].data
+
+    #     layer_name = layer_data.layer_name
+
+    #     log.info(
+    #         f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}; activations shape: {tuple(activations.shape)}"
+    #     )
+
+    #     activation_offset = layer_data.tensors["activations"].idx_offset
+
+    #     weights_transposed = layer_data.is_w_transposed
+
+    #     token_dim = layer_data.token_dim
+
+    #     # here is how we get the indexes:
+    #     # massive_activation_ij = np.sum(input_row_i * weight_row_j)
+    #     # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
+    #     # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
+    #     # to find superweights, we need to find k=argmax(abs(input_row_i))
+    #     # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
+
+    #     for idx in la_idxs:
+    #         idx = idx.detach().cpu()
+    #         is_one_dimensional_weight = False
+    #         if len(weights.shape) == 2:
+    #             if weights_transposed:
+    #                 la_weights = weights[idx[-1], :].detach().cpu()
+    #             else:
+    #                 la_weights = weights[:, idx[-1]].detach().cpu()
+    #         elif len(weights.shape) == 1:
+    #             is_one_dimensional_weight = True
+    #             # WARNING: we take all weights for layernorms,
+    #             # even though we should take only weights[idx[-1]]
+    #             # TODO: fix this
+    #             la_weights = weights.detach().cpu()
+    #         else:
+    #             raise ValueError(f"weights shape: {weights.shape}")
+
+    #         la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
+    #         assert la_inputs.flatten().shape[0] == la_weights.flatten().shape[0], (
+    #             f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
+    #         )
+    #         la_value = activations[tuple(idx)].detach().cpu()
+
+    #         la_bias = None
+    #         if biases is not None:
+    #             la_bias = biases[idx[-1]].detach().cpu()
+
+    #         la = SingleLargeActivationInfo(
+    #             layer_name=layer_name,
+    #             layer_type=layer_type,
+    #             block_idx=block_idx,
+    #             idx=tuple(idx.tolist()),
+    #             weights=la_weights,
+    #             bias=la_bias,
+    #             inputs=la_inputs,
+    #             value=la_value,
+    #             weights_transposed=weights_transposed,
+    #             offset=activation_offset[-1],
+    #             is_one_dimensional_weight=is_one_dimensional_weight,
+    #             expert_block_idx=expert_block_idx,
+    #             token_dim=token_dim,
+    #         )
+    #         if torch.any(la_weights == 0):
+    #             log.debug(f"some weights are zero on activation: {la}")
+    #         large_activations.append(la)
+    #     return large_activations
+
+    def traverse_layer_selection(self, layer_selection: LayerSelection | None = None):
+        if layer_selection is None:
+            yield from self.traverse_all_layers()
+        else:
+            layer_idxs = layer_selection.get_layers_idxs(self)
+            for layer_idx in layer_idxs:
+                yield self.get_layer(layer_idx)
+
+
+    def traverse_block_layers(self, block_data: ModelBlockLAData):
+        for layer_type, layer_data in block_data.layers.items():
+            yield layer_data
+
+        expert_blocks = block_data.expert_blocks or []
+        for expert_block_idx, expert_block_data in enumerate(expert_blocks):
+            for layer_type, layer_data in expert_block_data.layers.items():
                 yield layer_data
 
-            expert_blocks = block_data.expert_blocks or []
-            for expert_block_idx, expert_block_data in enumerate(expert_blocks):
-                for layer_type, layer_data in expert_block_data.layers.items():
-                    # if layer_type not in self.layer_types:
-                    #     continue
-                    # layer_idx = LayerIdx(block_idx=block_idx, expert_block_idx=expert_block_idx, layer_type=layer_type)
-                    yield layer_data
+    def traverse_all_layers(self):
+        for block_data in self.blocks:
+            yield from self.traverse_block_layers(block_data)
+            # for layer_type, layer_data in block_data.layers.items():
+            #     # if layer_type not in self.layer_types:
+            #     #     continue
+            #     # layer_idx = LayerIdx(block_idx=block_idx, layer_type=layer_type)
+            #     yield layer_data
+
+            # expert_blocks = block_data.expert_blocks or []
+            # for expert_block_idx, expert_block_data in enumerate(expert_blocks):
+            #     for layer_type, layer_data in expert_block_data.layers.items():
+            #         # if layer_type not in self.layer_types:
+            #         #     continue
+            #         # layer_idx = LayerIdx(block_idx=block_idx, expert_block_idx=expert_block_idx, layer_type=layer_type)
+            #         yield layer_data
 
     def get_layer(self, layer_idx: LayerIdx):
         block = self.blocks[layer_idx.block_idx]
@@ -1229,19 +1229,20 @@ class ModelActivationData:
     # TODO: LALayerType.MLP_UP_PROJ_AND_GATE_SAME_ACTIVATION
     def get_large_activations(
         self,
-        get_activations_idxs_fn,
-        layer_selection: LayerSelection,
+        get_activations_fn,
     ):
-        large_activations = []
-        log.debug(f"n_blocks: {len(self.blocks)}")
+        # large_activations = []
+        # log.debug(f"n_blocks: {len(self.blocks)}")
 
-        selected_layer_idx_arr = layer_selection.get_layers_idxs(self)
-        log.info(f"selected layers: {selected_layer_idx_arr}")
-        for layer_idx in selected_layer_idx_arr:
-            layer_data = self.get_layer(layer_idx)
-            large_activations.extend(
-                self.get_la_from_layer(layer_data, get_activations_idxs_fn)
-            )
+        # selected_layer_idx_arr = layer_selection.get_layers_idxs(self)
+        # log.info(f"selected layers: {selected_layer_idx_arr}")
+        # for layer_idx in selected_layer_idx_arr:
+        #     layer_data = self.get_layer(layer_idx)
+        #     large_activations.extend(
+        #         self.get_la_from_layer(layer_data, get_activations_idxs_fn)
+        #     )
+        large_activations = get_activations_fn(self)
+        log.info(f"large_activations: {large_activations}")
 
         # so we add largest values first, and skip smaller one when we filter repeating activations
         # TODO: we can reduce computational complexity and remove this sorting by filtering each
@@ -1279,9 +1280,9 @@ def create_offsets(activation_shape, n_sublayers, dim=-1):
 def get_activations_info(
     model_wrapper: ModelWrapper,
     model_inputs,
-    get_activations_idxs_fn,
-    process_layer_activations_fn,
-    la_layers_selection: LayerSelection,
+    get_activations_fn,
+    # process_layer_activations_fn,
+    # la_layers_selection: LayerSelection,
 ):
     model_wrapper.model.eval()
     model_wrapper.model.requires_grad_(False)
@@ -1425,16 +1426,16 @@ def get_activations_info(
     log.debug(f"model_activation_data: {model_activation_data}")
 
     la_arr = []
-    if get_activations_idxs_fn:
+    if get_activations_fn:
         la_arr = model_activation_data.get_large_activations(
-            get_activations_idxs_fn, la_layers_selection
+            get_activations_fn
         )
         la_arr = sorted(la_arr, key=lambda x: torch.abs(x.value), reverse=True)
 
-    if process_layer_activations_fn:
-        la_arr = process_layer_activations_fn(la_arr)
+    # if process_layer_activations_fn:
+    #     la_arr = process_layer_activations_fn(la_arr)
 
-    log.info(f"large activations (up to 10 vals): {la_arr[:10]}")
+    log.info(f"large activations (up to 10 vals of {len(la_arr)} LAs): {la_arr[:10]}")
 
     # Remove hooks
     for h in hooks:

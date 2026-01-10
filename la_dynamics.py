@@ -12,14 +12,13 @@ from global_config import (
 import torch
 from transformers import AutoTokenizer
 
+from typing import Callable
 import util
 from massive_weights import (
     ModelWrapper,
     SimpleLayerSelection,
-    SWlikeLayerSelection,
-    SWlikeLayerTypeSelectionType,
-    LALayerData,
-    LayerSelection,
+    WeightInfo,
+    ModelActivationData,
     SingleLargeActivationInfo,
     get_activations_info,
     InferenceInfo,
@@ -50,9 +49,8 @@ from eval_util import eval_ppl_and_acc
 def compute_la_dynamics(
     model_wrapper: ModelWrapper,
     model_inputs,
-    algorithm_fn_dict,
-    algorithm_params_dict,
-    la_layers_selection: LayerSelection,
+    get_activations_fn: Callable[[ModelActivationData], list[SingleLargeActivationInfo]],
+    get_weights_fn: Callable[[list[SingleLargeActivationInfo]], list[WeightInfo]],
     transform_weights_fn=None,
     eval_fn=None,
     n_iterations=100,
@@ -68,45 +66,10 @@ def compute_la_dynamics(
     if eval_fn is not None:
         eval_results = eval_fn(model_wrapper._model_original)
 
-    log.info(f"algorithm_fn_dict: {algorithm_fn_dict}")
-    log.info(f"algorithm_params_dict: {algorithm_params_dict}")
-    get_activations_idxs_fn_base = algorithm_fn_dict["get_activations_idxs_fn"]
-    process_layer_activations_fn_base = algorithm_fn_dict[
-        "process_layer_activations_fn"
-    ]
-    get_weights_fn_base = algorithm_fn_dict["get_weights_fn"]
-
-    get_activations_idxs_params = algorithm_params_dict.get(
-        "get_activations_idxs_fn", {}
-    )
-    process_layer_activations_params = algorithm_params_dict.get(
-        "process_layer_activations_fn", {}
-    )
-    get_weights_params = algorithm_params_dict.get("get_weights_fn", {})
-
-    def get_activations_idxs_fn(layer_data: LALayerData):
-        log.debug(f"get_activations_idxs_params: {get_activations_idxs_params}")
-        return get_activations_idxs_fn_base(layer_data, **get_activations_idxs_params)
-
-    def process_layer_activations_fn(layer_data: LALayerData):
-        log.debug(
-            f"process_layer_activations_params: {process_layer_activations_params}"
-        )
-        return process_layer_activations_fn_base(
-            layer_data, **process_layer_activations_params
-        )
-
-    def get_weights_fn(large_activations: list[SingleLargeActivationInfo]):
-        log.debug(f"get_weights_params: {get_weights_params}")
-        return get_weights_fn_base(large_activations, **get_weights_params)
-
     activation_info = get_activations_info(
         model_wrapper=model_wrapper,
         model_inputs=model_inputs,
-        get_activations_idxs_fn=get_activations_idxs_fn,
-        process_layer_activations_fn=process_layer_activations_fn,
-        # la_layers_config=la_layers_config,
-        la_layers_selection=la_layers_selection,
+        get_activations_fn=get_activations_fn,
     )
 
     # working with a single batch only is supported
@@ -132,9 +95,7 @@ def compute_la_dynamics(
         activation_info = get_activations_info(
             model_wrapper=model_wrapper,
             model_inputs=model_inputs,
-            get_activations_idxs_fn=get_activations_idxs_fn,
-            process_layer_activations_fn=process_layer_activations_fn,
-            la_layers_selection=la_layers_selection,
+            get_activations_fn=get_activations_fn,
         )
 
         # TODO: we might want to randomize activations and perform the rest of the
@@ -226,7 +187,7 @@ def compute_and_save_la_dynamics(
         log.info(f"Skipping experiment because {result_fname} already exists")
         return
 
-    process_maxtoken_only = experiment_params["algorithm_params"]
+    process_maxtoken_only = experiment_params["get_activations_fn_params"].get("maxtoken_only", False)
 
     single_token = (
         input_tokens_type == InputTokensType.BOS_OR_0
@@ -267,51 +228,35 @@ def compute_and_save_la_dynamics(
             ppl_tasks=EVAL_PPL_TASKS,
         )
 
-    la_dynamics_args = {**experiment_params}
-    del la_dynamics_args["n_samples"]
-    del la_dynamics_args["model"]
-    del la_dynamics_args["input_tokens_type"]
-    del la_dynamics_args["la_layer_type"]
-    del la_dynamics_args["block_selection"]
-    del la_dynamics_args["algorithm"]
-    del la_dynamics_args["algorithm_params"]
-    del la_dynamics_args["dtype"]
-
     # TODO?: pass layer selection as a class instance
-    if isinstance(layer_selection, str) and "swlike" in layer_selection:
-        if "maxlayertype" in layer_selection:
-            selection_type = SWlikeLayerTypeSelectionType.MAX_LAYER_TYPE_ONLY
-        elif "all" in layer_selection:
-            selection_type = SWlikeLayerTypeSelectionType.ALL_LAYER_TYPES
-        else:
-            raise ValueError(f"Invalid layer selection: {layer_selection}")
-        la_layer_selection = SWlikeLayerSelection(
-            selection_type=selection_type,
-            layer_type=la_layer_type,
-        )
+    selection_ratio = layer_selection
+    if selection_ratio == "all":
+        selection_ratio = 1.0
     else:
-        selection_ratio = layer_selection
-        if selection_ratio == "all":
-            selection_ratio = 1.0
-        else:
-            selection_ratio = float(selection_ratio)
-        la_layer_selection = SimpleLayerSelection(
-            selection_ratio=selection_ratio,
-            layer_type=la_layer_type,
-        )
+        selection_ratio = float(selection_ratio)
+    la_layer_selection = SimpleLayerSelection(
+        selection_ratio=selection_ratio,
+        layer_type=la_layer_type,
+    )
 
-    la_dynamics_args["la_layers_selection"] = la_layer_selection
+    get_activations_fn_base = experiment_params["get_activations_fn"]
+    get_activations_fn_params = experiment_params["get_activations_fn_params"]
+    get_weights_fn_base = experiment_params["get_weights_fn"]
+    get_weights_fn_params = experiment_params["get_weights_fn_params"]
 
-    algorithm_fn_dict = experiment_params["algorithm"]
-    algorithm_params_dict = experiment_params["algorithm_params"]
+    def get_activations_fn(model_activation_data: ModelActivationData):
+        return get_activations_fn_base(model_activation_data, layer_selection=la_layer_selection, **get_activations_fn_params)
+    
+    def get_weights_fn(large_activations: list[SingleLargeActivationInfo]):
+        return get_weights_fn_base(large_activations, **get_weights_fn_params)
 
     inference_infos = compute_la_dynamics(
         model_wrapper=model_wrapper,
         model_inputs=model_inputs,
         eval_fn=eval_fn,
-        algorithm_fn_dict=algorithm_fn_dict,
-        algorithm_params_dict=algorithm_params_dict,
-        **la_dynamics_args,
+        get_activations_fn=get_activations_fn,
+        get_weights_fn=get_weights_fn,
+        n_iterations=n_iterations,
     )
 
     if not SAVE_LA_INPUTS_AND_WEIGHTS:

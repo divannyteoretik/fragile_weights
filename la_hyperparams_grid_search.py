@@ -1,48 +1,22 @@
-import os
-import enum
-import copy
 from itertools import product
 
-from transformers import AutoTokenizer
-import torch
-
-from util import log
-import util
-
 import dotenv
-
+import torch
 dotenv.load_dotenv()
 
-from massive_weights import (
-    ModelWrapper,
-    LALayerType,
-    # BlockSelectionType,
-    # BlockSelection,
-    SimpleLayerSelection,
-    # LayersSelection,
+import util
+from util import log
+from input_tokens_type import InputTokensType
+from massive_weights import LALayerType
+from la_selection_algorithms import get_topk_activations, get_topk_activations_first_large_layer, get_topk_activations_first_layer
+from w_selection_algorithms import (get_zeroing_weights, 
+                                    get_massive_weights,
+                                    get_topk_maxinput_weights,
+                                    get_topk_maxinput_weights_global,
+                                    get_topk_influential_weights,
+                                    get_topk_influential_weights_global
 )
-from w_transform_algorithms import (
-    ALGORITHM_ZEROING_TOPK_ACTIVATIONS_WEIGHTS,
-    ALGORITHM_REMOVE_ROWS,
-    ALGORITHM_TOPK_INFLUENTIAL_WEIGHTS_GLOBAL,
-    ALGORITHM_TOPK_INFLUENTIAL_WEIGHTS,
-    ALGORITHM_TOPK_MAXINPUT_WEIGHTS,
-    ALGORITHM_TOPK_MAXINPUT_WEIGHTS_GLOBAL,
-)
-from input_tokens_type import InputTokensType, get_input_tokens
 from la_dynamics import compute_and_save_la_dynamics
-
-import massive_weights
-from eval_util import eval_ppl_and_acc
-
-from global_config import (
-    SAVE_LA_INPUTS_AND_WEIGHTS,
-    TOPK_ACTIVATIONS_PER_ITER,
-    TOPK_MAX_ACTIVATIONS_REMOVED,
-    EVAL_ACC,
-    EVAL_ACC_TASKS,
-    EVAL_PPL_TASKS,
-)
 
 LAYER_TYPE_NORMS_ONLY = (
     LALayerType._UNUSED
@@ -101,8 +75,8 @@ def get_base_grid_search_dict(config: dict = {}):
         # "mistralai/Mistral-7B-v0.1",
         # "mistralai/Mixtral-8x7B-v0.1",
         # "google/gemma-7b",
-        # "google/gemma-2b",
-        # "google/gemma-2-2b-it",
+        "google/gemma-2b",
+        "google/gemma-2-2b-it",
         "google/gemma-3-1b-it",
         # # "google/gemma-3-1b-pt", # gives nan, see https://huggingface.co/google/gemma-3-1b-pt/discussions/8
         # "google/gemma-3-1b-pt-qat-q4_0-gguf",
@@ -125,11 +99,11 @@ def get_base_grid_search_dict(config: dict = {}):
 
     n_samples_arr = [
         # 1,
-        10,
+        # 10,
         25,
-        50,
-        100,
-        1000,
+        # 50,
+        # 100,
+        # 1000,
     ]
 
     if "n_samples" in config:
@@ -140,29 +114,30 @@ def get_base_grid_search_dict(config: dict = {}):
         # "attn_out_only": LALayerType.ATTN_OUT,
         # "postattn_norms_only": LALayerType.POST_ATTN_NORM,
         # "input_norms_only": LALayerType.INPUT_NORM,
-        # "norms_only": LAYER_TYPE_NORMS_ONLY,
+        "norms_only": LAYER_TYPE_NORMS_ONLY,
         # "linear_only": LAYER_TYPE_LINEAR_ONLY,
-        # "mlp_down_only": LALayerType.MLP_DOWN,
+        "mlpdown_only": LALayerType.MLP_DOWN,
         "mlpdown_attnoutproj": LALayerType.MLP_DOWN | LALayerType.ATTN_OUT,
     }
 
     if "la_layer_type" in config:
         layer_type_dict = config["la_layer_type"]
 
-    la_blocks_selection_arr = [
-        #0.5,
-        #"all",
-        "swlike_maxlayertype_only"
+    block_selection_arr = [
+        0.3,
+        0.5,
+        "all",
+        # "swlike_maxlayertype_only"
     ]
 
-    if "la_blocks_selection" in config:
-        la_blocks_selection_arr = config["la_blocks_selection"]
+    if "block_selection" in config:
+        block_selection_arr = config["block_selection"]
 
     input_tokens_type_dict = {
         "bos": InputTokensType.BOS_OR_0,
         # "bos_bos": InputTokensType.BOS_OR_0_THEN_BOS_OR_0,
         # "bos_eos": InputTokensType.BOS_OR_0_THEN_EOS_OR_0,
-        # "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
+        "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
         # "bos_range20_eos": InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0,
     }
     if "input_tokens_type" in config:
@@ -181,7 +156,7 @@ def get_base_grid_search_dict(config: dict = {}):
         "n_iterations": n_iterations_arr,
         "n_samples": n_samples_arr,
         "la_layer_type": layer_type_dict,
-        "block_selection": la_blocks_selection_arr,
+        "block_selection": block_selection_arr,
         "input_tokens_type": input_tokens_type_dict,
         "dtype": dtype_dict,
     }
@@ -190,9 +165,9 @@ def get_base_grid_search_dict(config: dict = {}):
 
 def get_topkperiter_arr(config: dict = {}):
     topk_k_per_iter_arr = [
-        1,
-        # 10,
-        # 100,
+        # 1,
+        10,
+        100,
     ]
     if "topk_k_per_iter" in config:
         topk_k_per_iter_arr = config["topk_k_per_iter"]
@@ -208,89 +183,8 @@ def get_maxtokenonly_arr(config: dict = {}):
     return maxtoken_only_arr
 
 
-# Something like massive weights, but it might not be exactly the same
-# Thus, we don't use the same name
-def get_remove_rows_grid_search_dict(config: dict = {}):
-    topk_k_per_iter_arr = get_topkperiter_arr(config)
-    maxtoken_only_arr = get_maxtokenonly_arr(config)
-
-    remove_rows_algorithm_dict = {"remove_rows": ALGORITHM_REMOVE_ROWS}
-
-    remove_rows_algorithm_params_dict = {
-        # we don't use a single underscore inside the parameter names
-        # and la_per_iter becomes laperiter
-        f"laperiter={n_topk}_maxtokenonly={int(maxtoken_only)}": {
-            # get topk activations from each layer
-            "get_activations_idxs_fn": {
-                "n_topk": n_topk,
-                "maxtoken_only": maxtoken_only,
-            },
-            # get topk activations from all the above topk activations
-            "process_layer_activations_fn": {
-                "n_topk": n_topk,
-            },
-            # get minimum set of weights to remove to zero out the activations
-            "get_weights_fn": {},
-        }
-        for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)
-    }
-
-    base_grid_search_dict = get_base_grid_search_dict(config)
-    remove_rows_grid_search_dict = {
-        **base_grid_search_dict,
-        "algorithm": remove_rows_algorithm_dict,
-        "algorithm_params": remove_rows_algorithm_params_dict,
-    }
-
-    return remove_rows_grid_search_dict
-
-
-# more similar to super weights: choosing individual weights based on topk large activations
-def get_topk_weights_grid_search_dict(config: dict = {}):
-    n_topk_activations = TOPK_ACTIVATIONS_PER_ITER
-
-    topk_k_per_iter_arr = get_topkperiter_arr(config)
-    maxtoken_only_arr = get_maxtokenonly_arr(config)
-
-    topk_weights_algorithm_dict = {
-        "topk_global": ALGORITHM_TOPK_INFLUENTIAL_WEIGHTS_GLOBAL,
-        "topk": ALGORITHM_TOPK_INFLUENTIAL_WEIGHTS,
-        "maxinput": ALGORITHM_TOPK_MAXINPUT_WEIGHTS,
-        "maxinput_global": ALGORITHM_TOPK_MAXINPUT_WEIGHTS_GLOBAL,
-    }
-    if "algorithm" in config:
-        topk_weights_algorithm_dict = config["algorithm"]
-
-    # replace n_topk_activations with n_topk to speed up the
-    # algorithm on small n_topk_weights values. I'm not sure if it hurts
-    # the quality of the results, but usually it works well
-    topk_weights_algorithm_params_dict = {
-        f"nla={n_topk_activations}_laperiter={n_topk}_maxtokenonly={int(maxtoken_only)}": {
-            "get_activations_idxs_fn": {
-                "n_topk": n_topk_activations,
-                "maxtoken_only": maxtoken_only,
-            },
-            "process_layer_activations_fn": {
-                "n_topk": n_topk_activations,
-            },
-            "get_weights_fn": {
-                "n_topk_weights": n_topk,
-            },
-        }
-        for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)
-    }
-
-    base_grid_search_dict = get_base_grid_search_dict(config)
-    topk_weights_grid_search_dict = {
-        **base_grid_search_dict,
-        "algorithm": topk_weights_algorithm_dict,
-        "algorithm_params": topk_weights_algorithm_params_dict,
-    }
-    return topk_weights_grid_search_dict
-
-
 # try to remove minimal amount of weight so they become zeroed, based on topk large activations
-def get_zeroing_grid_search_dict(config: dict = {}):
+def get_gridsearch_dict(config: dict = {}):
     topk_k_per_iter_arr = get_topkperiter_arr(config)
     maxtoken_only_arr = get_maxtokenonly_arr(config)
 
@@ -300,56 +194,52 @@ def get_zeroing_grid_search_dict(config: dict = {}):
     if "get_biases" in config:
         get_biases_arr = config["get_biases"]
 
-    zeroing_algorithm_dict = {
-        "zeroing_topk_la": ALGORITHM_ZEROING_TOPK_ACTIVATIONS_WEIGHTS
-    }
 
-    zeroing_algorithm_params_dict = {
-        # we don't use a single underscore inside the parameter names
-        # and la_per_iter becomes laperiter
-        f"laperiter={n_topk}_maxtokenonly={int(maxtoken_only)}_biases={int(get_biases)}": {
-            # get topk activations from each layer
-            "get_activations_idxs_fn": {
-                "n_topk": n_topk,
-                "maxtoken_only": maxtoken_only,
-            },
-            # get topk activations from all the above topk activations
-            "process_layer_activations_fn": {
-                "n_topk": n_topk,
-            },
-            # get minimum set of weights to remove to zero out the activations
-            "get_weights_fn": {
-                "get_biases": get_biases,
-            },
-        }
-        for n_topk, maxtoken_only, get_biases in product(
-            topk_k_per_iter_arr, maxtoken_only_arr, get_biases_arr
-        )
+    laselection_fn_dict = {
+        "topk_la": get_topk_activations,
+        "topk_la_fst_large": get_topk_activations_first_large_layer,
+        "topk_la_fst": get_topk_activations_first_layer,
     }
+    if "get_activations_fn" in config:
+        laselection_fn_dict = config["get_activations_fn"]
+
+
+    w_selection_fn_dict = {
+        "zeroing_la": get_zeroing_weights,
+        "influential": get_topk_influential_weights,
+        "influential_global": get_topk_influential_weights_global,
+        "maxinput": get_topk_maxinput_weights,
+        "maxinput_global": get_topk_maxinput_weights_global,
+        "remove_rows": get_massive_weights,
+    }
+    if "get_weights_fn" in config:
+        w_selection_fn_dict = config["get_weights_fn"]
+
+    la_selection_fn_params_dict = { f"nla={n_topk}_maxtokenonly={int(maxtoken_only)}": {
+        "n_topk": n_topk,
+        "maxtoken_only": maxtoken_only,
+    } for n_topk, maxtoken_only in product(topk_k_per_iter_arr, maxtoken_only_arr)}
+
+    w_selection_fn_params_dict = { f"getbiases={int(get_biases)}": {
+        "get_biases": get_biases,
+    } for get_biases in get_biases_arr}
+    
 
     base_grid_search_dict = get_base_grid_search_dict(config)
-    zeroing_grid_search_dict = {
+    grid_search_dict = {
         **base_grid_search_dict,
-        "algorithm": zeroing_algorithm_dict,
-        "algorithm_params": zeroing_algorithm_params_dict,
+        "get_activations_fn": laselection_fn_dict,
+        "get_weights_fn": w_selection_fn_dict,
+        "get_activations_fn_params": la_selection_fn_params_dict,
+        "get_weights_fn_params": w_selection_fn_params_dict,
+        # "algorithm": zeroing_algorithm_dict,
+        # "algorithm_params": zeroing_algorithm_params_dict,
     }
-    return zeroing_grid_search_dict
+    log.info(f"grid_search_dict: {grid_search_dict}")
+    return grid_search_dict
 
 
 if __name__ == "__main__":
-    zeroing_grid_search_dict = get_zeroing_grid_search_dict()
-
-    util.grid_search_named(zeroing_grid_search_dict, util.nothing)
-    util.grid_search_named(zeroing_grid_search_dict, compute_and_save_la_dynamics)
-
-    # remove_rows_grid_search_dict = get_remove_rows_grid_search_dict()
-    # util.grid_search_named(remove_rows_grid_search_dict, util.nothing)
-    # util.grid_search_named(remove_rows_grid_search_dict, compute_and_save_la_dynamics)
-
-    # topk_weights_grid_search_dict = get_topk_weights_grid_search_dict()
-    # algorithm_dict = {
-    #     "topk": ALGORITHM_TOPK_INFLUENTIAL_WEIGHTS,
-    # }
-    # topk_weights_grid_search_dict["algorithm"] = algorithm_dict
-    # util.grid_search_named(topk_weights_grid_search_dict, util.nothing)
-    # util.grid_search_named(topk_weights_grid_search_dict, compute_and_save_la_dynamics)
+    grid_search_dict = get_gridsearch_dict()
+    util.grid_search_named(grid_search_dict, util.nothing)
+    util.grid_search_named(grid_search_dict, compute_and_save_la_dynamics)
