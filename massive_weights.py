@@ -664,6 +664,15 @@ class LayerSelection(ABC):
     ) -> list[LayerIdx]:
         pass
 
+    def get_layers_idxs_by_blocks(
+        self, model_activation_data: ModelActivationData
+    ) -> list[list[LayerIdx]]:
+        layer_idx_arr = self.get_layers_idxs(model_activation_data)
+        layer_idxs_dict = defaultdict(list)
+        for layer_idx in layer_idx_arr:
+            layer_idxs_dict[layer_idx.block_idx].append(layer_idx)
+        return list(layer_idxs_dict.values())
+
 
 @dataclass
 class LayerIdx:
@@ -1096,95 +1105,6 @@ class ModelActivationData:
                 log.debug(f"some weights are zero on activation: {la}")
             large_activations.append(la)
         return large_activations
-
-    # def get_la_from_layer(
-    #     self,
-    #     layer_data: LALayerData,
-    #     get_activations_idxs_fn,
-    # ):
-    #     large_activations = []
-
-    #     layer_type = layer_data.layer_idx.layer_type
-    #     block_idx = layer_data.layer_idx.block_idx
-    #     expert_block_idx = layer_data.layer_idx.expert_block_idx
-
-    #     # we don't copy data to cpu here
-    #     activations = layer_data.tensors["activations"].data
-    #     inputs = layer_data.tensors["inputs"].data
-
-    #     la_idxs_onedim = get_activations_idxs_fn(layer_data)
-    #     la_idxs = torch.stack(
-    #         torch.unravel_index(la_idxs_onedim, activations.shape), dim=1
-    #     )
-
-    #     weights = layer_data.tensors["weights"].data
-    #     biases = layer_data.tensors["biases"].data
-
-    #     layer_name = layer_data.layer_name
-
-    #     log.info(
-    #         f"processing layer {layer_type} {layer_name}; n_la_idxs: {len(la_idxs)}; activations shape: {tuple(activations.shape)}"
-    #     )
-
-    #     activation_offset = layer_data.tensors["activations"].idx_offset
-
-    #     weights_transposed = layer_data.is_w_transposed
-
-    #     token_dim = layer_data.token_dim
-
-    #     # here is how we get the indexes:
-    #     # massive_activation_ij = np.sum(input_row_i * weight_row_j)
-    #     # input_row_idx = out_max_idxs[1] # index of input row that is used in computation of the ouput value
-    #     # weight_row_idx = out_max_idxs[2] # it's column in matmul but we multiply by W.T, so it's row in the original weights
-    #     # to find superweights, we need to find k=argmax(abs(input_row_i))
-    #     # then, weights[j,k] is a superweight, and weights[j,:] is a massive weights row
-
-    #     for idx in la_idxs:
-    #         idx = idx.detach().cpu()
-    #         is_one_dimensional_weight = False
-    #         if len(weights.shape) == 2:
-    #             if weights_transposed:
-    #                 la_weights = weights[idx[-1], :].detach().cpu()
-    #             else:
-    #                 la_weights = weights[:, idx[-1]].detach().cpu()
-    #         elif len(weights.shape) == 1:
-    #             is_one_dimensional_weight = True
-    #             # WARNING: we take all weights for layernorms,
-    #             # even though we should take only weights[idx[-1]]
-    #             # TODO: fix this
-    #             la_weights = weights.detach().cpu()
-    #         else:
-    #             raise ValueError(f"weights shape: {weights.shape}")
-
-    #         la_inputs = inputs[tuple(idx[:-1])].detach().cpu()
-    #         assert la_inputs.flatten().shape[0] == la_weights.flatten().shape[0], (
-    #             f"la_inputs.flatten().shape: {la_inputs.flatten().shape}; la_weights.flatten().shape: {la_weights.flatten().shape}"
-    #         )
-    #         la_value = activations[tuple(idx)].detach().cpu()
-
-    #         la_bias = None
-    #         if biases is not None:
-    #             la_bias = biases[idx[-1]].detach().cpu()
-
-    #         la = SingleLargeActivationInfo(
-    #             layer_name=layer_name,
-    #             layer_type=layer_type,
-    #             block_idx=block_idx,
-    #             idx=tuple(idx.tolist()),
-    #             weights=la_weights,
-    #             bias=la_bias,
-    #             inputs=la_inputs,
-    #             value=la_value,
-    #             weights_transposed=weights_transposed,
-    #             offset=activation_offset[-1],
-    #             is_one_dimensional_weight=is_one_dimensional_weight,
-    #             expert_block_idx=expert_block_idx,
-    #             token_dim=token_dim,
-    #         )
-    #         if torch.any(la_weights == 0):
-    #             log.debug(f"some weights are zero on activation: {la}")
-    #         large_activations.append(la)
-    #     return large_activations
 
     def traverse_layer_selection(self, layer_selection: LayerSelection | None = None):
         if layer_selection is None:

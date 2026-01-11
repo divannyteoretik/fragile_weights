@@ -7,7 +7,9 @@ from massive_weights import LALayerData, SingleLargeActivationInfo
 from global_config import MAX_TOKENS_TO_CHECK
 from util import get_maxtoken_data
 
-from massive_weights import ModelActivationData, LayerSelection
+from massive_weights import LALayerType
+
+from massive_weights import ModelActivationData, LayerSelection, LayerIdx
 
 
 # this function is just for logging purpose, we can use get_maxtoken_data directly
@@ -165,46 +167,56 @@ def get_topk_activations_first_large_layer(
     layer_selection: LayerSelection = None,
 ):
     tmp_la_arr = []
-    topk_by_blocks = []
-    for layer_data in model_activation_data.traverse_layer_selection(layer_selection):
-        # activations = layer_data.tensors["activations"].data
-        # WARNING: do we have to use contiguous() here?
-        activations = layer_data.tensors["activations"].data.contiguous()
+    topk_by_blocks = {layer_type: {} for layer_type in layer_selection.layer_type}
+    for block_layer_idxs in layer_selection.get_layers_idxs_by_blocks(
+        model_activation_data
+    ):
+        for layer_idx in block_layer_idxs:
+            layer_data = model_activation_data.get_layer(layer_idx)
+            # activations = layer_data.tensors["activations"].data
+            # WARNING: do we have to use contiguous() here?
+            activations = layer_data.tensors["activations"].data.contiguous()
 
-        if maxtoken_only:
-            activations = get_maxtoken_activations(activations, layer_data.token_dim)
+            if maxtoken_only:
+                activations = get_maxtoken_activations(
+                    activations, layer_data.token_dim
+                )
 
-        token_dim = layer_data.token_dim
-        n_tokens = activations.shape[token_dim]
-        log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
-        if n_tokens > MAX_TOKENS_TO_CHECK:
-            raise ValueError(
-                f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+            token_dim = layer_data.token_dim
+            n_tokens = activations.shape[token_dim]
+            log.debug(f"activations shape: {activations.shape}, n_tokens: {n_tokens}")
+            if n_tokens > MAX_TOKENS_TO_CHECK:
+                raise ValueError(
+                    f"n_tokens ({n_tokens}) is greater than {MAX_TOKENS_TO_CHECK}"
+                )
+
+            out_abs = activations.flatten().abs()
+
+            # Usually we have shape like (batch_size, n_tokens, ...)
+            # We may have large activations at repeating indices across different tokens
+            # (say, we may have large activations at the same index in token 0 and 1).
+            # Thus, we need to account for that and get extra amount of activations to
+            # filter out the repeating ones. Since we don't have any guarantees on where
+            # the repeating activations are, we need to get k*n_tokens activations in total
+            # (the worst case: all activations are repeated across all tokens).
+            k_to_get = n_topk * n_tokens
+            k_to_get = min(k_to_get, out_abs.shape[0])
+            top_K_la = torch.topk(out_abs.flatten(), k=k_to_get)
+            top_K_la_idxs_onedim = top_K_la.indices
+            top_K_la_idxs = torch.stack(
+                torch.unravel_index(top_K_la_idxs_onedim, activations.shape), dim=1
             )
 
-        out_abs = activations.flatten().abs()
+            block_idx = layer_idx.block_idx
+            topk_by_blocks[layer_idx.layer_type][block_idx] = top_K_la_idxs
 
-        # Usually we have shape like (batch_size, n_tokens, ...)
-        # We may have large activations at repeating indices across different tokens
-        # (say, we may have large activations at the same index in token 0 and 1).
-        # Thus, we need to account for that and get extra amount of activations to
-        # filter out the repeating ones. Since we don't have any guarantees on where
-        # the repeating activations are, we need to get k*n_tokens activations in total
-        # (the worst case: all activations are repeated across all tokens).
-        k_to_get = n_topk * n_tokens
-        k_to_get = min(k_to_get, out_abs.shape[0])
-        top_K_la = torch.topk(out_abs.flatten(), k=k_to_get)
-        top_K_la_idxs_onedim = top_K_la.indices
-        top_K_la_idxs = torch.stack(
-            torch.unravel_index(top_K_la_idxs_onedim, activations.shape), dim=1
-        )
+            top_K_la_arr = model_activation_data.get_la_from_layer(
+                layer_data, top_K_la_idxs
+            )
+            tmp_la_arr.extend(top_K_la_arr)
 
-        topk_by_blocks.append(top_K_la_idxs)
-
-        top_K_la_arr = model_activation_data.get_la_from_layer(
-            layer_data, top_K_la_idxs
-        )
-        tmp_la_arr.extend(top_K_la_arr)
+    # log.info(f"topk_by_blocks: {topk_by_blocks}")
+    # log.info(f"topk_by_blocks[LALayerType.ATTN_OUT]: {topk_by_blocks[LALayerType.ATTN_OUT]}")
 
     sorted_activations = sorted(tmp_la_arr, key=lambda x: abs(x.value), reverse=True)
     topk_activations = sorted_activations[:n_topk]
@@ -213,13 +225,19 @@ def get_topk_activations_first_large_layer(
     for la in topk_activations:
         # TODO: check that experts are handled correctly
         # choose the first block that have activation in its topk values
-        # if we work with K=1, we go over maximums: find the first block that has activation with this index as a maximum
-        for block_idx, block_topk_indexes in enumerate(topk_by_blocks):
+        # if we work with n_topk activations (not weights!) K=1, we go over maximums: find the first block that has activation with this index as a maximum
+        for block_idx, block_topk_indexes in topk_by_blocks[la.layer_type].items():
             log.debug(
-                f"la.idx: {la.idx}, block_topk_indexes: {block_topk_indexes.tolist()}"
+                f"la.idx: {la.idx}, layer_type: {la.layer_type}, block_topk_indexes: {block_topk_indexes.tolist()}"
             )
-            if la.idx in block_topk_indexes.tolist():
-                tmp_layer_idx = copy.deepcopy(la.layer_idx)
+            idxs_tuple_arr = [tuple(idx.tolist()) for idx in block_topk_indexes]
+            if la.idx in idxs_tuple_arr:
+                log.debug(f"found la {la} in topk of block {block_idx}")
+                tmp_layer_idx = LayerIdx(
+                    block_idx=la.block_idx,
+                    layer_type=la.layer_type,
+                    expert_block_idx=la.expert_block_idx,
+                )
                 tmp_layer_idx.block_idx = block_idx
                 tmp_layer_data = model_activation_data.get_layer(tmp_layer_idx)
 
@@ -228,4 +246,4 @@ def get_topk_activations_first_large_layer(
                 )
                 res.extend(la_from_layer)
                 break
-    return topk_activations
+    return res
