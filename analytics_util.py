@@ -107,16 +107,16 @@ def get_avg_block_kurtosis(activation_layers):
 def get_experiment_params(experiment_data):
     named_params = experiment_data["info"]["experiment_params_names"]
     params = experiment_data["info"]["experiment_params"]
-    algorithm_params = params["algorithm_params"]
+    # algorithm_params = params["algorithm_params"]
     # for now, we work only with algorithms that select top-K large activations, and that
     # have the same topk in get_activations_idxs_fn and in process_layer_activations_fn
     # TODO: handle params in threshold-based activation selection
-    la_selection_params = algorithm_params["get_activations_idxs_fn"]
+    la_selection_params = params["get_activations_fn_params"]
     if "n_topk" in la_selection_params:
         named_params["la_per_iter"] = la_selection_params["n_topk"]
     if "maxtoken_only" in la_selection_params:
         named_params["maxtoken_only"] = la_selection_params["maxtoken_only"]
-    w_selection_params = algorithm_params["get_weights_fn"]
+    w_selection_params = params["get_weights_fn_params"]
     if "n_topk_weights" in w_selection_params:
         named_params["w_per_iter"] = w_selection_params["n_topk_weights"]
     if "get_biases" in w_selection_params:
