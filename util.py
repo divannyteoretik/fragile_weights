@@ -108,6 +108,8 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
     short_params_dict = {
         "get_weights_fn": "w_fn",
         "get_activations_fn": "la_fn",
+        "get_weights_fn_params": "w_params",
+        "get_activations_fn_params": "la_params",
         "k_weights_per_iteration": "w_per_iter",
         "k_activations_per_iteration": "la_per_iter",
         "la_layer_type": "la_layers",

@@ -15,6 +15,10 @@ import util
 
 import analytics_util
 
+import dotenv
+
+dotenv.load_dotenv()
+
 
 def compare_n_samples(df, n_samples_first, n_samples_second):
     # TODO: add algorithm params explicitly, not just as 'algorithm_params' string
@@ -59,7 +63,6 @@ if __name__ == "__main__":
         "microsoft/Phi-3-mini-4k-instruct",
         "google/gemma-3-1b-it",
     ]
-    model_dict = {m.replace("/", "_"): m for m in model_arr}
 
     layer_type_dict = {
         "all": LAYER_TYPE_ALL,
@@ -73,7 +76,7 @@ if __name__ == "__main__":
     }
 
     config = {
-        "model": model_dict,
+        "model": model_arr,
         "get_activations_fn": {
             "topk_la": get_topk_activations,
         },
@@ -91,7 +94,7 @@ if __name__ == "__main__":
                 "get_biases": True,
             },
         },
-        "n_iterations": [2],
+        "n_iterations": [10],
         "n_samples": [10, 25, 50, 100, 1000],
         "la_layer_type": layer_type_dict,
         "input_tokens_type": input_tokens_type_dict,

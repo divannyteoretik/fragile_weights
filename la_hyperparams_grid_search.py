@@ -92,7 +92,8 @@ def get_base_grid_search_dict(config: dict = {}):
         log.info(f"config['model']: {config['model']}")
         model_arr = config["model"]
 
-    model_dict = {m.replace("/", "_"): m for m in model_arr}
+    model_dict = {m[m.rfind("/") + 1 :]: m for m in model_arr}
+
     log.info(f"model_dict: {model_dict}")
 
     n_iterations_arr = [

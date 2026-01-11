@@ -33,7 +33,7 @@ from la_dynamics import compute_and_save_la_dynamics
 if __name__ == "__main__":
     model_arr = [
         # "gpt2",
-        "microsoft/Phi-3-medium-128k-instruct",  # 14B
+        "microsoft/Phi-3-medium-4k-instruct",  # 14B
         "google/gemma-2-9b-it",
         "meta-llama/Llama-2-13b-hf",
     ]
@@ -41,8 +41,8 @@ if __name__ == "__main__":
     n_topk_arr = [10, 100]
     la_selection_params = {
         f"nla={n_topk}_maxtokenonly=1": {
-            "n_topk": n_topk,
-            "maxtoken_only": True,
+            "ntopk": n_topk,
+            "maxtokenonly": True,
         }
         for n_topk in n_topk_arr
     }
@@ -60,8 +60,8 @@ if __name__ == "__main__":
     earlier_block_config = {
         "block_selection": ["all"],
         "get_activations_fn": {
-            "topk_fst_large_lr": get_topk_activations_first_large_layer,
-            "topk_fst_lr": get_topk_activations_first_layer,
+            "topkfstlarge": get_topk_activations_first_large_layer,
+            "topkfstlr": get_topk_activations_first_layer,
         },
         "get_activations_fn_params": la_selection_params,
     }
