@@ -30,26 +30,35 @@ from w_selection_algorithms import (
 
 from la_dynamics import compute_and_save_la_dynamics
 
+DEBUG_MODE = False
+
 if __name__ == "__main__":
     model_arr = [
-        # "gpt2",
         "microsoft/Phi-3-medium-4k-instruct",  # 14B
         "google/gemma-2-9b-it",
         "meta-llama/Llama-2-13b-hf",
     ]
+    if DEBUG_MODE:
+        model_arr = ["gpt2"]
 
     n_topk_arr = [10, 100]
+    if DEBUG_MODE:
+        n_topk_arr = [1, 10]
+
     la_selection_params = {
         f"nla={n_topk}_maxtokenonly=1": {
-            "ntopk": n_topk,
-            "maxtokenonly": True,
+            "n_topk": n_topk,
+            "maxtoken_only": True,
         }
         for n_topk in n_topk_arr
     }
     # remove largest activations on the same layer where we found them
     # here we experiment with different block selections
+    inplace_block_selection_arr = [0.3, 0.5, "all"]
+    if DEBUG_MODE:
+        inplace_block_selection_arr = [0.3]
     inplace_config = {
-        "block_selection": [0.3, 0.5, "all"],
+        "block_selection": inplace_block_selection_arr,
         "get_activations_fn": {
             "topk": get_topk_activations,
         },
@@ -71,6 +80,12 @@ if __name__ == "__main__":
         "mlpdown_attnoutproj": LALayerType.MLP_DOWN | LALayerType.ATTN_OUT,
         "mlpdown_only": LALayerType.MLP_DOWN,
     }
+
+    if DEBUG_MODE:
+        linear_layer_arr = {
+            "mlpdownonly": LALayerType.MLP_DOWN,
+        }
+
     linear_layer_config_topkw = {
         # we always select 100 large activations
         # and then choose 10 or 100 weights from based on those activations
@@ -123,16 +138,30 @@ if __name__ == "__main__":
         },
     }
 
+    n_iterations_arr = [10]
+    if DEBUG_MODE:
+        n_iterations_arr = [1]
+
+    n_samples_arr = [25]
+    if DEBUG_MODE:
+        n_samples_arr = [1]
+
+    input_tokens_type_dict = {
+        "bos": InputTokensType.BOS_OR_0,
+        "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
+    }
+    if DEBUG_MODE:
+        input_tokens_type_dict = {
+            "bos": InputTokensType.BOS_OR_0,
+        }
+
     base_config = {
         "model": model_arr,
         "maxtoken_only": [True],
-        "n_iterations": [10],
-        "n_samples": [25],
+        "n_iterations": n_iterations_arr,
+        "n_samples": n_samples_arr,
         "dtype": {"bf16": torch.bfloat16},
-        "input_tokens_type": {
-            "bos": InputTokensType.BOS_OR_0,
-            "bos_eos_r20": InputTokensType.BOS_OR_0_THEN_EOS_OR_0_THEN_RANGE20,
-        },
+        "input_tokens_type": input_tokens_type_dict,
     }
 
     res_dir = "exp_02_grid_search"
