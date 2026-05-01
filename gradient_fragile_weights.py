@@ -22,56 +22,195 @@ import argparse
 import gc
 import json
 import os
+import random
 import time
 from dataclasses import dataclass, asdict
 from typing import Callable
 
+# cuBLAS reads this on first init; set before any CUDA work to enable
+# `torch.use_deterministic_algorithms` for cuBLAS GEMM.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 import dotenv
+import numpy as np
 import torch
 import torch.nn as nn
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from eval_util import compute_perplexity
-
+from transformers import pytorch_utils
 
 dotenv.load_dotenv()
 
-MLP_DOWN_NAMES = (
-    "mlp.down_proj",  # llama / smollm / gemma / mistral / qwen / olmo
+
+def _seed_everything(seed: int = 0) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    # warn_only because some HF kernels (embedding scatter, etc.) don't have
+    # deterministic implementations; we want a reduction in noise, not a crash.
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+    torch.backends.cuda.enable_flash_sdp(False)
+    torch.backends.cuda.enable_mem_efficient_sdp(False)
+    torch.backends.cuda.enable_math_sdp(True)
+
+
+LINEAR_LIKE = (nn.Linear, pytorch_utils.Conv1D)
+
+ATTN_PROJ_SUFFIXES = (
+    "attn.c_attn",  # gpt2 fused q/k/v
+    "attn.c_proj",  # gpt2 attention output
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "self_attn.out_proj",  # opt
+    "self_attn.qkv_proj",  # phi3 fused q/k/v
+)
+
+MLP_DOWN_PROJ_SUFFIXES = (
     "mlp.c_proj",  # gpt2
     "fc2",  # opt
+    "mlp.down_proj",
+    "mlp.experts.down_proj",  # gpt-oss direct expert parameter
 )
 
-ATTN_OUT_NAMES = (
-    "self_attn.o_proj",  # llama-family
-    "self_attn.out_proj",  # opt
-    "attn.c_proj",  # gpt2 (note: same suffix as MLP for gpt2; we exclude attn separately)
+OTHER_MLP_PROJ_SUFFIXES = (
+    "mlp.c_fc",  # gpt2
+    "fc1",  # opt
+    "mlp.up_proj",
+    "mlp.gate_proj",
+    "mlp.gate_up_proj",  # phi3 fused gate/up
+    "mlp.experts.gate_up_proj",  # gpt-oss direct expert parameter
+)
+
+ROUTER_PROJ_SUFFIXES = (
+    "block_sparse_moe.gate",  # mixtral router
+    "mlp.router",  # gpt-oss router
 )
 
 
-def _is_linear_param(name: str, p: nn.Parameter) -> bool:
-    if p.dim() != 2:
-        return False
-    if "embed" in name.lower() or name.endswith("lm_head.weight"):
-        return False
-    return True
+def _strip_weight_leaf(name: str) -> str:
+    for suffix in (".weight", ".bias"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
-def _is_mlp_down(name: str) -> bool:
-    return any(s in name for s in MLP_DOWN_NAMES)
+def _matches_suffix(path: str, suffix: str) -> bool:
+    return path == suffix or path.endswith(f".{suffix}")
 
 
-def _layer_filter(filter_name: str) -> Callable[[str, nn.Parameter], bool]:
-    if filter_name == "all":
-        return lambda n, p: p.dim() >= 2
+def _matches_numbered_expert_suffix(path: str, expert_weight_name: str) -> bool:
+    parts = path.split(".")
+    return (
+        len(parts) >= 4
+        and parts[-4] == "block_sparse_moe"
+        and parts[-3] == "experts"
+        and parts[-2].isdigit()
+        and parts[-1] == expert_weight_name
+    )
+
+
+def _is_embedding_or_lm_head(path: str) -> bool:
+    parts = path.lower().split(".")
+    return "lm_head" in parts or any("embed" in part for part in parts)
+
+
+def _is_candidate_weight(name: str, p: nn.Parameter) -> bool:
+    leaf_name = name.rsplit(".", 1)[-1].lower()
+    return p.is_floating_point() and p.dim() >= 2 and "bias" not in leaf_name
+
+
+def _projection_roles(name_or_module_path: str) -> set[str]:
+    path = _strip_weight_leaf(name_or_module_path)
+    roles = set()
+
+    if any(_matches_suffix(path, suffix) for suffix in ATTN_PROJ_SUFFIXES):
+        roles.add("attn")
+    if any(_matches_suffix(path, suffix) for suffix in MLP_DOWN_PROJ_SUFFIXES):
+        roles.add("mlp_down")
+    if any(_matches_suffix(path, suffix) for suffix in OTHER_MLP_PROJ_SUFFIXES):
+        roles.add("mlp")
+    if any(_matches_suffix(path, suffix) for suffix in ROUTER_PROJ_SUFFIXES):
+        roles.add("router")
+
+    if _matches_numbered_expert_suffix(path, "w2"):
+        roles.add("mlp_down")
+    if _matches_numbered_expert_suffix(path, "w1") or _matches_numbered_expert_suffix(
+        path, "w3"
+    ):
+        roles.add("mlp")
+
+    return roles
+
+
+def _filter_accepts_roles(filter_name: str, roles: set[str]) -> bool:
     if filter_name == "all_linear":
-        return _is_linear_param
+        return bool(roles)
     if filter_name == "mlp_down":
-        return lambda n, p: _is_linear_param(n, p) and _is_mlp_down(n)
+        return "mlp_down" in roles
     if filter_name == "attn_only":
-        return lambda n, p: _is_linear_param(n, p) and ("self_attn" in n or "attn" in n)
+        return "attn" in roles
     raise ValueError(f"unknown filter: {filter_name}")
+
+
+def _eligible_param_names(model: nn.Module, filter_name: str) -> set[str]:
+    if filter_name == "all":
+        return {
+            name
+            for name, p in model.named_parameters()
+            if p.is_floating_point() and p.dim() >= 2
+        }
+
+    eligible = set()
+
+    # Prefer module type discovery for ordinary dense projections. This covers
+    # new architectures without needing to enumerate every possible module name.
+    for module_name, module in model.named_modules():
+        if not isinstance(module, LINEAR_LIKE):
+            continue
+        if _is_embedding_or_lm_head(module_name):
+            continue
+
+        roles = _projection_roles(module_name)
+        if filter_name == "all_linear":
+            roles.add("linear")
+        elif not roles:
+            continue
+
+        if not _filter_accepts_roles(filter_name, roles):
+            continue
+
+        for param_name, p in module.named_parameters(recurse=False):
+            full_name = f"{module_name}.{param_name}" if module_name else param_name
+            if _is_candidate_weight(full_name, p):
+                eligible.add(full_name)
+
+    # Some MoE implementations expose expert projections as direct parameters
+    # rather than nn.Linear submodules. Include known projection paths by role.
+    for name, p in model.named_parameters():
+        if name in eligible or _is_embedding_or_lm_head(name):
+            continue
+        if not _is_candidate_weight(name, p):
+            continue
+        roles = _projection_roles(name)
+        if _filter_accepts_roles(filter_name, roles):
+            eligible.add(name)
+
+    return eligible
+
+
+def _layer_filter(
+    model: nn.Module, filter_name: str
+) -> tuple[Callable[[str, nn.Parameter], bool], set[str]]:
+    eligible_names = _eligible_param_names(model, filter_name)
+    return lambda n, p: n in eligible_names, eligible_names
 
 
 def _score_fn(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
@@ -120,6 +259,40 @@ def _build_calib_inputs(tokenizer, device, n_seqs: int, seq_len: int):
     input_ids = enc["input_ids"].to(device)
     attn = enc["attention_mask"].to(device)
     return input_ids, attn
+
+
+def _build_calib_inputs_pattern(
+    tokenizer, device, n_seqs: int, seq_len: int, pattern: str
+):
+    """Tile a short, predictable string to fill `seq_len` tokens, then
+    replicate `n_seqs` times. After the first cycle the model's loss on a
+    tiled pattern is near-zero, so gradients concentrate on the few weights
+    that carry the predictive circuit — useful as a complement to a natural-
+    text calibration set.
+    """
+    enc = tokenizer(pattern, add_special_tokens=False, return_tensors="pt")
+    ids = enc["input_ids"][0]
+    if ids.numel() == 0:
+        raise ValueError(f"calibration pattern tokenized to 0 tokens: {pattern!r}")
+    n_repeats = (seq_len + ids.numel() - 1) // ids.numel()
+    tiled = ids.repeat(n_repeats)[:seq_len]
+    input_ids = tiled.unsqueeze(0).expand(n_seqs, -1).contiguous().to(device)
+    attn = torch.ones_like(input_ids)
+    return input_ids, attn
+
+
+# Preset patterns. `--calib_source pattern:<name>` selects one; or pass the
+# raw text via `--calib_pattern "..."`.
+CALIB_PATTERN_PRESETS = {
+    "pangram": "The quick brown fox jumps over the lazy dog. ",
+    "count": "1 2 3 4 5 6 7 8 9 10 ",
+    "count_to_words": "1 one 2 two 3 three 4 four 5 five 6",
+    "newline": "\n",
+    "space": " ",
+    "period": ". ",
+    "abc": "abcdefghijklmnopqrstuvwxyz ",
+    "bos": "<|start_of_text|>",
+}
 
 
 def _accumulate_grads(model, input_ids, attn, micro_bs: int):
@@ -180,10 +353,13 @@ def _select_topk_zero_mask(
         top_vals, top_idx = torch.topk(flat, kk)
         candidate_scores.append((top_vals.cpu(), top_idx.cpu(), name, p.shape))
 
+    if not candidate_scores:
+        return {}, float("nan")
+
     # merge to find a global top-k
     all_vals = torch.cat([cs[0] for cs in candidate_scores])
     if all_vals.numel() == 0:
-        return {}
+        return {}, float("nan")
     kk = min(k, all_vals.numel())
     glob_top_vals, glob_top_idx = torch.topk(all_vals, kk)
     threshold = glob_top_vals[-1].item()
@@ -240,13 +416,20 @@ def run_experiment(
     micro_bs: int,
     out_path: str | None,
     dtype=torch.bfloat16,
+    calib_source: str = "codeparrot",
+    calib_pattern: str | None = None,
+    seed: int = 0,
+    deterministic: bool = True,
 ):
     print(
         f"\n========== {model_name} | score={score} | filter={layer_filter} | "
-        f"k_per_iter={k_per_iter} ==========",
+        f"k_per_iter={k_per_iter} | calib={calib_source} ==========",
         flush=True,
     )
     t_start = time.time()
+
+    if deterministic:
+        _seed_everything(seed)
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     if tokenizer.pad_token is None:
@@ -258,15 +441,32 @@ def run_experiment(
         device_map="cuda",
     )
     model.config.use_cache = False
-    for p in model.parameters():
-        p.requires_grad_(True)
+
+    sel_filter, eligible_names = _layer_filter(model, layer_filter)
+    if not eligible_names:
+        raise ValueError(f"filter '{layer_filter}' did not match any parameters")
+    for name, p in model.named_parameters():
+        p.requires_grad_(name in eligible_names)
 
     device = next(model.parameters()).device
-    input_ids, attn = _build_calib_inputs(
-        tokenizer, device, n_calib_seqs, calib_seq_len
-    )
+    if calib_source == "codeparrot":
+        input_ids, attn = _build_calib_inputs(
+            tokenizer, device, n_calib_seqs, calib_seq_len
+        )
+    elif calib_source == "pattern":
+        if not calib_pattern:
+            raise ValueError("calib_source='pattern' requires --calib_pattern")
+        input_ids, attn = _build_calib_inputs_pattern(
+            tokenizer, device, n_calib_seqs, calib_seq_len, calib_pattern
+        )
+        print(
+            f"calib pattern: {calib_pattern!r} → {input_ids.shape[1]} tokens × "
+            f"{input_ids.shape[0]} seqs",
+            flush=True,
+        )
+    else:
+        raise ValueError(f"unknown calib_source: {calib_source}")
 
-    sel_filter = _layer_filter(layer_filter)
     sel_score = _score_fn(score)
     already_zero_masks: dict[str, torch.Tensor] = {}
 
@@ -292,8 +492,18 @@ def run_experiment(
     n_zeroed_total = 0
 
     # count how many params are eligible at all
+    n_total = sum(p.numel() for p in model.parameters())
     n_eligible = sum(p.numel() for n, p in model.named_parameters() if sel_filter(n, p))
-    print(f"eligible params under filter '{layer_filter}': {n_eligible:,}", flush=True)
+    print(f"total model params: {n_total:,}", flush=True)
+    print(
+        f"eligible tensors under filter '{layer_filter}': {len(eligible_names):,}",
+        flush=True,
+    )
+    print(
+        f"eligible params under filter '{layer_filter}': {n_eligible:,} "
+        f"({100 * n_eligible / n_total:.1f}% of total)",
+        flush=True,
+    )
 
     for it in range(1, n_iterations + 1):
         model.train()
@@ -353,6 +563,16 @@ def run_experiment(
                     "n_calib_seqs": n_calib_seqs,
                     "calib_seq_len": calib_seq_len,
                     "eval_n_samples": eval_n_samples,
+                    "eval_max_len": eval_max_len,
+                    "eval_batch_size": eval_batch_size,
+                    "micro_bs": micro_bs,
+                    "dtype": str(dtype),
+                    "calib_source": calib_source,
+                    "calib_pattern": calib_pattern
+                    if calib_source == "pattern"
+                    else None,
+                    "seed": seed,
+                    "deterministic": deterministic,
                     "results": [asdict(r) for r in results],
                 },
                 f,
@@ -391,7 +611,31 @@ def main():
     p.add_argument("--eval_batch_size", type=int, default=2)
     p.add_argument("--micro_bs", type=int, default=2)
     p.add_argument("--out", default=None)
+    p.add_argument(
+        "--calib_source",
+        default="codeparrot",
+        choices=["codeparrot", "pattern"],
+        help="codeparrot (default, current behavior) or a tiled predictable pattern",
+    )
+    p.add_argument(
+        "--calib_pattern",
+        default=None,
+        help=(
+            "Used iff --calib_source=pattern. Pass either a preset name "
+            f"({'/'.join(CALIB_PATTERN_PRESETS)}) or a literal string to tile."
+        ),
+    )
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--no_deterministic",
+        action="store_true",
+        help="Skip seed/cudnn/cublas determinism setup (faster, but noisy across runs).",
+    )
     args = p.parse_args()
+
+    pattern = args.calib_pattern
+    if pattern is not None and pattern in CALIB_PATTERN_PRESETS:
+        pattern = CALIB_PATTERN_PRESETS[pattern]
 
     run_experiment(
         model_name=args.model,
@@ -406,6 +650,11 @@ def main():
         eval_batch_size=args.eval_batch_size,
         micro_bs=args.micro_bs,
         out_path=args.out,
+        calib_source=args.calib_source,
+        calib_pattern=pattern,
+        seed=args.seed,
+        deterministic=not args.no_deterministic,
+        # dtype=torch.float32,
     )
 
 

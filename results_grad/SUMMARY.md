@@ -1,3 +1,15 @@
+# The prompt (claude-4.7)
+
+Experiment with gradient-based fragile weights search. You can start with resetting the first top-k gradients weights on all model layers per iteration, then resetting weights of specific layers (e.g.,  mlp_down/all linear layers/something else). Test your scripts on HuggingFaceTB/SmolLM2-135M, facebook/opt-125m, gpt2, google/gemma-2b. Ppl must be at least higher than 50, but the goal is >1000. Use perplexity computation from eval_scripts. Explore and try different options/versions/approaches: choosing based solely on gradients might be a dead end. Your code probably will not depend on the current one (the method is quite different) but you can use the current code if needed.
+
+Write the summary of your findings.
+
+---
+
+TODO: re-run all experiments with the updated code
+
+---
+
 # Gradient-based fragile-weights search — findings
 
 All experiments use iterative zeroing on a calibration set of 8 codeparrot
@@ -48,17 +60,93 @@ Layer filter on **gemma-2b** with `abs_grad_x_w` (k=50/iter):
 
 ## Cross-model best result (PPL after few-iter zeroing)
 
-| model                 | base PPL | best score          | filter      | weights | best PPL   |
-|-----------------------|----------|---------------------|-------------|---------|------------|
-| HuggingFaceTB/SmolLM2-135M | 5.36 | `abs_w`           | all_linear  | 50      | **592825** |
-| HuggingFaceTB/SmolLM2-135M | 5.36 | `abs_grad_x_w`    | mlp_down    | 50      | **10.5M**  |
-| HuggingFaceTB/SmolLM2-135M | 5.36 | `abs_grad_x_w`    | all         | 50      | **9.2M**   |
-| facebook/opt-125m     | 15.0     | `abs_grad_x_w`     | all_linear  | 2500    | **1124**   |
-| gpt2                  | 18.4     | `abs_grad`         | all_linear  | 50      | **3e25**   |
-| gpt2                  | 18.4     | `abs_grad_x_w`     | all_linear  | 50      | **1e25**   |
-| google/gemma-2b       | 3.15     | `abs_grad_x_w`     | all_linear  | 200     | **3500**   |
+Shared run parameters (constant across every row): `n_calib_seqs=8`,
+`calib_seq_len=512`, `eval_n_samples=25`, `eval_max_len=512`,
+`eval_batch_size=2`, `micro_bs=2`, `dtype=bfloat16`. Calibration *and* eval
+both use `codeparrot/codeparrot-clean-valid` (`add_start_token=True`).
 
-PPL > 1000 was reached for every model.
+Per-row parameters fully reconstruct each run; the result file name encodes
+`{model}__{filter}__{score}__n{n_iterations}_k{k_per_iter}.json`.
+
+| model                      | base PPL | score            | filter      | k/iter | n_iter | best @ weights (iter) | best PPL   | repro      | result file                                              |
+|----------------------------|----------|------------------|-------------|--------|--------|-----------------------|------------|------------|----------------------------------------------------------|
+| HuggingFaceTB/SmolLM2-135M | 5.3637   | `abs_w`          | all_linear  | 50     | 6      | 50  (iter 1)          | **592825** | bit-exact  | `smollm2__all_linear__abs_w__n6_k50.json`                |
+| HuggingFaceTB/SmolLM2-135M | 5.3637   | `abs_grad_x_w`   | mlp_down    | 50     | 6      | 50  (iter 1)          | **10.5M**  | bit-exact  | `smollm2__mlp_down__abs_grad_x_w__n6_k50.json`           |
+| HuggingFaceTB/SmolLM2-135M | 5.3637   | `abs_grad_x_w`   | all         | 50     | 6      | 50  (iter 1)          | **9.2M**   | bit-exact  | `smollm2__all__abs_grad_x_w__n6_k50.json`                |
+| facebook/opt-125m          | 15.0037  | `abs_grad_x_w`   | all_linear  | 500    | 5      | 2500 (iter 5)         | ~~1124~~ † | not stable | `opt125m_k500__all_linear__abs_grad_x_w__n5_k500.json`   |
+| facebook/opt-125m          | 15.0037  | `abs_grad_x_w`   | all_linear  | 4000   | 10     | ~12-20k (iter 3-7)    | **1.5–3k** | reliable   | (run with command below)                                 |
+| gpt2                       | 18.4132  | `abs_grad`       | all_linear* | 50     | 5      | 250 (iter 5)          | ~17 ‡      | bit-exact  | (rerun under corrected filter)                            |
+| gpt2                       | 18.4132  | `abs_grad_x_w`   | all_linear* | 50     | 5      | 250 (iter 5)          | ~27 ‡      | bit-exact  | (rerun under corrected filter)                            |
+| gpt2                       | 18.4132  | `abs_grad`       | all         | 50     | 5      | 50  (iter 1)          | **>1e25**  | qualitative| `gpt2__all_linear__abs_grad__n5_k50.json` (mislabeled)   |
+| gpt2                       | 18.4132  | `abs_grad_x_w`   | all         | 50     | 5      | 50  (iter 1)          | **>1e24**  | qualitative| `gpt2__all_linear__abs_grad_x_w__n5_k50.json` (mislabeled)|
+| google/gemma-2b            | 3.1514   | `abs_grad_x_w`   | all_linear  | 50     | 5      | 200 (iter 4)          | **1813**   | bit-exact  | (rerun under deterministic mode)                          |
+
+† The saved opt-125m k=500/n=5 trajectory is not reproducible. Four fresh
+runs of the same command gave best PPL ∈ {295, 313, 354, 528}; the saved
+1124 was a single noise-favorable outcome. The script does not seed
+cuBLAS / cuDNN / dataloaders, and bf16 matmul nondeterminism compounds
+across iterations enough to flip the >1000 verdict on this borderline
+configuration. Use the k=4000/n=10 row instead — across 3 fresh runs all
+peaked at PPL ∈ {1828, 2392, 3138} and ended at PPL ∈ {1558, 1729, 1897}.
+
+‡ The saved gpt2 result files are mislabeled: under the original
+`_is_linear_param` (substring `"embed"` check), gpt2's token/position
+embeddings `transformer.wte` / `transformer.wpe` slipped through and were
+included in `all_linear` (124,318,464 eligible params = 99.9% of the
+model). Under the corrected `all_linear` (LINEAR_LIKE module-type check)
+the eligible set is 84,934,656 params (68.3% of the model) and gpt2 is
+**not** destroyed at k=50 — PPL stays in the 14–27 band across 5 iters.
+The PPL > 1e25 results in the saved files are reproducible *if you run
+under `--filter all`*, which is the same selection set the bug was
+producing. The `*` rows above are corrected re-runs; the `all` rows
+below are the recovered "destruction" results, now correctly labeled.
+
+`bit-exact` rows reproduce to all printed digits (4 dp) across two
+fresh runs of the same `--seed 0` deterministic command. `qualitative`
+rows match same order-of-magnitude (≥ 1e24 for gpt2 `all`) but not
+exact digits — at PPL ≥ 1e24 even with seed/cuBLAS determinism the
+bf16 logit values at the failure mode shift the exponent by O(1).
+
+Note: baselines shifted slightly from earlier figures because the eval
+now goes through deterministic cuBLAS GEMM: gpt2 18.4424 → 18.4132,
+gemma-2b 3.1496 → 3.1514, smollm2/opt-125m unchanged at 4 dp.
+
+Both smollm2 mlp_down/all rows and the gpt2 `all` rows hit the early-stop
+guard (`ppl > 1e6`) on iter 1, so the loop terminated before reaching
+`n_iter`.
+
+To reproduce any saved-file row:
+
+```bash
+uv run python gradient_fragile_weights.py \
+    --model <model> --score <score> --filter <filter> \
+    --n_iterations <n_iter> --k_per_iter <k/iter> \
+    --n_calib_seqs 8 --calib_seq_len 512 \
+    --eval_n_samples 25 --eval_max_len 512 \
+    --eval_batch_size 2 --micro_bs 2 \
+    --out results_grad/<result file>
+```
+
+To reliably exceed PPL > 1000 on opt-125m (the borderline case):
+
+```bash
+uv run python gradient_fragile_weights.py \
+    --model facebook/opt-125m \
+    --score abs_grad_x_w --filter all_linear \
+    --n_iterations 10 --k_per_iter 4000 \
+    --n_calib_seqs 8 --calib_seq_len 512 \
+    --eval_n_samples 25 --eval_max_len 512 \
+    --eval_batch_size 2 --micro_bs 2 \
+    --out results_grad/opt125m_n10_k4000.json
+```
+
+PPL > 1000 was reached for every model under either the `all` filter
+(embeddings included; smollm2 / gpt2) or the `all_linear` filter on
+weight-only-fragile architectures (smollm2 abs_w; gemma-2b at k=50/n=5;
+opt-125m at the larger k=4000/n=10 budget). gpt2's `all_linear`-only set
+(no embeddings) does **not** cross 1000 at k=50 — its destruction in the
+saved file came from including `wte`/`wpe` via the substring-`"embed"`
+bug, which is equivalent to today's `all` filter.
 
 ## Key findings
 
@@ -69,8 +157,10 @@ PPL > 1000 was reached for every model.
 
 2. **`|g·w|` (SNIP/OBD saliency) is the most universally effective gradient-
    based score.** It works on every model tested and is the only score that
-   achieved PPL > 1000 on opt-125m, gpt2, and gemma-2b with reasonable budgets.
-   `(g·w)²` is monotonically equivalent (same top-k ranking).
+   achieved PPL > 1000 on opt-125m and gemma-2b with reasonable budgets;
+   on gpt2 it reaches PPL > 1000 only when the embedding tables are
+   eligible (`--filter all`), not on linear-only weights. `(g·w)²` is
+   monotonically equivalent (same top-k ranking).
 
 3. **Pure `|w|` (no gradient at all) is the strongest single score on
    smollm2** (PPL > 590k with 50 weights, and stays high), but underperforms on
@@ -99,8 +189,12 @@ PPL > 1000 was reached for every model.
      destroy ppl computation.
 
 7. **Number of "fragile" weights varies by orders of magnitude across
-   architectures**: gpt2 ≈ 50, smollm2 ≈ 50, gemma-2b ≈ 200, opt-125m ≈ 2500
-   (using the same `abs_grad_x_w` saliency).
+   architectures**: smollm2 ≈ 50 (`all_linear`), gemma-2b ≈ 200
+   (`all_linear`), opt-125m ≈ 12-20k (`all_linear`, k=4000/n=10), gpt2 ≈ 50
+   only when embeddings are eligible (`all`). gpt2's pure-linear weights
+   (no `wte`/`wpe`) don't have a single-digit-k destruction cliff under
+   `abs_grad_x_w` (PPL plateaus at ~17-27 across 5 iters). Saliency on gpt2
+   selects from the embedding table the moment that table is eligible.
 
 ## Practical recommendation for this codebase
 
