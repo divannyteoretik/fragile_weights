@@ -1,0 +1,54 @@
+{
+  "model": "HuggingFaceTB/SmolLM2-135M",
+  "score": "abs_grad_x_w",
+  "layer_filter": "attn_only",
+  "n_iterations": 6,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 5.363705791695225,
+      "elapsed_s": 12.918374061584473
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 183.1696672687842,
+      "elapsed_s": 17.07332992553711
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 218.6556083386639,
+      "elapsed_s": 20.6599178314209
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 260.3247859535155,
+      "elapsed_s": 24.545199871063232
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 200,
+      "ppl": 197.55602569881137,
+      "elapsed_s": 28.257977724075317
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 250,
+      "ppl": 590.9282336767491,
+      "elapsed_s": 31.983896255493164
+    },
+    {
+      "iteration": 6,
+      "n_zeroed_total": 300,
+      "ppl": 816.768468502384,
+      "elapsed_s": 35.60277557373047
+    }
+  ]
+}

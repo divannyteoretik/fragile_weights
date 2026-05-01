@@ -1,0 +1,24 @@
+{
+  "model": "gpt2",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all_linear",
+  "n_iterations": 5,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 18.442402704014246,
+      "elapsed_s": 9.750603675842285
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 1.0095522514510689e+25,
+      "elapsed_s": 11.834583520889282
+    }
+  ]
+}

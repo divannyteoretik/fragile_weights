@@ -1,0 +1,48 @@
+{
+  "model": "google/gemma-2b",
+  "score": "abs_grad_x_w",
+  "layer_filter": "attn_only",
+  "n_iterations": 5,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 3.1495876260003173,
+      "elapsed_s": 27.819778442382812
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 4.18686675371287,
+      "elapsed_s": 34.4065465927124
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 4.217949512400511,
+      "elapsed_s": 40.12816786766052
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 44.82479029711321,
+      "elapsed_s": 46.107956409454346
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 200,
+      "ppl": 2033.1813279894852,
+      "elapsed_s": 51.99002027511597
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 250,
+      "ppl": 2334.198982611415,
+      "elapsed_s": 57.91421604156494
+    }
+  ]
+}

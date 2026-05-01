@@ -1,0 +1,24 @@
+{
+  "model": "HuggingFaceTB/SmolLM2-135M",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all",
+  "n_iterations": 6,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 5.363705791695225,
+      "elapsed_s": 12.851253986358643
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 9234600.540892959,
+      "elapsed_s": 17.127270221710205
+    }
+  ]
+}

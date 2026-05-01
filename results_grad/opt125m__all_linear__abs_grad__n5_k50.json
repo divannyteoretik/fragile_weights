@@ -1,0 +1,48 @@
+{
+  "model": "facebook/opt-125m",
+  "score": "abs_grad",
+  "layer_filter": "all_linear",
+  "n_iterations": 5,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 15.00370262699656,
+      "elapsed_s": 12.8386390209198
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 15.04656691774467,
+      "elapsed_s": 15.042389631271362
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 15.041798177774218,
+      "elapsed_s": 16.69333791732788
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 15.032265231454552,
+      "elapsed_s": 18.317546606063843
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 200,
+      "ppl": 17.026534181176345,
+      "elapsed_s": 19.929616928100586
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 250,
+      "ppl": 16.785388177836413,
+      "elapsed_s": 21.5189528465271
+    }
+  ]
+}
