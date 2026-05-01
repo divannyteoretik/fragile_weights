@@ -541,7 +541,16 @@ def compute_perplexity(
     else:
         dataset = PPL_DATASET_CACHE[dataset_params]
 
-    data = dataset[dataset_field]
+    raw_data = dataset[dataset_field]
+    data = [x for x in raw_data if isinstance(x, str) and x.strip()]
+    if len(data) < len(raw_data):
+        log.warning(
+            f"Filtered out {len(raw_data) - len(data)} non-string/empty rows from `{dataset_field}`."
+        )
+    if len(data) == 0:
+        raise ValueError(
+            f"No valid text rows found in dataset field `{dataset_field}`."
+        )
 
     # TODO: fix `The current process just got forked, after parallelism has already been used. Disabling parallelism to avoid deadlocks...`
     if use_dataloader:
@@ -573,7 +582,18 @@ def compute_perplexity(
     # if there is not an already assigned pad_token, assign an existing
     # special token to also be the padding token
     if tokenizer.pad_token is None and batch_size > 1:
-        existing_special_tokens = list(tokenizer.special_tokens_map_extended.values())
+        if hasattr(tokenizer, "special_tokens_map_extended"):
+            raw_special = list(tokenizer.special_tokens_map_extended.values())
+        else:
+            stm = getattr(tokenizer, "special_tokens_map", None) or {}
+            raw_special = list(stm.values())
+        existing_special_tokens = [t for t in raw_special if t is not None]
+        if (
+            not existing_special_tokens
+            and getattr(tokenizer, "eos_token", None) is not None
+        ):
+            existing_special_tokens = [tokenizer.eos_token]
+
         # check that the model already has at least one special token defined
         assert len(existing_special_tokens) > 0, (
             "If batch_size > 1, model must have at least one special token to use for padding. Please use a different model or set batch_size=1."
