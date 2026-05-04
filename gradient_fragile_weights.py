@@ -501,6 +501,156 @@ def _select_topk_zero_mask(
     return new_zero_positions, threshold
 
 
+def _streaming_topk_for_tensor(
+    flat_grad, flat_weight, score_fn, k, chunk_size, already_zero_set
+):
+    """Score a flat (grad, weight) pair in chunks; return per-tensor top-K
+    as (top_vals, top_idx) on the input device. Avoids materializing a full
+    score tensor for one parameter."""
+    chunk_top_vals = []
+    chunk_top_idx = []
+    n = flat_weight.numel()
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        scores = score_fn(flat_grad[start:end], flat_weight[start:end])
+        if already_zero_set:
+            zeroed_in_chunk = [
+                idx - start for idx in already_zero_set if start <= idx < end
+            ]
+            if zeroed_in_chunk:
+                scores[
+                    torch.tensor(
+                        zeroed_in_chunk, device=scores.device, dtype=torch.long
+                    )
+                ] = -float("inf")
+        kk = min(k, scores.numel())
+        top_vals, top_idx = torch.topk(scores, kk)
+        finite = torch.isfinite(top_vals)
+        if finite.any():
+            chunk_top_vals.append(top_vals[finite])
+            chunk_top_idx.append(top_idx[finite] + start)
+    if not chunk_top_vals:
+        return (
+            torch.empty(0, device=flat_grad.device),
+            torch.empty(0, device=flat_grad.device, dtype=torch.long),
+        )
+    all_vals = torch.cat(chunk_top_vals)
+    all_idx = torch.cat(chunk_top_idx)
+    kk = min(k, all_vals.numel())
+    top_vals, sel = torch.topk(all_vals, kk)
+    return top_vals, all_idx[sel]
+
+
+def _merge_per_param_topk(candidates, k):
+    """candidates: list of (vals_cpu, idx_cpu, name).
+
+    Returns (new_zero_positions, threshold)."""
+    if not candidates:
+        return {}, float("nan")
+    all_vals = torch.cat([cs[0] for cs in candidates])
+    if all_vals.numel() == 0:
+        return {}, float("nan")
+    kk = min(k, all_vals.numel())
+    glob_top_vals, glob_top_idx = torch.topk(all_vals, kk)
+    threshold = glob_top_vals[-1].item()
+    offsets = [0]
+    for cs in candidates:
+        offsets.append(offsets[-1] + cs[0].numel())
+    selected = set(glob_top_idx.tolist())
+    new_zero_positions: dict[str, list[int]] = {}
+    for ci, (top_vals, top_idx, name) in enumerate(candidates):
+        start = offsets[ci]
+        for li, flat_idx in enumerate(top_idx.tolist()):
+            if (start + li) in selected:
+                new_zero_positions.setdefault(name, []).append(flat_idx)
+    return new_zero_positions, threshold
+
+
+class StreamingGradTopK:
+    """Per-parameter streaming top-K via `register_post_accumulate_grad_hook`.
+
+    Each eligible parameter registers a hook that runs as soon as its
+    gradient finishes accumulating in the *current* backward call. The hook
+    moves the gradient to CPU (additive across micro-batches) and frees the
+    GPU gradient buffer immediately. After all backward calls finish,
+    `select()` ships each per-param CPU gradient back to its parameter's
+    GPU one at a time, scores it chunked, builds a per-parameter top-K,
+    and merges into a global top-K.
+
+    Peak GPU gradient memory ≈ size of the largest single eligible tensor,
+    instead of the full eligible-pool gradient buffer. CPU memory ≈ one
+    full gradient buffer (in the parameter's dtype).
+
+    Math is equivalent to the non-streaming `_select_topk_zero_mask`
+    (associativity of top-K), but floating-point order differs slightly,
+    so per-iteration ties can resolve to different indices. For the
+    canonical SUMMARY trajectories use streaming=False; for large models
+    that don't fit a full gradient buffer use streaming=True.
+    """
+
+    def __init__(self, model, eligible_names, score_fn, k, chunk_size, already_zero):
+        self.score_fn = score_fn
+        self.k = k
+        self.chunk_size = chunk_size
+        self.already_zero = already_zero
+        self.cpu_grads: dict[str, torch.Tensor] = {}
+        self.handles: list = []
+        self.name_to_param = dict(model.named_parameters())
+        for name in eligible_names:
+            p = self.name_to_param.get(name)
+            if p is None or not p.requires_grad:
+                continue
+            self.handles.append(
+                p.register_post_accumulate_grad_hook(self._make_hook(name))
+            )
+
+    def _make_hook(self, name):
+        cpu_grads = self.cpu_grads
+
+        def _hook(p):
+            if p.grad is None:
+                return
+            g_cpu = p.grad.detach().to("cpu", copy=True)
+            if name in cpu_grads:
+                cpu_grads[name].add_(g_cpu)
+            else:
+                cpu_grads[name] = g_cpu
+            p.grad = None
+
+        return _hook
+
+    def select(self):
+        candidate_scores = []
+        for name, g_cpu in self.cpu_grads.items():
+            p = self.name_to_param[name]
+            if not p.is_contiguous():
+                raise ValueError(
+                    f"streaming top-K expects contiguous parameter: {name}"
+                )
+            zeroed = self.already_zero.get(name, set())
+            g_gpu = g_cpu.to(p.device).view(-1).contiguous()
+            flat_w = p.detach().view(-1)
+            top_vals, top_idx = _streaming_topk_for_tensor(
+                g_gpu, flat_w, self.score_fn, self.k, self.chunk_size, zeroed
+            )
+            del g_gpu
+            if top_vals.numel():
+                candidate_scores.append(
+                    (
+                        top_vals.detach().float().cpu(),
+                        top_idx.detach().cpu(),
+                        name,
+                    )
+                )
+        return _merge_per_param_topk(candidate_scores, self.k)
+
+    def close(self):
+        for h in self.handles:
+            h.remove()
+        self.handles.clear()
+        self.cpu_grads.clear()
+
+
 def _apply_zeros(model, new_positions, already_zero_indices):
     n_zeroed = 0
     name_to_param = dict(model.named_parameters())
@@ -540,11 +690,17 @@ def run_experiment(
     score_chunk_size: int = 4_000_000,
     grad_source: str = "loss",
     act_topk: int = 64,
+    device_map: str = "cuda",
+    gradient_checkpointing: bool = False,
+    streaming_topk: bool = False,
 ):
     print(
         f"\n========== {model_name} | score={score} | filter={layer_filter} | "
         f"k_per_iter={k_per_iter} | calib={calib_source} | grad_source={grad_source}"
-        f"{f' | act_topk={act_topk}' if grad_source == 'activations' else ''} ==========",
+        f"{f' | act_topk={act_topk}' if grad_source == 'activations' else ''}"
+        f" | device_map={device_map}"
+        f"{' | gc' if gradient_checkpointing else ''}"
+        f"{' | streaming' if streaming_topk else ''} ==========",
         flush=True,
     )
     t_start = time.time()
@@ -559,9 +715,15 @@ def run_experiment(
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=dtype,
-        device_map="cuda",
+        device_map=device_map,
     )
     model.config.use_cache = False
+    if gradient_checkpointing:
+        # `use_reentrant=False` is the modern path and works with custom
+        # forward hooks (the activation-grad source uses them).
+        model.gradient_checkpointing_enable(
+            gradient_checkpointing_kwargs={"use_reentrant": False}
+        )
 
     sel_filter, eligible_names = _layer_filter(model, layer_filter)
     if not eligible_names:
@@ -569,7 +731,12 @@ def run_experiment(
     for name, p in model.named_parameters():
         p.requires_grad_(name in eligible_names)
 
-    device = next(model.parameters()).device
+    # With device_map="auto" the input embedding may live on a non-cuda:0
+    # device. Inputs have to be on the same device as the embedding layer.
+    embed = model.get_input_embeddings()
+    device = (
+        embed.weight.device if embed is not None else next(model.parameters()).device
+    )
     if calib_source == "codeparrot":
         input_ids, attn = _build_calib_inputs(
             tokenizer, device, n_calib_seqs, calib_seq_len
@@ -628,6 +795,16 @@ def run_experiment(
 
     for it in range(1, n_iterations + 1):
         model.train()
+        streamer = None
+        if streaming_topk:
+            streamer = StreamingGradTopK(
+                model,
+                eligible_names,
+                sel_score,
+                k_per_iter,
+                score_chunk_size,
+                already_zero_indices,
+            )
         if grad_source == "loss":
             loss = _accumulate_grads(model, input_ids, attn, micro_bs)
         elif grad_source == "activations":
@@ -636,14 +813,18 @@ def run_experiment(
             )
         else:
             raise ValueError(f"unknown grad_source: {grad_source}")
-        new_positions, thresh = _select_topk_zero_mask(
-            model,
-            sel_filter,
-            sel_score,
-            k_per_iter,
-            already_zero_indices,
-            score_chunk_size,
-        )
+        if streamer is not None:
+            new_positions, thresh = streamer.select()
+            streamer.close()
+        else:
+            new_positions, thresh = _select_topk_zero_mask(
+                model,
+                sel_filter,
+                sel_score,
+                k_per_iter,
+                already_zero_indices,
+                score_chunk_size,
+            )
         n_new = _apply_zeros(model, new_positions, already_zero_indices)
         n_zeroed_total += n_new
         # zero out gradients to free memory
@@ -709,6 +890,9 @@ def run_experiment(
                     "score_chunk_size": score_chunk_size,
                     "grad_source": grad_source,
                     "act_topk": act_topk if grad_source == "activations" else None,
+                    "device_map": device_map,
+                    "gradient_checkpointing": gradient_checkpointing,
+                    "streaming_topk": streaming_topk,
                     "results": [asdict(r) for r in results],
                 },
                 f,
@@ -800,6 +984,39 @@ def main():
             "into the backprop scalar."
         ),
     )
+    p.add_argument(
+        "--device_map",
+        default="cuda",
+        choices=["cuda", "auto"],
+        help=(
+            "Where to place the model. 'cuda' (default) requires the whole "
+            "model + gradient buffer to fit on one GPU. 'auto' uses HF "
+            "Accelerate to spread blocks across all visible GPUs (pipeline "
+            "parallel) — required for models that don't fit on one card."
+        ),
+    )
+    p.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help=(
+            "Recompute activations during backward instead of storing them. "
+            "Saves ~half of activation memory at ~33%% extra compute. Off by "
+            "default — turn on for models where activations are the bottleneck."
+        ),
+    )
+    p.add_argument(
+        "--streaming_topk",
+        action="store_true",
+        help=(
+            "Score gradients as they accumulate (per-parameter), via "
+            "register_post_accumulate_grad_hook, and stream them to CPU. "
+            "Peak GPU gradient memory drops from full eligible-pool to the "
+            "largest single tensor. Off by default — turn on for models "
+            "whose gradient buffer is the bottleneck. Selection is "
+            "mathematically equivalent to non-streaming but floating-point "
+            "tie-breaks may differ."
+        ),
+    )
     args = p.parse_args()
 
     pattern = args.calib_pattern
@@ -826,6 +1043,9 @@ def main():
         score_chunk_size=args.score_chunk_size,
         grad_source=args.grad_source,
         act_topk=args.act_topk,
+        device_map=args.device_map,
+        gradient_checkpointing=args.gradient_checkpointing,
+        streaming_topk=args.streaming_topk,
         # dtype=torch.float32,
     )
 
