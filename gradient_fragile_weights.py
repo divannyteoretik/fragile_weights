@@ -242,6 +242,13 @@ def _score_fn(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
         # mirror of neg_grad_x_w: pick weights whose removal most DECREASES
         # loss (i.e. weights the model would benefit from losing).
         return lambda g, w: g * w
+    if name == "neg_grad":
+        # signed gradient alone (no weight). Tests whether the Taylor
+        # `−g·w` benefits from the `w` factor or whether sign-of-g is enough.
+        return lambda g, w: -g
+    if name == "pos_grad":
+        # mirror diagnostic.
+        return lambda g, w: g
     raise ValueError(f"unknown score: {name}")
 
 
@@ -726,6 +733,8 @@ def main():
             "neg_abs_grad_x_w",
             "neg_grad_x_w",
             "pos_grad_x_w",
+            "neg_grad",
+            "pos_grad",
         ],
     )
     p.add_argument(

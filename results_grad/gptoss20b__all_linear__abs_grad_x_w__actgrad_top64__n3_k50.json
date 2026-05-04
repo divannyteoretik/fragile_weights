@@ -1,0 +1,47 @@
+{
+  "model": "openai/gpt-oss-20b",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all_linear",
+  "n_iterations": 3,
+  "k_per_iter": 50,
+  "n_calib_seqs": 2,
+  "calib_seq_len": 256,
+  "eval_n_samples": 8,
+  "eval_max_len": 256,
+  "eval_batch_size": 1,
+  "micro_bs": 1,
+  "dtype": "torch.bfloat16",
+  "calib_source": "codeparrot",
+  "calib_pattern": null,
+  "seed": 0,
+  "deterministic": true,
+  "score_chunk_size": 4000000,
+  "grad_source": "activations",
+  "act_topk": 64,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 9.95464439553495,
+      "elapsed_s": 36.523393869400024
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 15.189254473142835,
+      "elapsed_s": 40.40600109100342
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 14.377813287758457,
+      "elapsed_s": 44.1976261138916
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 15.114979538511603,
+      "elapsed_s": 47.878577709198
+    }
+  ]
+}

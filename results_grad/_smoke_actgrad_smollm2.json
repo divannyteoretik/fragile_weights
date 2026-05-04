@@ -1,0 +1,35 @@
+{
+  "model": "HuggingFaceTB/SmolLM2-135M",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all_linear",
+  "n_iterations": 2,
+  "k_per_iter": 50,
+  "n_calib_seqs": 4,
+  "calib_seq_len": 256,
+  "eval_n_samples": 8,
+  "eval_max_len": 256,
+  "eval_batch_size": 2,
+  "micro_bs": 2,
+  "dtype": "torch.bfloat16",
+  "calib_source": "codeparrot",
+  "calib_pattern": null,
+  "seed": 0,
+  "deterministic": true,
+  "score_chunk_size": 4000000,
+  "grad_source": "activations",
+  "act_topk": 32,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 4.711470182590742,
+      "elapsed_s": 9.41106367111206
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 14679474.511839531,
+      "elapsed_s": 10.164575576782227
+    }
+  ]
+}

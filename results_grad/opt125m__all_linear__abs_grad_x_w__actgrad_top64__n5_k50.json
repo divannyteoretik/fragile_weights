@@ -1,0 +1,59 @@
+{
+  "model": "facebook/opt-125m",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all_linear",
+  "n_iterations": 5,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "eval_max_len": 512,
+  "eval_batch_size": 2,
+  "micro_bs": 2,
+  "dtype": "torch.bfloat16",
+  "calib_source": "codeparrot",
+  "calib_pattern": null,
+  "seed": 0,
+  "deterministic": true,
+  "score_chunk_size": 4000000,
+  "grad_source": "activations",
+  "act_topk": 64,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 15.00370262699656,
+      "elapsed_s": 7.204298496246338
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 15.156666178262391,
+      "elapsed_s": 8.163599967956543
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 15.477096417026477,
+      "elapsed_s": 8.96173357963562
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 15.864531627307832,
+      "elapsed_s": 9.764017105102539
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 200,
+      "ppl": 22.525958543493637,
+      "elapsed_s": 10.5608549118042
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 250,
+      "ppl": 55.55836156902565,
+      "elapsed_s": 11.354185342788696
+    }
+  ]
+}

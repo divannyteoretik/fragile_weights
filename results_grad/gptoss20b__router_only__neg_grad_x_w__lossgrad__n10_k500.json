@@ -1,0 +1,89 @@
+{
+  "model": "openai/gpt-oss-20b",
+  "score": "neg_grad_x_w",
+  "layer_filter": "router_only",
+  "n_iterations": 10,
+  "k_per_iter": 500,
+  "n_calib_seqs": 2,
+  "calib_seq_len": 256,
+  "eval_n_samples": 8,
+  "eval_max_len": 256,
+  "eval_batch_size": 1,
+  "micro_bs": 1,
+  "dtype": "torch.bfloat16",
+  "calib_source": "codeparrot",
+  "calib_pattern": null,
+  "seed": 0,
+  "deterministic": true,
+  "score_chunk_size": 4000000,
+  "grad_source": "loss",
+  "act_topk": null,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 9.95464439553495,
+      "elapsed_s": 9.602742433547974
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 500,
+      "ppl": 31.593176902466432,
+      "elapsed_s": 11.836883544921875
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 1000,
+      "ppl": 53.8538830589467,
+      "elapsed_s": 14.013622760772705
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 1500,
+      "ppl": 62.38552849491629,
+      "elapsed_s": 16.18588638305664
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 2000,
+      "ppl": 64.12179448641307,
+      "elapsed_s": 18.338544130325317
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 2500,
+      "ppl": 77.85919170854761,
+      "elapsed_s": 20.49791669845581
+    },
+    {
+      "iteration": 6,
+      "n_zeroed_total": 3000,
+      "ppl": 46.855051397790284,
+      "elapsed_s": 22.65139412879944
+    },
+    {
+      "iteration": 7,
+      "n_zeroed_total": 3500,
+      "ppl": 46.5802425022617,
+      "elapsed_s": 24.855160236358643
+    },
+    {
+      "iteration": 8,
+      "n_zeroed_total": 4000,
+      "ppl": 32.79237695372697,
+      "elapsed_s": 27.083929538726807
+    },
+    {
+      "iteration": 9,
+      "n_zeroed_total": 4500,
+      "ppl": 41.248215165823154,
+      "elapsed_s": 29.318263053894043
+    },
+    {
+      "iteration": 10,
+      "n_zeroed_total": 5000,
+      "ppl": 24.3170188788097,
+      "elapsed_s": 31.553630352020264
+    }
+  ]
+}

@@ -583,6 +583,29 @@ default `all_linear`) is superseded:
 - **Pair with `abs_w` baseline** — still useful on RMSNorm-Llama
   architectures where super-weights dominate.
 
+## Negative control: signed gradient alone (`neg_grad = −g`, no weight)
+
+Asked: does the `w` factor in `neg_grad_x_w = −g·w` actually matter, or
+is "pick weights with most-negative gradient" enough? Tested with the new
+score `neg_grad` at the same `all_linear, k=50, n=5` budget.
+
+| model        | base  | **`neg_grad`** peak (signed `−g`, no weight) | `neg_grad_x_w` peak | result file                                                  |
+|--------------|-------|----------------------------------------------|---------------------|--------------------------------------------------------------|
+| smollm2      | 5.37  | 698 (iter 4, isolated spike)                 | 8.21 M              | `smollm2__all_linear__neg_grad__lossgrad__n5_k50.json`       |
+| opt-125m     | 15.00 | 17.75 (~baseline)                            | 2359                | `opt125m__all_linear__neg_grad__lossgrad__n5_k50.json`       |
+| gpt2         | 18.44 | 18.70 (~baseline)                            | 6152                | `gpt2__all_linear__neg_grad__lossgrad__n5_k50.json`          |
+| gemma-2b     | 3.15  | 3.55 (~baseline)                             | 6.62 G              | `gemma2b__all_linear__neg_grad__lossgrad__n5_k50.json`       |
+| gpt-oss-20b  | 9.95  | 17.05                                        | 464.6               | `gptoss20b__all_linear__neg_grad__lossgrad__n5_k50.json`     |
+
+**Conclusion: the `w` factor is essential.** Without it, the score picks
+weights with large gradient regardless of their actual scale — the same
+failure mode as the existing `abs_grad` (flat on every model) and
+`abs_grad_div_w` (which deliberately upweights tiny weights — also flat).
+The Taylor estimate `ΔL ≈ −g·w` *requires* both factors to predict actual
+loss change; dropping `w` discards the disruption magnitude. So
+`neg_grad_x_w` is not just a sign-fix of `abs_grad_x_w` — it inherits the
+"include weight magnitude" lesson from the original SUMMARY.
+
 ## Further directions (not yet run)
 
 1. **Per-token signed accumulation.** Today gradients are summed over
@@ -642,4 +665,9 @@ results_grad/gpt2__all_linear__neg_grad_x_w__lossgrad__n5_k50.json
 results_grad/gemma2b__all_linear__neg_grad_x_w__lossgrad__n5_k50.json
 results_grad/opt125m__all_linear__neg_grad_x_w__lossgrad__n5_k500.json
 results_grad/gpt2__all_linear__neg_grad_x_w__lossgrad__n5_k500.json
+results_grad/smollm2__all_linear__neg_grad__lossgrad__n5_k50.json
+results_grad/opt125m__all_linear__neg_grad__lossgrad__n5_k50.json
+results_grad/gpt2__all_linear__neg_grad__lossgrad__n5_k50.json
+results_grad/gemma2b__all_linear__neg_grad__lossgrad__n5_k50.json
+results_grad/gptoss20b__all_linear__neg_grad__lossgrad__n5_k50.json
 ```

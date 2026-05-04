@@ -1,0 +1,59 @@
+{
+  "model": "gpt2",
+  "score": "abs_grad_x_w",
+  "layer_filter": "all_linear",
+  "n_iterations": 5,
+  "k_per_iter": 50,
+  "n_calib_seqs": 8,
+  "calib_seq_len": 512,
+  "eval_n_samples": 25,
+  "eval_max_len": 512,
+  "eval_batch_size": 2,
+  "micro_bs": 2,
+  "dtype": "torch.bfloat16",
+  "calib_source": "codeparrot",
+  "calib_pattern": null,
+  "seed": 0,
+  "deterministic": true,
+  "score_chunk_size": 4000000,
+  "grad_source": "activations",
+  "act_topk": 64,
+  "results": [
+    {
+      "iteration": 0,
+      "n_zeroed_total": 0,
+      "ppl": 18.436557714694974,
+      "elapsed_s": 7.327073574066162
+    },
+    {
+      "iteration": 1,
+      "n_zeroed_total": 50,
+      "ppl": 18.65406102916919,
+      "elapsed_s": 8.258599042892456
+    },
+    {
+      "iteration": 2,
+      "n_zeroed_total": 100,
+      "ppl": 36.308204810262865,
+      "elapsed_s": 9.055837392807007
+    },
+    {
+      "iteration": 3,
+      "n_zeroed_total": 150,
+      "ppl": 54.684751886733146,
+      "elapsed_s": 9.870761394500732
+    },
+    {
+      "iteration": 4,
+      "n_zeroed_total": 200,
+      "ppl": 339.4759558580732,
+      "elapsed_s": 10.677530765533447
+    },
+    {
+      "iteration": 5,
+      "n_zeroed_total": 250,
+      "ppl": 434.146228329486,
+      "elapsed_s": 11.487676858901978
+    }
+  ]
+}
