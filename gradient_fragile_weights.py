@@ -157,6 +157,8 @@ def _filter_accepts_roles(filter_name: str, roles: set[str]) -> bool:
         return "mlp_down" in roles
     if filter_name == "attn_only":
         return "attn" in roles
+    if filter_name == "router_only":
+        return "router" in roles
     raise ValueError(f"unknown filter: {filter_name}")
 
 
@@ -232,6 +234,14 @@ def _score_fn(name: str) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
     if name == "neg_abs_grad_x_w":
         # inverse saliency: pick the LEAST salient weights (sanity check)
         return lambda g, w: -(g * w).abs()
+    if name == "neg_grad_x_w":
+        # signed Taylor: ΔL on zeroing W ≈ -g·w. Pick weights with the
+        # largest predicted loss INCREASE on removal (g·w most negative).
+        return lambda g, w: -(g * w)
+    if name == "pos_grad_x_w":
+        # mirror of neg_grad_x_w: pick weights whose removal most DECREASES
+        # loss (i.e. weights the model would benefit from losing).
+        return lambda g, w: g * w
     raise ValueError(f"unknown score: {name}")
 
 
@@ -326,6 +336,79 @@ def _accumulate_grads(model, input_ids, attn, micro_bs: int):
     return total_loss_value / max(total_tokens, 1)
 
 
+def _find_transformer_blocks(model: nn.Module) -> list[nn.Module]:
+    """Locate the residual-stream block list. Mirrors massive_weights.ModelWrapper."""
+    if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
+        return list(model.transformer.h)  # gpt2-style
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        return list(model.model.layers)  # llama / gemma / smollm / phi3
+    if (
+        hasattr(model, "model")
+        and hasattr(model.model, "decoder")
+        and hasattr(model.model.decoder, "layers")
+    ):
+        return list(model.model.decoder.layers)  # opt
+    raise ValueError(
+        "could not locate transformer blocks for activation hooking; "
+        "extend _find_transformer_blocks for this architecture"
+    )
+
+
+def _accumulate_grads_from_activations(
+    model, input_ids, attn, micro_bs: int, act_topk: int
+):
+    """Backprop from the top-K largest squared residual-stream activations.
+
+    `p.grad` ends up holding ∂(Σ top-K a²)/∂W instead of ∂L/∂W. The existing
+    score functions then become first-order Taylor estimates of how the
+    massive activations change when a weight is zeroed:
+        abs_grad_x_w  →  |∂A*/∂W · W|
+    """
+    model.zero_grad(set_to_none=True)
+    blocks = _find_transformer_blocks(model)
+    n = input_ids.shape[0]
+    total_score = 0.0
+    n_micro = 0
+
+    for s in range(0, n, micro_bs):
+        e = min(s + micro_bs, n)
+        ids = input_ids[s:e]
+        m = attn[s:e]
+
+        captured: list[torch.Tensor] = []
+
+        def _hook(_mod, _inp, out, _captured=captured):
+            # block forward returns (hidden_states, ...) on most architectures
+            h = out[0] if isinstance(out, tuple) else out
+            _captured.append(h)
+
+        handles = [b.register_forward_hook(_hook) for b in blocks]
+        try:
+            _ = model(input_ids=ids, attention_mask=m).logits
+        finally:
+            for h in handles:
+                h.remove()
+
+        if not captured:
+            raise RuntimeError("activation hooks captured nothing")
+
+        # Flatten every captured residual-stream tensor and pick the global
+        # top-K |a|² across all blocks/positions/channels. topk's gradient
+        # flows only through the selected entries — which is exactly the set
+        # of "largest activations" we want to attribute.
+        flat_squared = torch.cat([h.float().pow(2).flatten() for h in captured])
+        kk = min(act_topk, flat_squared.numel())
+        top_vals, _ = torch.topk(flat_squared, kk)
+        scalar = top_vals.sum()
+        scalar.backward()
+
+        total_score += float(scalar.detach())
+        n_micro += 1
+        del captured, flat_squared, top_vals, scalar
+
+    return total_score / max(n_micro, 1)
+
+
 def _select_topk_zero_mask(
     model: nn.Module,
     layer_filter: Callable[[str, nn.Parameter], bool],
@@ -343,7 +426,9 @@ def _select_topk_zero_mask(
         if p.grad is None:
             continue
         if not p.is_contiguous() or not p.grad.is_contiguous():
-            raise ValueError(f"chunked scoring expects contiguous parameter/grad: {name}")
+            raise ValueError(
+                f"chunked scoring expects contiguous parameter/grad: {name}"
+            )
 
         flat_grad = p.grad.detach().view(-1)
         flat_weight = p.detach().view(-1)
@@ -358,7 +443,9 @@ def _select_topk_zero_mask(
 
             if zeroed:
                 zeroed_in_chunk = [
-                    idx - chunk_start for idx in zeroed if chunk_start <= idx < chunk_end
+                    idx - chunk_start
+                    for idx in zeroed
+                    if chunk_start <= idx < chunk_end
                 ]
                 if zeroed_in_chunk:
                     scores[
@@ -414,7 +501,9 @@ def _apply_zeros(model, new_positions, already_zero_indices):
         for name, idxs in new_positions.items():
             p = name_to_param[name]
             if not p.is_contiguous():
-                raise ValueError(f"chunked zeroing expects contiguous parameter: {name}")
+                raise ValueError(
+                    f"chunked zeroing expects contiguous parameter: {name}"
+                )
             flat = p.view(-1)
             index_tensor = torch.tensor(idxs, device=p.device, dtype=torch.long)
             flat[index_tensor] = 0
@@ -442,10 +531,13 @@ def run_experiment(
     seed: int = 0,
     deterministic: bool = True,
     score_chunk_size: int = 4_000_000,
+    grad_source: str = "loss",
+    act_topk: int = 64,
 ):
     print(
         f"\n========== {model_name} | score={score} | filter={layer_filter} | "
-        f"k_per_iter={k_per_iter} | calib={calib_source} ==========",
+        f"k_per_iter={k_per_iter} | calib={calib_source} | grad_source={grad_source}"
+        f"{f' | act_topk={act_topk}' if grad_source == 'activations' else ''} ==========",
         flush=True,
     )
     t_start = time.time()
@@ -529,7 +621,14 @@ def run_experiment(
 
     for it in range(1, n_iterations + 1):
         model.train()
-        loss = _accumulate_grads(model, input_ids, attn, micro_bs)
+        if grad_source == "loss":
+            loss = _accumulate_grads(model, input_ids, attn, micro_bs)
+        elif grad_source == "activations":
+            loss = _accumulate_grads_from_activations(
+                model, input_ids, attn, micro_bs, act_topk
+            )
+        else:
+            raise ValueError(f"unknown grad_source: {grad_source}")
         new_positions, thresh = _select_topk_zero_mask(
             model,
             sel_filter,
@@ -601,6 +700,8 @@ def run_experiment(
                     "seed": seed,
                     "deterministic": deterministic,
                     "score_chunk_size": score_chunk_size,
+                    "grad_source": grad_source,
+                    "act_topk": act_topk if grad_source == "activations" else None,
                     "results": [asdict(r) for r in results],
                 },
                 f,
@@ -623,12 +724,14 @@ def main():
             "abs_w",
             "abs_grad_sq_x_w",
             "neg_abs_grad_x_w",
+            "neg_grad_x_w",
+            "pos_grad_x_w",
         ],
     )
     p.add_argument(
         "--filter",
         default="all_linear",
-        choices=["all", "all_linear", "mlp_down", "attn_only"],
+        choices=["all", "all_linear", "mlp_down", "attn_only", "router_only"],
     )
     p.add_argument("--n_iterations", type=int, default=10)
     p.add_argument("--k_per_iter", type=int, default=1000)
@@ -665,6 +768,29 @@ def main():
         action="store_true",
         help="Skip seed/cudnn/cublas determinism setup (faster, but noisy across runs).",
     )
+    p.add_argument(
+        "--grad_source",
+        default="loss",
+        choices=["loss", "activations"],
+        help=(
+            "Scalar to backprop from when computing p.grad. "
+            "'loss' = LM cross-entropy (default). "
+            "'activations' = Σ top-K residual-stream a² across all blocks; "
+            "with --score abs_grad_x_w this becomes |∂A*/∂W · W|, the "
+            "first-order Taylor estimate of how the massive activations "
+            "change when W is zeroed."
+        ),
+    )
+    p.add_argument(
+        "--act_topk",
+        type=int,
+        default=64,
+        help=(
+            "Used iff --grad_source=activations. Number of largest |a|² "
+            "entries (across all hooked blocks/positions/channels) to sum "
+            "into the backprop scalar."
+        ),
+    )
     args = p.parse_args()
 
     pattern = args.calib_pattern
@@ -689,6 +815,8 @@ def main():
         seed=args.seed,
         deterministic=not args.no_deterministic,
         score_chunk_size=args.score_chunk_size,
+        grad_source=args.grad_source,
+        act_topk=args.act_topk,
         # dtype=torch.float32,
     )
 
