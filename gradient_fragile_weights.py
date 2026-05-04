@@ -331,27 +331,54 @@ def _select_topk_zero_mask(
     layer_filter: Callable[[str, nn.Parameter], bool],
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     k: int,
-    already_zero_masks: dict[str, torch.Tensor],
+    already_zero_indices: dict[str, set[int]],
+    score_chunk_size: int,
 ):
-    # Two-pass top-k across all selected parameters (avoid concatenating into a
-    # giant tensor when models get large).
-    # Pass 1: find a global threshold via per-param top-k merging.
-    candidate_scores = []  # (score_value_tensor[k_local], name)
+    # Two-pass top-k across all selected parameters. Score each tensor in
+    # bounded chunks so large models never materialize a full score tensor.
+    candidate_scores = []  # (score_value_tensor[k_local], flat_idx_tensor[k_local], name)
     for name, p in model.named_parameters():
         if not layer_filter(name, p):
             continue
         if p.grad is None:
             continue
-        s = score_fn(p.grad.detach(), p.detach())
-        if name in already_zero_masks:
-            s = s.masked_fill(already_zero_masks[name], -float("inf"))
-        # never reselect already-zero positions (weight is exactly 0): those
-        # would have score 0 for grad*w and abs_grad_div_w would explode
-        # (handled via mask below)
-        flat = s.flatten()
-        kk = min(k, flat.numel())
-        top_vals, top_idx = torch.topk(flat, kk)
-        candidate_scores.append((top_vals.cpu(), top_idx.cpu(), name, p.shape))
+        if not p.is_contiguous() or not p.grad.is_contiguous():
+            raise ValueError(f"chunked scoring expects contiguous parameter/grad: {name}")
+
+        flat_grad = p.grad.detach().view(-1)
+        flat_weight = p.detach().view(-1)
+        zeroed = already_zero_indices.get(name, set())
+
+        for chunk_start in range(0, flat_weight.numel(), score_chunk_size):
+            chunk_end = min(chunk_start + score_chunk_size, flat_weight.numel())
+            scores = score_fn(
+                flat_grad[chunk_start:chunk_end],
+                flat_weight[chunk_start:chunk_end],
+            )
+
+            if zeroed:
+                zeroed_in_chunk = [
+                    idx - chunk_start for idx in zeroed if chunk_start <= idx < chunk_end
+                ]
+                if zeroed_in_chunk:
+                    scores[
+                        torch.tensor(
+                            zeroed_in_chunk, device=scores.device, dtype=torch.long
+                        )
+                    ] = -float("inf")
+
+            kk = min(k, scores.numel())
+            top_vals, top_idx = torch.topk(scores, kk)
+            finite = torch.isfinite(top_vals)
+            if not finite.any():
+                continue
+            candidate_scores.append(
+                (
+                    top_vals[finite].detach().float().cpu(),
+                    (top_idx[finite] + chunk_start).detach().cpu(),
+                    name,
+                )
+            )
 
     if not candidate_scores:
         return {}, float("nan")
@@ -364,41 +391,35 @@ def _select_topk_zero_mask(
     glob_top_vals, glob_top_idx = torch.topk(all_vals, kk)
     threshold = glob_top_vals[-1].item()
 
-    # Build per-parameter masks of newly selected positions.
-    new_zero_positions: dict[str, list[tuple[int, ...]]] = {}
+    # Build per-parameter flat indices of newly selected positions.
+    new_zero_positions: dict[str, list[int]] = {}
     offsets = [0]
     for cs in candidate_scores:
         offsets.append(offsets[-1] + cs[0].numel())
 
     selected = set(glob_top_idx.tolist())
-    for ci, (top_vals, top_idx, name, shape) in enumerate(candidate_scores):
+    for ci, (top_vals, top_idx, name) in enumerate(candidate_scores):
         start = offsets[ci]
-        for li, gi in enumerate(top_idx.tolist()):
+        for li, flat_idx in enumerate(top_idx.tolist()):
             if (start + li) in selected:
-                # unravel gi over `shape`
-                idx = []
-                rem = gi
-                for s_dim in reversed(shape):
-                    idx.append(rem % s_dim)
-                    rem = rem // s_dim
-                idx.reverse()
-                new_zero_positions.setdefault(name, []).append(tuple(idx))
+                new_zero_positions.setdefault(name, []).append(flat_idx)
 
     return new_zero_positions, threshold
 
 
-def _apply_zeros(model, new_positions, already_zero_masks):
+def _apply_zeros(model, new_positions, already_zero_indices):
     n_zeroed = 0
     name_to_param = dict(model.named_parameters())
     with torch.no_grad():
         for name, idxs in new_positions.items():
             p = name_to_param[name]
-            if name not in already_zero_masks:
-                already_zero_masks[name] = torch.zeros_like(p, dtype=torch.bool)
-            for idx in idxs:
-                p[idx] = 0
-                already_zero_masks[name][idx] = True
-                n_zeroed += 1
+            if not p.is_contiguous():
+                raise ValueError(f"chunked zeroing expects contiguous parameter: {name}")
+            flat = p.view(-1)
+            index_tensor = torch.tensor(idxs, device=p.device, dtype=torch.long)
+            flat[index_tensor] = 0
+            already_zero_indices.setdefault(name, set()).update(idxs)
+            n_zeroed += len(idxs)
     return n_zeroed
 
 
@@ -420,6 +441,7 @@ def run_experiment(
     calib_pattern: str | None = None,
     seed: int = 0,
     deterministic: bool = True,
+    score_chunk_size: int = 4_000_000,
 ):
     print(
         f"\n========== {model_name} | score={score} | filter={layer_filter} | "
@@ -468,7 +490,7 @@ def run_experiment(
         raise ValueError(f"unknown calib_source: {calib_source}")
 
     sel_score = _score_fn(score)
-    already_zero_masks: dict[str, torch.Tensor] = {}
+    already_zero_indices: dict[str, set[int]] = {}
 
     # baseline ppl
     model.eval()
@@ -509,9 +531,14 @@ def run_experiment(
         model.train()
         loss = _accumulate_grads(model, input_ids, attn, micro_bs)
         new_positions, thresh = _select_topk_zero_mask(
-            model, sel_filter, sel_score, k_per_iter, already_zero_masks
+            model,
+            sel_filter,
+            sel_score,
+            k_per_iter,
+            already_zero_indices,
+            score_chunk_size,
         )
-        n_new = _apply_zeros(model, new_positions, already_zero_masks)
+        n_new = _apply_zeros(model, new_positions, already_zero_indices)
         n_zeroed_total += n_new
         # zero out gradients to free memory
         model.zero_grad(set_to_none=True)
@@ -573,6 +600,7 @@ def run_experiment(
                     else None,
                     "seed": seed,
                     "deterministic": deterministic,
+                    "score_chunk_size": score_chunk_size,
                     "results": [asdict(r) for r in results],
                 },
                 f,
@@ -610,6 +638,12 @@ def main():
     p.add_argument("--eval_max_len", type=int, default=512)
     p.add_argument("--eval_batch_size", type=int, default=2)
     p.add_argument("--micro_bs", type=int, default=2)
+    p.add_argument(
+        "--score_chunk_size",
+        type=int,
+        default=4_000_000,
+        help="Number of parameter elements to score at once during top-k selection.",
+    )
     p.add_argument("--out", default=None)
     p.add_argument(
         "--calib_source",
@@ -654,6 +688,7 @@ def main():
         calib_pattern=pattern,
         seed=args.seed,
         deterministic=not args.no_deterministic,
+        score_chunk_size=args.score_chunk_size,
         # dtype=torch.float32,
     )
 
