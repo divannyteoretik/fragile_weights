@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import itertools
 import json
 import logging
@@ -5,36 +7,45 @@ import os
 import random
 import time
 from collections import defaultdict
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Union, Any
 
 import numpy as np
 import torch
+
+
+# lm-eval related code is mostly copied from https://github.com/EleutherAI/lm-evaluation-harness/blob/95d580638385578c1c07fa554cf16ad7f5b5f460/lm_eval/evaluator.py
+# originally licensed under the MIT License.
+"""
+MIT License
+
+Copyright (c) 2020 EleutherAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+"""
 
 import lm_eval.api.metrics
 import lm_eval.api.registry
 import lm_eval.api.task
 import lm_eval.models
+import lm_eval.models.huggingface
 from lm_eval.caching.cache import delete_cache
 from lm_eval.evaluator_utils import (
-    consolidate_group_results,
-    consolidate_results,
-    get_sample_size,
-    get_subtask_list,
-    get_task_list,
-    prepare_print_tasks,
-    print_writeout,
+    _log_selected_tasks,
     run_task_tests,
 )
+from lm_eval.defaults import DEFAULT_OTHER_SEED, DEFAULT_RANDOM_SEED, LMEVAL_HASHMM
 from lm_eval.loggers import EvaluationTracker
 from lm_eval.loggers.utils import add_env_info, add_tokenizer_info, get_git_commit_hash
-from lm_eval.tasks import TaskManager, get_task_dict
+from lm_eval.tasks import TaskManager
 from lm_eval.utils import (
-    handle_non_serializable,
-    # hash_dict_images,
-    hash_string,
     positional_deprecated,
     setup_logging,
     simple_parse_args_string,
+    set_torch_seed,
     # wrap_text,
 )
 
@@ -45,8 +56,14 @@ from lm_eval import simple_evaluate
 import lm_eval
 
 if TYPE_CHECKING:
+    from lm_eval.api.group import Group
     from lm_eval.api.model import LM
     from lm_eval.api.task import Task
+    from lm_eval.loggers import EvaluationTracker
+    from lm_eval.result_schema import EvalResults
+    from lm_eval.tasks.manager import TaskDict
+
+    _NestedDict = dict[Group, dict[str, Task] | Group] | dict[str, Task]
 
 from util import log
 
@@ -62,53 +79,41 @@ def _adjust_config(
     gen_kwargs=None,
     fewshot_random_seed=None,
 ):
-    adjusted_task_dict = {}
-    for task_name, task_obj in task_dict.items():
-        if isinstance(task_obj, dict):
-            adjusted_task_dict = {
-                **adjusted_task_dict,
-                **{task_name: _adjust_config(task_obj)},
-            }
-
-        else:
-            if task_obj.get_config("output_type") == "generate_until":
-                if gen_kwargs is not None:
-                    task_obj.set_config(
-                        key="generation_kwargs", value=gen_kwargs, update=True
-                    )
-                eval_logger.info(
-                    f"{task_obj.config.task}: Using gen_kwargs: {task_obj.config.generation_kwargs}"
+    for task_name, task_obj in task_dict["tasks"].items():
+        if task_obj.get_config("output_type") == "generate_until":
+            if gen_kwargs is not None:
+                task_obj.set_config(
+                    key="generation_kwargs", value=gen_kwargs, update=True
                 )
+            eval_logger.info(
+                f"{task_obj.config.task}: Using gen_kwargs: {task_obj.config.generation_kwargs}"
+            )
 
-            if predict_only:
+        if predict_only:
+            eval_logger.info(
+                f"Processing {task_name} in output-only mode. Metrics will not be calculated!"
+            )
+            # we have to change the class properties post-hoc. This is pretty hacky.
+            task_obj.override_metric(metric_name="bypass")
+
+        # override tasks' fewshot values to the provided num_fewshot arg value
+        # except if tasks have it set to 0 manually in their configs--then we should never overwrite that
+        if num_fewshot is not None:
+            if (default_num_fewshot := task_obj.get_config("num_fewshot")) == 0:
                 eval_logger.info(
-                    f"Processing {task_name} in output-only mode. Metrics will not be calculated!"
+                    f"num_fewshot has been set to 0 for {task_name} in its config. Manual configuration will be ignored."
                 )
-                # we have to change the class properties post-hoc. This is pretty hacky.
-                task_obj.override_metric(metric_name="bypass")
-
-            # override tasks' fewshot values to the provided num_fewshot arg value
-            # except if tasks have it set to 0 manually in their configs--then we should never overwrite that
-            if num_fewshot is not None:
-                if (default_num_fewshot := task_obj.get_config("num_fewshot")) == 0:
-                    eval_logger.info(
-                        f"num_fewshot has been set to 0 for {task_name} in its config. Manual configuration will be ignored."
-                    )
-                else:
-                    eval_logger.warning(
-                        f"Overwriting default num_fewshot of {task_name} from {default_num_fewshot} to {num_fewshot}"
-                    )
-                    task_obj.set_config(key="num_fewshot", value=num_fewshot)
             else:
-                # if num_fewshot not provided, and the task does not define a default one, default to 0
-                if (default_num_fewshot := task_obj.get_config("num_fewshot")) is None:
-                    task_obj.set_config(key="num_fewshot", value=0)
-            # fewshot_random_seed set for tasks, even with a default num_fewshot (e.g. in the YAML file)
-            task_obj.set_fewshot_seed(seed=fewshot_random_seed)
-
-            adjusted_task_dict[task_name] = task_obj
-
-    return adjusted_task_dict
+                eval_logger.warning(
+                    f"Overwriting default num_fewshot of {task_name} from {default_num_fewshot} to {num_fewshot}"
+                )
+                task_obj.set_config(key="num_fewshot", value=num_fewshot)
+        else:
+            # if num_fewshot not provided, and the task does not define a default one, default to 0
+            if (default_num_fewshot := task_obj.get_config("num_fewshot")) is None:
+                task_obj.set_config(key="num_fewshot", value=0)
+        # fewshot_random_seed set for tasks, even with a default num_fewshot (e.g. in the YAML file)
+        task_obj.set_fewshot_seed(seed=fewshot_random_seed)
 
 
 def adjust_taskdict_config(task_dict):
@@ -117,107 +122,114 @@ def adjust_taskdict_config(task_dict):
 
 @positional_deprecated
 def almost_simple_evaluate(
-    model,
-    model_args: Optional[Union[str, dict]] = None,
-    tasks: Optional[List[Union[str, dict, object]]] = None,
-    num_fewshot: Optional[int] = None,
-    batch_size: Optional[Union[int, str]] = None,
-    max_batch_size: Optional[int] = None,
-    device: Optional[str] = None,
-    use_cache: Optional[str] = None,
+    model: str | LM,
+    model_args: str | dict[str, str | int | float] | None = None,
+    tasks: list[str | dict[str, Any] | Task] | None = None,
+    num_fewshot: int | None = None,
+    batch_size: int | str | None = None,
+    max_batch_size: int | None = None,
+    device: str | None = None,
+    use_cache: str | None = None,
     cache_requests: bool = False,
     rewrite_requests_cache: bool = False,
     delete_requests_cache: bool = False,
-    limit: Optional[Union[int, float]] = None,
-    samples: Optional[dict] = None,
+    limit: int | float | None = None,
+    samples: dict[str, list[int]] | None = None,
     bootstrap_iters: int = 100000,
     check_integrity: bool = False,
     write_out: bool = False,
     log_samples: bool = True,
-    evaluation_tracker: Optional[EvaluationTracker] = None,
-    system_instruction: Optional[str] = None,
-    apply_chat_template: Union[bool, str] = False,
-    fewshot_as_multiturn: bool = False,
-    gen_kwargs: Union[str, dict, None] = None,
-    task_manager: Optional[TaskManager] = None,
-    task_dict: Optional[dict] = None,
+    evaluation_tracker: EvaluationTracker | None = None,
+    system_instruction: str | None = None,
+    apply_chat_template: bool | str = False,
+    fewshot_as_multiturn: bool = True,
+    gen_kwargs: str | dict[str, str | float | int] | None = None,
+    task_manager: TaskManager | None = None,
     verbosity=None,
     predict_only: bool = False,
-    random_seed: int = 0,
-    numpy_random_seed: int = 1234,
-    torch_random_seed: int = 1234,
-    fewshot_random_seed: int = 1234,
+    random_seed: int = DEFAULT_RANDOM_SEED,
+    numpy_random_seed: int = DEFAULT_OTHER_SEED,
+    torch_random_seed: int = DEFAULT_OTHER_SEED,
+    fewshot_random_seed: int = DEFAULT_OTHER_SEED,
     confirm_run_unsafe_code: bool = False,
-    metadata: Optional[dict] = None,
-):
+    metadata: dict[str, Any] | None = None,
+    task_dict: TaskDict | None = None,
+) -> EvalResults | None:
     """Instantiate and evaluate a model on a list of tasks.
 
-    :param model: Union[str, LM]
-        Name of model or LM object, see lm_eval.models.get_model
-    :param model_args: Optional[str, dict]
-        String or dict arguments for each model class, see LM.create_from_arg_string and LM.create_from_arg_object.
-        Ignored if `model` argument is a LM object.
-    :param tasks: list[Union[str, dict, Task]]
-        List of task names or Task objects. Task objects will be taken to have name task.EVAL_HARNESS_NAME if defined and type(task).__name__ otherwise.
-    :param num_fewshot: int
-        Number of examples in few-shot context
-    :param batch_size: int or str, optional
-        Batch size for model
-    :param max_batch_size: int, optional
-        Maximal batch size to try with automatic batch size detection
-    :param device: str, optional
-        PyTorch device (e.g. "cpu" or "cuda:0") for running models
-    :param use_cache: str, optional
-        A path to a sqlite db file for caching model responses. `None` if not caching.
-    :param cache_requests: bool, optional
-        Speed up evaluation by caching the building of dataset requests. `None` if not caching.
-    :param rewrite_requests_cache: bool, optional
-        Rewrites all the request cache if set to `True`. `None` if not desired.
-    :param delete_requests_cache: bool, optional
-        Deletes all the request cache if set to `True`. `None` if not desired.
-    :param limit: int or float, optional
-        Limit the number of examples per task (only use this for testing), If <1, limit is a percentage of the total number of examples.
-    :param samples: dictionary, optional
-        Dictionary indicating which examples should be tested in each task, e.g., {"mmlu_astronomy":[0,3,6],"mmlu_anatomy":[1,4,7,10]}.
-    :param bootstrap_iters:
-        Number of iterations for bootstrap statistics, used when calculating stderrs. set to 0 for no stderr calculations to be performed.
-    :param check_integrity: bool
-        Whether to run the relevant part of the test suite for the tasks
-    :param write_out: bool
-        If True, write out an example document and model input for checking task integrity
-    :param log_samples: bool
-        If True, write out all model outputs and documents for per-sample measurement and post-hoc analysis
-    :param system_instruction: str
-        System instruction to be applied to the prompt
-    :param apply_chat_template: Union[bool, str]
-        Specifies whether to apply a chat template to the prompt.
-        - If set to True, the default chat template is applied.
-        - If set to a string, applies the specified chat template by name.
-        Defaults to False (no chat template applied).
-    :param fewshot_as_multiturn: bool
-        Whether to provide the fewshot examples as a multiturn conversation or a single user turn.
-    :param gen_kwargs: dict or comma-separated string
-        Arguments for model generation
-        Ignored for all tasks with loglikelihood output_type
-    :param verbosity: str
-        Verbosity level for logging
-    :param predict_only: bool
-        If true only model outputs will be generated and returned. Metrics will not be evaluated
-    :param random_seed: int
-        Random seed for python's random module. If set to None, the seed will not be set.
-    :param numpy_random_seed: int
-        Random seed for numpy. If set to None, the seed will not be set.
-    :param torch_random_seed: int
-        Random seed for torch. If set to None, the seed will not be set.
-    :param fewshot_random_seed: int
-        Random seed for fewshot sampler random generator. If set to None, the seed of generator will be set to None.
-    :param metadata: dict
-        Additional metadata to be added to the task manager. Will get passed to the download function of the task.
-    return
-        Dictionary of results
+    Args:
+        model (str | LM): Name of model or LM object. See
+            lm_eval.models.__init__.py for available aliases.
+        model_args: String or dict arguments for each model class, e.g.,
+            "pretrained=EleutherAI/pythia-1.3B,revision=main" or {"pretrained": "EleutherAI/pythia-1.3B"}.
+            Ignored if ``model`` argument is a LM object.
+        tasks (list[str | dict | Task]): List of task names or Task objects.
+            Task objects will be taken to have name task.EVAL_HARNESS_NAME if defined
+            and type(task).__name__ otherwise.
+        num_fewshot (int): Number of examples in few-shot context.
+        batch_size (int | str | None): Batch size for model.
+        max_batch_size (int | None): Maximal batch size to try with automatic
+            batch size detection.
+        device (str | None): PyTorch device (e.g. "cpu" or "cuda:0") for running
+            models.
+        use_cache (str | None): A path to a sqlite db file for caching model
+            responses. `None` if not caching.
+        cache_requests (bool): Speed up evaluation by caching the building of
+            dataset requests (inputs). `None` if not caching.
+        rewrite_requests_cache (bool): Rewrites all the request cache if set to
+            `True`. `None` if not desired.
+        delete_requests_cache (bool): Deletes all the request cache if set to
+            `True`. `None` if not desired.
+        limit (int | float | None): Limit the number of examples per task (only
+            use this for testing). If <1, limit is a percentage of the total
+            number of examples.
+        samples (dict | None): Dictionary indicating which examples should be
+            tested in each task, e.g.,
+            {"mmlu_astronomy": [0, 3, 6], "mmlu_anatomy": [1, 4, 7, 10]}.
+            Incompatible with `limit`.
+        bootstrap_iters (int): Number of iterations for bootstrap statistics, used
+            when calculating stderrs. Set to 0 for no stderr calculations to be
+            performed.
+        check_integrity (bool): Whether to run the relevant part of the test suite
+            for the tasks.
+        write_out (bool): If True, write out an example document and model input
+            for checking task integrity.
+        log_samples (bool): If True, write out all model outputs and documents for
+            per-sample measurement and post-hoc analysis.
+        evaluation_tracker (EvaluationTracker | None): Tracker for logging
+            experiment configuration and results.
+        system_instruction (str | None): System instruction to be applied to the
+            prompt.
+        apply_chat_template (bool | str): Specifies whether to apply a chat
+            template to the prompt. If set to True, the default chat template is
+            applied. If set to a string, applies the specified chat template by
+            name. Defaults to False (no chat template applied).
+        fewshot_as_multiturn (bool): Whether to provide the fewshot examples as a
+            multiturn conversation or a single user turn.
+        gen_kwargs (dict | str | None): Arguments for model generation. Ignored
+            for all tasks with loglikelihood output_type.
+        task_manager (TaskManager | None): Task manager instance to use.
+        verbosity (str | None): Verbosity level for logging.
+        predict_only (bool): If True, only model outputs will be generated and
+            returned. Metrics will not be evaluated.
+        random_seed (int): Random seed for python's random module. If set to None,
+            the seed will not be set.
+        numpy_random_seed (int): Random seed for numpy. If set to None, the seed
+            will not be set.
+        torch_random_seed (int): Random seed for torch. If set to None, the seed
+            will not be set.
+        fewshot_random_seed (int): Random seed for fewshot sampler random generator.
+            If set to None, the seed of generator will be set to None.
+        confirm_run_unsafe_code (bool): Whether to confirm running tasks marked
+            as unsafe (e.g. code execution tasks).
+        metadata (dict | None): Additional metadata to be added to the task
+            manager. Will get passed to the download function of the task.
+
+    Returns:
+        dict | None: Dictionary of results, or None if not on rank 0.
     """
     if verbosity is not None:
-        setup_logging(verbosity=verbosity)
+        eval_logger.info("Setting verbosity through simple_evaluate is deprecated.")
     start_date = time.time()
 
     if limit is not None and samples is not None:
@@ -240,11 +252,11 @@ def almost_simple_evaluate(
         )
     ) and not apply_chat_template:
         eval_logger.warning(
-            # wrap_text(
-            f"""pretrained={model_args.get("pretrained") if isinstance(model_args, dict) else model_args} appears to be an
+            wrap_text(
+                f"""pretrained={model_args.get("pretrained") if isinstance(model_args, dict) else model_args} appears to be an
                 instruct or chat variant but chat template is not applied.
                 Recommend setting `apply_chat_template` (optionally `fewshot_as_multiturn`).""",
-            # )
+            )
         )
 
     if delete_requests_cache:
@@ -263,7 +275,7 @@ def almost_simple_evaluate(
 
     if torch_random_seed is not None:
         seed_message.append(f"Setting torch manual seed to {torch_random_seed}")
-        torch.manual_seed(torch_random_seed)
+        set_torch_seed(torch_random_seed)
 
     if fewshot_random_seed is not None:
         seed_message.append(f"Setting fewshot manual seed to {fewshot_random_seed}")
@@ -278,7 +290,7 @@ def almost_simple_evaluate(
             "No tasks specified, or no tasks found. Please verify the task names."
         )
 
-    if gen_kwargs is not None:
+    if gen_kwargs:
         if isinstance(gen_kwargs, str):
             gen_kwargs = simple_parse_args_string(gen_kwargs)
         eval_logger.warning(
@@ -308,9 +320,9 @@ def almost_simple_evaluate(
 
         else:
             eval_logger.info(
-                # wrap_text(
-                f"Initializing {model} model, with arguments: {simple_parse_args_string(model_args)}"
-                # )
+                wrap_text(
+                    f"Initializing {model} model, with arguments: {simple_parse_args_string(model_args)}"
+                )
             )
             lm = lm_eval.api.registry.get_model(model).create_from_arg_string(
                 model_args,
@@ -328,44 +340,51 @@ def almost_simple_evaluate(
         eval_logger.info("Using pre-initialized model")
         lm = model
 
+    # Under TP launchers (torchrun) every rank reports lm.rank==0; fall back to
+    # LOCAL_RANK so each process gets its own cache db and only LOCAL_RANK==0
+    # performs final result aggregation / I/O.
+    cache_rank = lm.rank or int(os.environ.get("LOCAL_RANK", "0"))
     if use_cache is not None:
-        eval_logger.info(f"Using cache at {use_cache + '_rank' + str(lm.rank) + '.db'}")
+        eval_logger.info(
+            f"Using cache at {use_cache + '_rank' + str(cache_rank) + '.db'}"
+        )
         lm = lm_eval.api.model.CachingLM(
             lm,
             use_cache
             # each rank receives a different cache db.
             # necessary to avoid multiple writes to cache at once
             + "_rank"
-            + str(lm.rank)
+            + str(cache_rank)
             + ".db",
         )
 
-    if task_dict is None:
-        if task_manager is None:
-            metadata = (
-                simple_parse_args_string(model_args)
-                if isinstance(model_args, str)
-                else model_args
-                if isinstance(model_args, dict)
-                else {}
-            ) | (metadata or {})
-            task_manager = TaskManager(metadata=metadata)
+    if task_manager is None:
+        metadata = (
+            simple_parse_args_string(model_args)
+            if isinstance(model_args, str)
+            else model_args
+            if isinstance(model_args, dict)
+            else {}
+        ) | (metadata or {})
+        task_manager = TaskManager(metadata=metadata)
 
-        task_dict = get_task_dict(
-            tasks,
-            task_manager,
-        )
-        task_dict = _adjust_config(task_dict, predict_only)
+    # Load tasks - returns {"tasks":.., "groups":..}
+    if task_dict is None:
+        loaded = task_manager.load(tasks)
+        _adjust_config(loaded)
     else:
-        pass
+        loaded = task_dict
+
+    # Log selected tasks with hierarchy
+    _log_selected_tasks(loaded["tasks"], loaded["groups"], task_manager)
 
     if check_integrity:
         run_task_tests(task_list=tasks)
 
     if evaluation_tracker is not None:
         evaluation_tracker.general_config_tracker.log_experiment_args(
-            model_source=model,
-            model_args=model_args,
+            model_source=model if isinstance(model, str) else "CUSTOM",
+            model_args=model_args or "",
             system_instruction=system_instruction,
             chat_template=lm.chat_template(apply_chat_template)
             if apply_chat_template
@@ -375,7 +394,7 @@ def almost_simple_evaluate(
 
     results = evaluate(
         lm=lm,
-        task_dict=task_dict,
+        task_dict=loaded,
         limit=limit,
         samples=samples,
         cache_requests=cache_requests,
@@ -392,7 +411,10 @@ def almost_simple_evaluate(
     if verbosity is not None:
         setup_logging(verbosity=verbosity)
 
-    if lm.rank == 0:
+    # `lm.rank == 0` covers DP / single-process; `LOCAL_RANK == 0` covers TP
+    # (torchrun), where every rank reports rank==0 but only one process should
+    # build/return results so callers don't duplicate file writes.
+    if lm.rank == 0 and int(os.environ.get("LOCAL_RANK", "0")) == 0:
         if isinstance(model, str):
             model_name = model
         elif hasattr(model, "config") and hasattr(model.config, "_name_or_path"):
@@ -406,14 +428,14 @@ def almost_simple_evaluate(
             "model_args": model_args,
         }
         # add more detailed model info if available
-        if isinstance(lm, lm_eval.models.huggingface.HFLM):
-            results["config"].update(lm.get_model_info())
+        if hasattr(lm, "get_model_info"):
+            results["config"].update(lm.get_model_info())  # type: ignore
         # add info about execution
         results["config"].update(
             {
                 "batch_size": batch_size,
                 "batch_sizes": (
-                    list(lm.batch_sizes.values()) if hasattr(lm, "batch_sizes") else []
+                    list(lm.batch_sizes.values()) if hasattr(lm, "batch_sizes") else []  # type: ignore
                 ),
                 "device": device,
                 "use_cache": use_cache,
@@ -457,12 +479,13 @@ def eval_tasks_cached(
         print(f"TaskManager created in {end - start} seconds")
     if TASK_DICT_CACHE is None:
         start = time.time()
-        TASK_DICT_CACHE = get_task_dict(tasks, TASK_MGR_CACHE)
+        # get_task_dict() is deprecated in lm_eval 0.4.12 (PR #3549)
+        TASK_DICT_CACHE = TASK_MGR_CACHE.load(tasks)
         end = time.time()
         # takes ~30 seconds on my machine
         print(f"TaskDict created in {end - start} seconds")
         start = time.time()
-        TASK_DICT_CACHE = _adjust_config(TASK_DICT_CACHE)
+        _adjust_config(TASK_DICT_CACHE)
         end = time.time()
         print(f"TaskDict adjusted in {end - start} seconds")
 
