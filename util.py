@@ -36,6 +36,30 @@ def load_experiment_data(fname):
     return experiment_data
 
 
+def pack_array(arr: np.ndarray) -> dict:
+    arr = np.ascontiguousarray(arr)
+    return {"shape": list(arr.shape), "dtype": arr.dtype.str, "data": arr.tobytes()}
+
+def pack_tensor(t: torch.Tensor) -> dict:
+    return pack_array(t.detach().cpu().contiguous().numpy())
+
+def unpack_array(
+    rec: dict,
+    *,
+    as_dtype: np.dtype | str | None = None,
+) -> np.ndarray:
+    """Load array from a pack_array/pack_tensor record.
+    If as_dtype is None, return the stored dtype (bit-exact round-trip).
+    If set (e.g. np.float32), decode with the stored dtype, then cast — avoids
+    doing arithmetic in bf16/fp16 where reductions can overflow or lose precision.
+    """
+    storage_dt = np.dtype(rec["dtype"])
+    arr = np.frombuffer(rec["data"], dtype=storage_dt).reshape(rec["shape"]).copy()
+    if as_dtype is not None:
+        arr = arr.astype(np.dtype(as_dtype))
+    return arr
+
+
 def convert_to_serializable(obj, chunk_size=1000):
     if isinstance(obj, (enum.Enum, enum.Flag)):
         # int value is not interpretable, but we can easily restore the original value
@@ -43,37 +67,13 @@ def convert_to_serializable(obj, chunk_size=1000):
         res = obj.value  # TODO: add str() somewhere?
         return res
     elif isinstance(obj, torch.Tensor):
-        if obj.is_cuda:
-            obj = obj.cpu()
-        return obj.item() if obj.numel() == 1 else obj.tolist()
+        return pack_tensor(obj)
     elif isinstance(obj, np.ndarray):
-        return obj.item() if obj.size == 1 else obj.tolist()
-    # process lists and dicts in chunks
-    # TODO: check that we really need to process them in chunks.
-    # I added it because I thought that list comprehension would be too memory-intensive
-    elif isinstance(obj, (list, tuple)):
-        result = []
-        for i in range(0, len(obj), chunk_size):
-            chunk = obj[i : i + chunk_size]
-            for x in chunk:
-                result.append(convert_to_serializable(x))
-            del chunk
-        return result
+        return pack_array(obj)
+    elif isinstance(obj, (list, tuple, set)):
+        return [convert_to_serializable(x) for x in obj]
     elif isinstance(obj, dict):
-        result = {}
-        items = list(obj.items())
-        for i in range(0, len(items), chunk_size):
-            chunk = items[i : i + chunk_size]
-            for k, v in chunk:
-                k = convert_to_serializable(k)
-                result[k] = convert_to_serializable(v)
-            del chunk
-        return result
-    elif isinstance(obj, set):
-        result = []
-        for x in obj:
-            result.append(convert_to_serializable(x))
-        return result
+        return {convert_to_serializable(k): convert_to_serializable(v) for k, v in obj.items()}
     elif dataclasses.is_dataclass(obj):
         # to_dict() comsumes **a lot** of memory (it takes it all), so we process it manually
         result = {}
@@ -95,6 +95,8 @@ def convert_to_serializable(obj, chunk_size=1000):
         return str(obj)
     elif callable(obj):
         return obj.__name__
+    elif isinstance(obj, bytes):
+        return obj
     else:
         raise TypeError(f"Unsupported type: {type(obj)}")
 

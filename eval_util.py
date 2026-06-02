@@ -724,6 +724,7 @@ def eval_ppl_and_acc(
             model, tokenizer, limit=n_samples, **task
         )
 
+    log.info(f"============= ppl_results: {ppl_results}")
     mean_ppl = sum(ppl_results.values()) / len(ppl_results)
     log.info(f"============= mean_ppl: {mean_ppl}")
 
