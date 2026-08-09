@@ -1,0 +1,127 @@
+import pytest
+import torch.nn as nn
+from transformers import AutoModelForCausalLM, GPT2Config, LlamaConfig, OPTConfig
+from transformers.pytorch_utils import Conv1D
+
+from fragile_weights.grad_based.parameter_filters import (
+    FILTERS,
+    ConvNetParameterAttributes,
+    ModuleRole,
+    ParameterInfo,
+    ParamFilter,
+    PhysicalRole,
+    TransformerParameterAttributes,
+    get_module_role,
+    get_parameter_infos,
+)
+
+
+class TiedLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(11, 4)
+        self.proj = nn.Linear(4, 4, bias=False)
+        self.lm_head = nn.Linear(4, 11, bias=False)
+        self.lm_head.weight = self.embed.weight
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+
+def test_head_role_uses_name_or_output_module_identity():
+    head = nn.Linear(4, 11, bias=False)
+    assert get_module_role(head, "decoder.lm_head") is ModuleRole.HEAD
+    assert get_module_role(head, "output", head) is ModuleRole.HEAD
+
+
+def test_linear_role_includes_torch_linear_and_gpt2_conv1d():
+    assert get_module_role(nn.Linear(4, 4), "proj") is ModuleRole.LINEAR
+    assert get_module_role(Conv1D(4, 4), "c_proj") is ModuleRole.LINEAR
+
+
+def test_conv_parameter_info_contains_convnet_attributes():
+    model = nn.Sequential(nn.Conv2d(4, 8, kernel_size=1, groups=1, bias=False))
+    info = get_parameter_infos(model)["0.weight"]
+
+    assert info.physical_role is PhysicalRole.CONV
+    assert isinstance(info.attributes, ConvNetParameterAttributes)
+    assert info.attributes.is_pointwise
+    assert not info.attributes.is_depthwise
+    assert ParameterInfo.from_serializable(info.to_serializable()) == info
+
+
+def test_tied_linear_filter_returns_the_canonical_parameter_name():
+    model = TiedLM()
+    canonical = dict(model.named_parameters())
+    head_filter = ParamFilter(
+        "head", roles=[PhysicalRole.LINEAR], param_regex=r"lm_head"
+    )
+
+    assert model.embed.weight is model.lm_head.weight
+    assert "embed.weight" in canonical
+    assert "lm_head.weight" not in canonical
+    assert head_filter.resolve(model) == ("embed.weight",)
+
+    info = get_parameter_infos(model)["embed.weight"]
+    assert info.physical_role is PhysicalRole.EMBEDDING
+    assert info.shape == (11, 4)
+    assert info.numel == 44
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        GPT2Config(
+            n_layer=2,
+            n_head=2,
+            n_embd=16,
+            n_positions=32,
+            vocab_size=64,
+        ),
+        LlamaConfig(
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            hidden_size=16,
+            intermediate_size=32,
+            vocab_size=64,
+        ),
+        OPTConfig(
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            hidden_size=16,
+            ffn_dim=32,
+            max_position_embeddings=32,
+            vocab_size=64,
+        ),
+    ],
+    ids=["gpt2", "llama", "opt"],
+)
+def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
+    model = AutoModelForCausalLM.from_config(config)
+
+    all_parameters = set(FILTERS["all"].resolve(model))
+
+    n_total_elements = sum(p.numel() for p in model.parameters())
+    n_filter_all_elements = 0
+    for parameter_name in FILTERS["all"].resolve(model):
+        parameter = dict(model.named_parameters())[parameter_name]
+        n_filter_all_elements += parameter.numel()
+    assert n_filter_all_elements == n_total_elements
+
+    block_parameters = set(FILTERS["transformer_block"].resolve(model))
+
+    assert block_parameters <= all_parameters
+
+    parameter_infos = get_parameter_infos(model)
+    block_info = parameter_infos[next(iter(block_parameters))]
+    assert isinstance(block_info.attributes, TransformerParameterAttributes)
+    assert block_info.attributes.in_transformer_block
+    assert ParameterInfo.from_serializable(block_info.to_serializable()) == block_info
+
+    selected_fraction = len(block_parameters) / len(all_parameters)
+    assert 0.5 < selected_fraction < 1.0, (
+        f"{type(model).__name__}: transformer-block filter selected "
+        f"{len(block_parameters)}/{len(all_parameters)} parameter tensors "
+        f"({selected_fraction:.1%})"
+    )

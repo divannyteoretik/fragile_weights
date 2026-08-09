@@ -1,7 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
-name = "outlier_reduction"
+name = "fragile_weights"
 version = "0.1.0"
-description = "Add your description here"
+description = "Experiments on fragility of neural nets and outliers"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,7 +20,7 @@ dependencies = [
     "numpy>=2.2.6",
     "torch>=2.7.0",
     "torchmetrics>=1.7.4",
-    "transformers>=4.55.0",
+    "transformers==5.10.0", # TODO: set to >= 5.10.0? 5.14.0 hangs on mac systems
     "triton>=3.4.0; sys_platform =='linux'",
 ]
 
@@ -25,6 +29,7 @@ notebook = [
     "jupyter>=1.1.1",
     "seaborn>=0.13.2",
     "matplotlib>=3.10.3",
+    "pandas>=2.2.0",
     "tqdm>=4.67.1",
     "duckdb>=1.3.2",
 ]
@@ -32,3 +37,15 @@ notebook = [
 [tool.uv.sources]
 #transformers = { git = "https://github.com/huggingface/transformers" }
 #torch = { git = "https://github.com/pytorch/pytorch" , branch="release/2.8"}
+
+[tool.ruff.lint]
+# Automatically enable the isort (I) rule group alongside defaults
+select = ["E", "F", "I"]
+
+[dependency-groups]
+dev = [
+    "ty>=0.0.69",
+    "ruff>=0.16.0",
+    "ipython>=8.39.0",
+    "pytest>=9.1.1",
+]

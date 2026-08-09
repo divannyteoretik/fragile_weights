@@ -1,0 +1,333 @@
+"""
+There are two main purposes for this file:
+1. Select parameters for weight removal
+2. Extract parameter info (in_transformer_block, block_index, etc.) for the further
+   analysis
+
+Shared, architecture-neutral parameter classification and filtering.
+
+A filter first selects from the universe of supported floating-point
+parameters. With ``inverse=True`` its result is complemented relative to that
+same universe, never relative to every object in ``state_dict``.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from typing import Any, Literal, TypeAlias
+
+import torch
+import torch.nn as nn
+from transformers import pytorch_utils
+
+LINEAR_LIKE = (nn.Linear, pytorch_utils.Conv1D)
+CONV_LIKE = (
+    nn.Conv1d,
+    nn.Conv2d,
+    nn.Conv3d,
+    nn.ConvTranspose1d,
+    nn.ConvTranspose2d,
+    nn.ConvTranspose3d,
+)
+ConvModule: TypeAlias = (
+    nn.Conv1d
+    | nn.Conv2d
+    | nn.Conv3d
+    | nn.ConvTranspose1d
+    | nn.ConvTranspose2d
+    | nn.ConvTranspose3d
+)
+
+TRANSFORMER_BLOCK_RE = re.compile(r"(?:^|\.)(?:layers|h)\.(?P<block_index>\d+)(?:\.|$)")
+LM_HEAD_RE = re.compile(r"(?:^|\.)lm_head(?:\.|$)")
+
+
+def is_in_transformer_block(module_name: str) -> bool:
+    return bool(TRANSFORMER_BLOCK_RE.search(module_name))
+
+
+class ModuleRole(Enum):
+    """Semantic/physical labels used for activation-producing modules."""
+
+    NORM = "norm"
+    EMBEDDING = "embedding"
+    HEAD = "head"
+    ROUTER = "router"
+    EXPERTS = "experts"
+    CONV = "conv"
+    LINEAR = "linear"
+    OTHER = "other"
+
+
+class PhysicalRole(str, Enum):
+    """The physical operation that owns a parameter."""
+
+    NORM = "norm"
+    EMBEDDING = "embedding"
+    CONV = "conv"
+    LINEAR = "linear"
+    OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class TransformerParameterAttributes:
+    in_transformer_block: bool
+    block_index: int | None = None
+    is_router: bool = False
+    is_expert: bool = False
+    kind: Literal["transformer"] = field(default="transformer", init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ConvNetParameterAttributes:
+    in_channels: int
+    out_channels: int
+    kernel_size: tuple[int, ...]
+    stride: tuple[int, ...]
+    groups: int
+    is_depthwise: bool
+    is_pointwise: bool
+    kind: Literal["convnet"] = field(default="convnet", init=False)
+
+
+ParameterAttributes: TypeAlias = (
+    TransformerParameterAttributes | ConvNetParameterAttributes
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterInfo:
+    parameter_name: str
+    module_name: str
+    shape: tuple[int, ...]
+    physical_role: PhysicalRole
+    attributes: ParameterAttributes | None = None
+
+    @property
+    def numel(self) -> int:
+        return math.prod(self.shape)
+
+    def to_serializable(self) -> dict[str, Any]:
+        value = asdict(self)
+        value["shape"] = list(self.shape)
+        value["physical_role"] = self.physical_role.value
+        return value
+
+    @classmethod
+    def from_serializable(cls, value: dict[str, Any]) -> "ParameterInfo":
+        attributes_value = value.get("attributes")
+        attributes: ParameterAttributes | None = None
+        if attributes_value is not None:
+            attributes_value = dict(attributes_value)
+            kind = attributes_value.pop("kind")
+            if kind == "transformer":
+                attributes = TransformerParameterAttributes(**attributes_value)
+            elif kind == "convnet":
+                attributes_value["kernel_size"] = tuple(attributes_value["kernel_size"])
+                attributes_value["stride"] = tuple(attributes_value["stride"])
+                attributes = ConvNetParameterAttributes(**attributes_value)
+            else:
+                raise ValueError(f"unknown parameter attribute kind: {kind!r}")
+
+        return cls(
+            parameter_name=value["parameter_name"],
+            module_name=value["module_name"],
+            shape=tuple(value["shape"]),
+            physical_role=PhysicalRole(value["physical_role"]),
+            attributes=attributes,
+        )
+
+
+def _is_router_module(module: nn.Module) -> bool:
+    return type(module).__name__.lower().endswith("router")
+
+
+def _is_experts_module(module: nn.Module) -> bool:
+    return type(module).__name__.lower().endswith("experts")
+
+
+def _is_norm_module(module: nn.Module) -> bool:
+    # Transformers has many architecture-local RMSNorm classes. Their stable
+    # common API is their class name.
+    class_name = type(module).__name__.lower()
+    return isinstance(module, nn.LayerNorm) or class_name.endswith(
+        ("layernorm", "rmsnorm")
+    )
+
+
+def _is_bias_leaf(leaf: str) -> bool:
+    """Recognize ordinary and fused-container bias parameter names."""
+    return leaf == "bias" or leaf.endswith("_bias")
+
+
+def get_module_role(
+    module: nn.Module,
+    module_name: str = "",
+    output_embeddings: nn.Module | None = None,
+) -> ModuleRole:
+    if _is_norm_module(module):
+        return ModuleRole.NORM
+    if module is output_embeddings or LM_HEAD_RE.search(module_name):
+        return ModuleRole.HEAD
+    if isinstance(module, nn.Embedding):
+        return ModuleRole.EMBEDDING
+    if _is_router_module(module):
+        return ModuleRole.ROUTER
+    if _is_experts_module(module):
+        return ModuleRole.EXPERTS
+    if isinstance(module, CONV_LIKE):
+        return ModuleRole.CONV
+    if isinstance(module, LINEAR_LIKE):
+        return ModuleRole.LINEAR
+    return ModuleRole.OTHER
+
+
+def get_parameter_physical_role(
+    module: nn.Module,
+    parameter: torch.Tensor,
+    parameter_leaf: str = "",
+) -> PhysicalRole:
+    if _is_norm_module(module):
+        return PhysicalRole.NORM
+    if isinstance(module, nn.Embedding):
+        return PhysicalRole.EMBEDDING
+    if isinstance(module, CONV_LIKE):
+        return PhysicalRole.CONV
+    # Routers and fused expert containers often own raw Parameter tensors and
+    # call functional linear operations instead of containing nn.Linear modules.
+    if isinstance(module, LINEAR_LIKE):
+        return PhysicalRole.LINEAR
+    if _is_router_module(module) and (
+        parameter.ndim >= 2 or _is_bias_leaf(parameter_leaf)
+    ):
+        return PhysicalRole.LINEAR
+    if _is_experts_module(module) and parameter.ndim >= 2:
+        return PhysicalRole.LINEAR
+    return PhysicalRole.OTHER
+
+
+def _convnet_attributes(module: ConvModule) -> ConvNetParameterAttributes:
+    kernel_size = tuple(module.kernel_size)
+    return ConvNetParameterAttributes(
+        in_channels=module.in_channels,
+        out_channels=module.out_channels,
+        kernel_size=kernel_size,
+        stride=tuple(module.stride),
+        groups=module.groups,
+        is_depthwise=(
+            module.groups == module.in_channels
+            and module.out_channels % module.in_channels == 0
+        ),
+        is_pointwise=all(size == 1 for size in kernel_size),
+    )
+
+
+def get_parameter_infos(model: nn.Module) -> dict[str, ParameterInfo]:
+    """Return one metadata record per canonical (deduplicated) parameter."""
+    canonical = dict(model.named_parameters())
+    canonical_by_id = {id(parameter): name for name, parameter in canonical.items()}
+    has_transformer_blocks = any(
+        is_in_transformer_block(name) for name, _ in model.named_modules()
+    )
+    router_parameter_ids = {
+        id(parameter)
+        for _, module in model.named_modules()
+        if _is_router_module(module)
+        for parameter in module.parameters(recurse=True)
+    }
+    expert_parameter_ids = {
+        id(parameter)
+        for _, module in model.named_modules()
+        if _is_experts_module(module)
+        for parameter in module.parameters(recurse=True)
+    }
+    result: dict[str, ParameterInfo] = {}
+
+    for module_name, module in model.named_modules():
+        match = TRANSFORMER_BLOCK_RE.search(module_name)
+        for leaf, parameter in module.named_parameters(recurse=False):
+            canonical_name = canonical_by_id.get(id(parameter))
+            if canonical_name is None or canonical_name in result:
+                continue
+
+            role = get_parameter_physical_role(module, parameter, leaf)
+            attributes: ParameterAttributes | None = None
+            if has_transformer_blocks:
+                attributes = TransformerParameterAttributes(
+                    in_transformer_block=match is not None,
+                    block_index=(int(match.group("block_index")) if match else None),
+                    is_router=id(parameter) in router_parameter_ids,
+                    is_expert=id(parameter) in expert_parameter_ids,
+                )
+            elif isinstance(module, CONV_LIKE):
+                attributes = _convnet_attributes(module)
+
+            result[canonical_name] = ParameterInfo(
+                parameter_name=canonical_name,
+                module_name=module_name,
+                shape=tuple(parameter.shape),
+                physical_role=role,
+                attributes=attributes,
+            )
+
+    return result
+
+
+@dataclass(frozen=True)
+class ParamFilter:
+    name: str
+    param_regex: str | None = None
+    roles: list[PhysicalRole] | None = None
+    block_only: bool = False
+    include_bias: bool = True
+    inverse: bool = False
+
+    def resolve(self, model: nn.Module) -> tuple[str, ...]:
+        canonical = dict(model.named_parameters())
+        canonical_by_id = {id(parameter): name for name, parameter in canonical.items()}
+        base, selected = set(), set()
+        for module_name, module in model.named_modules():
+            in_block = is_in_transformer_block(module_name)
+            for leaf, parameter in module.named_parameters(recurse=False):
+                full_name = f"{module_name}.{leaf}" if module_name else leaf
+                canonical_name = canonical_by_id.get(id(parameter))
+
+                if canonical_name is None or not parameter.is_floating_point():
+                    continue
+                if not self.include_bias and _is_bias_leaf(leaf):
+                    continue
+
+                base.add(canonical_name)
+                if self.block_only and not in_block:
+                    continue
+
+                role = get_parameter_physical_role(module, parameter, leaf)
+                if self.roles and role not in self.roles:
+                    continue
+                if self.param_regex and not re.search(self.param_regex, full_name):
+                    continue
+                selected.add(canonical_name)
+
+        result = (base - selected) if self.inverse else selected
+        return tuple(name for name in canonical if name in result)
+
+
+FILTERS = {
+    "all": ParamFilter("all"),
+    "transformer_block": ParamFilter("transformer_block", block_only=True),
+    "all_linear": ParamFilter("all_linear", roles=[PhysicalRole.LINEAR]),
+    "transformer_block_linear": ParamFilter(
+        "transformer_block_linear",
+        roles=[PhysicalRole.LINEAR],
+        block_only=True,
+    ),
+    "all_norms": ParamFilter("all_norms", roles=[PhysicalRole.NORM]),
+    "transformer_block_norms": ParamFilter(
+        "transformer_block_norms",
+        roles=[PhysicalRole.NORM],
+        block_only=True,
+    ),
+}
