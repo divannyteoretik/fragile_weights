@@ -1,0 +1,38 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ty
+        name: ty
+        entry: ty check
+        language: system
+        files: ^src/fragile_weights/(grad_based|common|config)/
+        types: [python]
+        pass_filenames: false
+        args:
+          - src/fragile_weights/grad_based
+          - src/fragile_weights/common
+          - src/fragile_weights/config
+
+      - id: ruff-check
+        name: ruff check --fix
+        entry: ruff check --fix
+        language: system
+        files: ^src/fragile_weights/(grad_based|common|config)/
+        types: [python]
+        pass_filenames: false
+        args:
+          - src/fragile_weights/grad_based
+          - src/fragile_weights/common
+          - src/fragile_weights/config
+
+      - id: ruff-format
+        name: ruff format
+        entry: ruff format
+        language: system
+        files: ^src/fragile_weights/(grad_based|common|config)/
+        types: [python]
+        pass_filenames: false
+        args:
+          - src/fragile_weights/grad_based
+          - src/fragile_weights/common
+          - src/fragile_weights/config
