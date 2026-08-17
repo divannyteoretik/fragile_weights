@@ -31,7 +31,8 @@ def test_mask_record_uses_parameter_info_and_round_trips(tmp_path):
     assert loaded.mask is None
     assert loaded.compressed_mask is None
     assert np.array_equal(loaded.get_mask(tmp_path), mask)
-    assert loaded.apply(model, directory=tmp_path) == 1
+    removal_info = loaded.apply(model, directory=tmp_path)
+    assert removal_info.rm_info["0.weight"].n_removed == 1
     linear = model.get_submodule("0")
     assert isinstance(linear, nn.Linear)
     assert linear.weight[0, 0] == 0
@@ -150,5 +151,30 @@ def test_randomized_apply_removes_exact_count_from_loaded_artifact(tmp_path):
     artifact.save()
 
     loaded = MaskArtifact.load(tmp_path)
-    assert loaded.randomized_apply(model) == 2
+    removal_info = loaded.randomized_apply(model, seed=123)
+    assert removal_info.rm_info["0.weight"].n_removed == 2
     assert int(model[0].weight.eq(0).sum()) == 3
+
+
+def test_randomized_apply_seed_is_reproducible(tmp_path):
+    source_model = nn.Sequential(nn.Linear(5, 2, bias=False))
+    parameter_info = get_parameter_infos(source_model)["0.weight"]
+    keep_mask = np.ones(parameter_info.shape, dtype=bool)
+    keep_mask.reshape(-1)[:4] = False
+    artifact = MaskArtifact(
+        directory=tmp_path,
+        record_dict={
+            parameter_info.parameter_name: MaskTensorRecord(
+                parameter_info=parameter_info,
+                mask=keep_mask,
+            )
+        },
+    )
+
+    models = [nn.Sequential(nn.Linear(5, 2, bias=False)) for _ in range(2)]
+    for model in models:
+        with torch.no_grad():
+            model[0].weight.fill_(1)
+        artifact.randomized_apply(model, seed=987)
+
+    assert torch.equal(models[0][0].weight, models[1][0].weight)

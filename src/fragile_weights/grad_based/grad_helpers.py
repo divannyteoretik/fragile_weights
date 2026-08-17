@@ -350,8 +350,8 @@ class MaskTensorRecord(BaseModel):
         inverse: bool = False,
         *,
         directory: str | Path | None = None,
-    ) -> int:
-        """Apply the mask and return the number of selected elements."""
+    ) -> ParameterRemovalInfo:
+        """Apply the mask and return removal statistics."""
         mask = torch.from_numpy(np.ascontiguousarray(self.get_mask(directory)))
         with torch.no_grad():
             parameter = model.get_parameter(self.parameter_name)
@@ -365,7 +365,14 @@ class MaskTensorRecord(BaseModel):
             if inverse:
                 drop = ~drop
             parameter.data[drop] = 0
-            return int(drop.sum())
+            return ParameterRemovalInfo(
+                rm_info={
+                    self.parameter_name: SingleParameterRemovalInfo(
+                        parameter_info=self.parameter_info,
+                        n_removed=int(drop.sum()),
+                    )
+                }
+            )
 
     def randomized_apply(
         self,
@@ -374,8 +381,19 @@ class MaskTensorRecord(BaseModel):
         x_factor: float = 1,
         *,
         directory: str | Path | None = None,
-    ) -> int:
-        """Apply random removals matching this mask's removal count."""
+        seed: int | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> ParameterRemovalInfo:
+        """Apply random removals and return removal statistics.
+
+        Pass ``seed`` for a reproducible standalone application. ``rng`` lets a
+        mask artifact share one random stream across all of its tensor records.
+        """
+        if seed is not None and rng is not None:
+            raise ValueError("seed and rng cannot both be provided")
+        if rng is None:
+            rng = np.random.default_rng(seed)
+
         with torch.no_grad():
             parameter = model.get_parameter(self.parameter_name)
             if tuple(parameter.shape) != self.shape:
@@ -401,7 +419,7 @@ class MaskTensorRecord(BaseModel):
                 )
 
             random_keep = np.ones(self.numel, dtype=bool)
-            random_indices = np.random.choice(
+            random_indices = rng.choice(
                 eligible_indices, size=n_to_remove, replace=False
             )
             random_keep[random_indices] = False
@@ -430,21 +448,33 @@ class MaskArtifact(BaseModel):
                 )
         return self
 
-    def apply(self, model: nn.Module, inverse: bool = False) -> int:
-        return sum(
-            record.apply(model, inverse, directory=self.directory)
-            for record in self.record_dict.values()
-        )
+    def apply(self, model: nn.Module, inverse: bool = False) -> ParameterRemovalInfo:
+        """Apply every mask and return per-parameter removal statistics."""
+        removal_info = ParameterRemovalInfo()
+        for record in self.record_dict.values():
+            result = record.apply(model, inverse, directory=self.directory)
+            removal_info.rm_info.update(result.rm_info)
+        return removal_info
 
     def randomized_apply(
-        self, model: nn.Module, inverse: bool = False, x_factor: float = 1
-    ) -> int:
+        self,
+        model: nn.Module,
+        inverse: bool = False,
+        x_factor: float = 1,
+        *,
+        seed: int | None = None,
+    ) -> ParameterRemovalInfo:
+        """Apply randomized masks and return per-parameter removal statistics."""
         if not math.isfinite(x_factor) or x_factor < 0:
             raise ValueError("x_factor must be a finite, non-negative number")
-        return sum(
-            record.randomized_apply(model, inverse, x_factor, directory=self.directory)
-            for record in self.record_dict.values()
-        )
+        rng = np.random.default_rng(seed)
+        removal_info = ParameterRemovalInfo()
+        for record in self.record_dict.values():
+            result = record.randomized_apply(
+                model, inverse, x_factor, directory=self.directory, rng=rng
+            )
+            removal_info.rm_info.update(result.rm_info)
+        return removal_info
 
     def save(self) -> None:
         if self.directory is None:
@@ -544,11 +574,12 @@ def _iter_finite_scores(
     parameter_names: tuple[str, ...],
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     chunk_size: int,
-    excluded: dict[str, set[int]] | None,
 ):
-    """Yield `(name, start, end, scores, valid)` per chunk; `valid` excludes
-    non-finite scores and any `excluded` flat indices. Scores are recomputed on
-    each scan, so nothing but one chunk is ever held in memory."""
+    """Yield `(name, start, end, scores, valid)` per chunk.
+
+    Non-finite scores and zero weights are ineligible. Scores are recomputed on
+    each scan, so nothing but one chunk is ever held in memory.
+    """
     parameters = dict(model.named_parameters())
     for name in parameter_names:
         parameter = parameters[name]
@@ -556,7 +587,6 @@ def _iter_finite_scores(
             continue
         weight = parameter.detach().reshape(-1)
         grad = parameter.grad.detach().reshape(-1)
-        banned = excluded.get(name, set()) if excluded else set()
         numel = parameter.numel()
         for start in range(0, numel, chunk_size):
             end = min(start + chunk_size, numel)
@@ -572,12 +602,6 @@ def _iter_finite_scores(
             # maximum is attained at w==0 such as neg_abs_grad_x_w, avoids a
             # huge tie pile at the top-k threshold).
             valid &= weight[start:end] != 0
-            if banned:
-                local = [i - start for i in banned if start <= i < end]
-                if local:
-                    valid[
-                        torch.tensor(local, device=valid.device, dtype=torch.long)
-                    ] = False
             yield name, start, end, scores, valid
 
 
@@ -588,7 +612,6 @@ def get_global_topk_threshold(
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     k: int,
     chunk_size: int = 4_000_000,
-    excluded: dict[str, set[int]] | None = None,
     n_bins: int = 1 << 16,
     max_rounds: int = 64,
 ) -> float:
@@ -605,9 +628,7 @@ def get_global_topk_threshold(
     """
 
     def scan():
-        return _iter_finite_scores(
-            model, parameter_names, score_fn, chunk_size, excluded
-        )
+        return _iter_finite_scores(model, parameter_names, score_fn, chunk_size)
 
     n_finite = 0
     lo = math.inf
@@ -696,7 +717,6 @@ def make_dense_global_topk_mask_generator(
     k: int,
     select: str = "keep",
     chunk_size: int = 4_000_000,
-    excluded: dict[str, set[int]] | None = None,
     # dir_suffix: str = "",
 ) -> Generator[MaskTensorRecord, None, None]:
     """
@@ -714,12 +734,11 @@ def make_dense_global_topk_mask_generator(
         score_fn=score_fn,
         k=k,
         chunk_size=chunk_size,
-        excluded=excluded,
     )
 
     greater = 0
     for _, _, _, scores, valid in _iter_finite_scores(
-        model, parameter_names, score_fn, chunk_size, excluded
+        model, parameter_names, score_fn, chunk_size
     ):
         s = scores[valid]
         if s.numel():
@@ -739,7 +758,6 @@ def make_dense_global_topk_mask_generator(
         numel = parameter.numel()
         weight = parameter.detach().reshape(-1)
         grad = parameter.grad.detach().reshape(-1)
-        banned = excluded.get(name, set()) if excluded else set()
         # A parameter's boolean mask uses 1 byte/element, less than the parameter.
         selected = np.zeros(numel, dtype=bool)
         for start in range(0, numel, chunk_size):
@@ -749,12 +767,6 @@ def make_dense_global_topk_mask_generator(
             # keep this eligibility rule identical to _iter_finite_scores so the
             # threshold and this selection pass agree on exactly k entries
             valid &= weight[start:end] != 0
-            if banned:
-                local = [i - start for i in banned if start <= i < end]
-                if local:
-                    valid[
-                        torch.tensor(local, device=valid.device, dtype=torch.long)
-                    ] = False
             chosen = valid & (scores > tau)
             if remaining_ties > 0:
                 ties = (valid & (scores == tau)).nonzero(as_tuple=False).flatten()
@@ -825,7 +837,6 @@ def apply_global_topk_masks(
 
     record_dict: dict[str, MaskTensorRecord] = {}
 
-    parameter_infos = get_parameter_infos(model)
     parameter_removal_info = ParameterRemovalInfo()
     for record in mask_generator:
         name = record.parameter_name
@@ -855,11 +866,8 @@ def apply_global_topk_masks(
                 lz4_bytes,
                 mask_bytes / max(lz4_bytes, 1),
             )
-        n_removed = record.apply(model, inverse)
-        parameter_removal_info.rm_info[name] = SingleParameterRemovalInfo(
-            parameter_info=parameter_infos[name],
-            n_removed=n_removed,
-        )
+        result = record.apply(model, inverse)
+        parameter_removal_info.rm_info.update(result.rm_info)
 
     if show_lz4_stats:
         log.info(

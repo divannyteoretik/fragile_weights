@@ -340,7 +340,6 @@ def main() -> None:
                 k=k_dense,
                 select="remove",
                 chunk_size=args.score_chunk_size,
-                excluded=already_removed,
             )
 
             save_dir = None
