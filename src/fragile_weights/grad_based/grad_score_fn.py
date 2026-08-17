@@ -12,7 +12,6 @@ GRAD_SCORE_FN: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] =
     "abs_grad_div_w": lambda g, w: g.abs() / (w.abs() + GRAD_EPS),
     "abs_w": lambda g, w: w.abs(),
     "abs_grad_sq_x_w": lambda g, w: (g * g) * w.abs(),
-    "neg_abs_grad_x_w": lambda g, w: -(g * w).abs(),
     # signed Taylor: ΔL on zeroing W ≈ -g·w. Pick weights with the
     # largest predicted loss INCREASE on removal (g·w most negative).
     "neg_grad_x_w": lambda g, w: -(g * w),

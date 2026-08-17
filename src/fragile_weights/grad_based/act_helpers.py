@@ -1,20 +1,22 @@
 from collections import defaultdict
-from dataclasses import dataclass, field
 from functools import partial
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from fragile_weights.common import util
-from fragile_weights.common.util import log
 from fragile_weights.grad_based.parameter_filters import ModuleRole, get_module_role
 
 # usually we don't see outliers on those layers anyway
-# uncomment it if you want to exclude those layers
+# dropout activations during eval are just repetition of the same values
+# we comment out those layers for now (except for dropout),
+# uncomment them if you want to exclude them
 EXCLUDED_NAME_SUBSTRINGS = [
     # "wte",
     # "wpe",
-    # "dropout",
+    "dropout",
     # "embed",
     # "rotary",
     # "lm_head"
@@ -23,50 +25,116 @@ EXCLUDED_NAME_SUBSTRINGS = [
 DEFAULT_TOKENDIM_MAP = defaultdict(lambda: 1)
 DEFAULT_TOKENDIM_MAP["gemma3_text"] = -2
 
-
-def get_tokendim(model_name, t: torch.Tensor):
-    activations_ndim = t.ndim
-    assert activations_ndim >= 2, "activations_ndim must be >= 2"
-    if activations_ndim == 2:
-        return 0
-    return DEFAULT_TOKENDIM_MAP[model_name]
+DimReductionFn = Callable[[str, str, torch.Tensor], torch.Tensor]
 
 
-@dataclass(frozen=True)
-class ActivationValue:
-    value: torch.Tensor
-    index: int
+def transformer_dim_reduction(
+    model_name: str, module_name: str, activations: torch.Tensor
+) -> torch.Tensor:
+    """Reduce batch/token axes while retaining activation coordinates.
+
+    Transformer activations generally use `[batch, token, feature]`. Four-
+    dimensional q/k activations use `[batch, head, token, feature]` in Gemma
+    3 and `[batch, token, head, feature]` in the other supported families.
+    """
+    if activations.ndim < 2:
+        raise ValueError(
+            f"expected at least 2 dimensions for {module_name}, "
+            f"got shape {tuple(activations.shape)}"
+        )
+    if activations.ndim == 2:
+        reduce_dims = (0,)
+    elif activations.ndim == 3:
+        reduce_dims = (0, 1)
+    elif activations.ndim == 4:
+        token_dim = DEFAULT_TOKENDIM_MAP[model_name] % activations.ndim
+        reduce_dims = (0, token_dim)
+    else:
+        raise ValueError(
+            f"no default activation layout for {module_name} with shape "
+            f"{tuple(activations.shape)}"
+        )
+    return activations.abs().amax(dim=reduce_dims)
+
+
+def batch_reduction_fn(
+    model_name: str, module_name: str, activations: torch.Tensor
+) -> torch.Tensor:
+    return activations.abs().amax(dim=0)
+
+
+class ActivationValue(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    value: float
+    index: tuple[int, ...]
     module_name: str
     role: ModuleRole
 
 
-@dataclass
-class ActivationTopKCollector:
+class ActivationTopKCollector(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     topk_k_to_collect: int
 
-    topk_per_module: dict[str, list[ActivationValue]] = field(default_factory=dict)
+    _model: nn.Module | None = PrivateAttr(default=None)
+    # A function used directly as a PrivateAttr default acts as a descriptor and
+    # is bound to the collector. Use None as the class-level default and assign
+    # the callback to the instance in __init__ instead.
+    _dim_reduction_fn: DimReductionFn | None = PrivateAttr(default=None)
 
-    global_topk_values: list[ActivationValue] = field(default_factory=list)
+    # filled by `set_hooks`, not passed to constructor
+    _norm_params: dict[str, Any] = PrivateAttr(default_factory=dict)
+    _model_name: str = PrivateAttr(default="")
+    _output_embeddings: nn.Module | None = PrivateAttr(default=None)
+    _registered_hooks: list[Any] = PrivateAttr(default_factory=list)
 
-    def set_hooks(self, module: nn.Module) -> None:
-        # use the HF config model_type (e.g. "gemma3_text") rather than the
-        # class name ("Gemma3ForCausalLM") so it matches DEFAULT_TOKENDIM_MAP
-        self.model_name = getattr(
-            getattr(module, "config", None), "model_type", module.__class__.__name__
-        )
+    # the result, filled by collect
+    topk_per_module: dict[str, list[ActivationValue]] = Field(default_factory=dict)
 
-        self.output_embeddings = util.get_module_embeddings(module)
+    def __init__(
+        self,
+        *,
+        model: nn.Module | None = None,
+        dim_reduction_fn: DimReductionFn = batch_reduction_fn,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._model = model
+        self._dim_reduction_fn = dim_reduction_fn
+        if model is not None:
+            self._model_name = getattr(
+                getattr(model, "config", None),
+                "model_type",
+                model.__class__.__name__,
+            )
+            self._output_embeddings = util.get_module_embeddings(model)
 
-        self.registered_hooks = []
-        for name, submodule in module.named_modules():
+    def collect(self, data: Any) -> None:
+        if self._model is None:
+            raise RuntimeError("model is not set")
+        was_training = self._model.training
+        self._model.eval()
+        try:
+            self.set_hooks()
+            with torch.inference_mode():
+                self._model(**data)
+        finally:
+            self.remove_hooks()
+            self._model.train(was_training)
+
+    def set_hooks(self) -> None:
+        if self._model is None:
+            raise RuntimeError("a deserialized collector cannot register hooks")
+        for name, submodule in self._model.named_modules():
             # skip the root module (empty name) and non-leaf containers so we
             # only capture the actual activation-producing layers once
             if name == "" or len(list(submodule.children())) > 0:
                 continue
             handle = submodule.register_forward_hook(partial(self.hook, name))
-            self.registered_hooks.append(handle)
+            self._registered_hooks.append(handle)
 
-        self.norm_params = {}
+        self._norm_params = {}
 
     def hook(self, module_name: str, module: nn.Module, input: tuple, output) -> None:
         if isinstance(output, tuple):
@@ -82,82 +150,47 @@ class ActivationTopKCollector:
         ):
             return
 
-        batch_dim = 0
-        token_dim = get_tokendim(self.model_name, output)
-        log.debug("model_name: %s, token_dim: %d", self.model_name, token_dim)
-        # normalize (handles negative token_dim) and dedupe so the 2-D case,
-        # where batch_dim and token_dim both resolve to 0, doesn't pass a
-        # duplicate dim to amax
-        reduce_dims = tuple({batch_dim % output.ndim, token_dim % output.ndim})
-        module_role = get_module_role(module, module_name, self.output_embeddings)
+        module_role = get_module_role(module, module_name, self._output_embeddings)
         if module_role == ModuleRole.NORM and hasattr(module, "weight"):
-            param = module.weight
-            # log.info("norm module %s has param shape %s", module_name, param.shape)
-            reduce_dims = tuple(range(output.ndim - param.ndim))
-            self.norm_params[module_name] = param
+            self._norm_params[module_name] = module.weight
 
-        # collapse batch and token dims so each hidden channel is counted once;
-        # `index` then refers to the hidden-channel index
-        flat = output.detach().abs().amax(dim=reduce_dims).flatten()
+        dim_reduction_fn = self._dim_reduction_fn
+        if dim_reduction_fn is None:
+            raise RuntimeError("activation dimension reduction function is not set")
+        reduced = dim_reduction_fn(self._model_name, module_name, output.detach())
+        flat = reduced.flatten()
         k = min(self.topk_k_to_collect, flat.numel())
         if k == 0:
             return
         topk_values = torch.topk(flat, k=k)
+        coordinates = torch.unravel_index(topk_values.indices, reduced.shape)
         bucket = self.topk_per_module.setdefault(module_name, [])
-        for value, index in zip(topk_values.values, topk_values.indices):
+        for position, value in enumerate(topk_values.values):
+            index = tuple(int(axis[position].item()) for axis in coordinates)
             bucket.append(
                 ActivationValue(
                     value=value.item(),
-                    index=int(index.item()),
+                    index=index,
                     module_name=module_name,
                     role=module_role,
                 )
             )
 
-        # param1 = output
-        # param2 = param1
-        # out_shape = param1.shape
-        # out_shape_reduced = out_shape[:reduce_dims[0]] + out_shape[reduce_dims[1]+1:]
-        # k = min(self.topk_k_to_collect, torch.prod(torch.tensor(out_shape_reduced)))
-
-        # def score_fn(param1, param2):
-        #     orig_shape = param1.shape
-        #     log.info("orig_shape: %s reduce_dims: %s", orig_shape, reduce_dims)
-        #     vals = torch.abs(param1).amax(dim=reduce_dims)
-        #     vals = vals.reshape(orig_shape)
-        #     return vals
-
-        # topk_val_idx_pairs = chunked_topk(parameter1=param1,
-        #                            parameter2=param2,
-        #                            score_fn=score_fn,
-        #                            k=k, already_removed=set(),
-        #                            )
-        # # log.info("topk_val_idx_pairs: %s", topk_val_idx_pairs)
-        # bucket = self.topk_per_module.setdefault(module_name, [])
-        # for value, index in topk_val_idx_pairs:
-        #     bucket.append(
-        #         ActivationValue(
-        #             value=value,
-        #             index=index,
-        #             module_name=module_name,
-        #         )
-        #     )
-
-    def finalize(self) -> None:
-        all_act_arr = [
-            a for act_list in self.topk_per_module.values() for a in act_list
-        ]
-        all_act_arr.sort(key=lambda x: abs(x.value), reverse=True)
-        self.global_topk_values = all_act_arr[: self.topk_k_to_collect]
-
-        # for act in self.global_topk_values:
-        #     log.info("global topk value: %s", act)
-        #     if act.module_name in self.norm_params:
-        #         param = self.norm_params[module_name]
-        #         param_value = param[act.index]
-        #         if param_value > 1:
-        #             log.info("norm module %s has param value %f for activation with value %f", module_name, param_value, act.value)
-
-        for handle in self.registered_hooks:
+    def remove_hooks(self) -> None:
+        for handle in self._registered_hooks:
             handle.remove()
-        self.registered_hooks = []
+        self._registered_hooks.clear()
+
+    def get_topk_global(self) -> list[ActivationValue]:
+        # A module can run once per activation batch. Keep only the largest
+        # observation for each retained coordinate across those calls.
+        best: dict[tuple[str, tuple[int, ...]], ActivationValue] = {}
+        for act_list in self.topk_per_module.values():
+            for activation in act_list:
+                key = (activation.module_name, activation.index)
+                previous = best.get(key)
+                if previous is None or activation.value > previous.value:
+                    best[key] = activation
+        return sorted(best.values(), key=lambda x: x.value, reverse=True)[
+            : self.topk_k_to_collect
+        ]

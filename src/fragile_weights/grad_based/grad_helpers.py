@@ -1,14 +1,14 @@
-import hashlib
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Generator
+from typing import Callable, Generator
 
-import lz4.frame
 import numpy as np
 import torch
 import torch.nn as nn
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
 from fragile_weights.common import util
 from fragile_weights.common.eval_util import NNInputs
@@ -19,8 +19,18 @@ from fragile_weights.grad_based.parameter_filters import (
 )
 
 
-@dataclass
-class WeightInfo:
+class SingleParameterRemovalInfo(BaseModel):
+    parameter_info: ParameterInfo
+    n_removed: int
+
+
+class ParameterRemovalInfo(BaseModel):
+    rm_info: dict[str, SingleParameterRemovalInfo] = Field(default_factory=dict)
+
+
+class WeightInfo(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     parameter_info: ParameterInfo
     flat_index: int
     score: float
@@ -32,13 +42,19 @@ class WeightInfo:
         return self.parameter_info.parameter_name
 
 
-def _weight_field(item: WeightInfo | dict[str, Any], name: str) -> Any:
-    """Read current typed records and JSON-loaded records."""
-    if isinstance(item, dict):
-        if name == "parameter_name" and "parameter_info" in item:
-            return item["parameter_info"]["parameter_name"]
-        return item[name]
-    return getattr(item, name)
+def get_sparse_param_removal_info(
+    weight_info_arr: list[WeightInfo],
+) -> ParameterRemovalInfo:
+    parameter_removal_info = ParameterRemovalInfo()
+    for weight_info in weight_info_arr:
+        param_name = weight_info.parameter_name
+        if param_name not in parameter_removal_info.rm_info:
+            parameter_removal_info.rm_info[param_name] = SingleParameterRemovalInfo(
+                parameter_info=weight_info.parameter_info,
+                n_removed=0,
+            )
+        parameter_removal_info.rm_info[param_name].n_removed += 1
+    return parameter_removal_info
 
 
 def collect_loss_gradients(
@@ -50,7 +66,7 @@ def collect_loss_gradients(
     micro_bs: int,
     all_grads_on_collection: bool = False,
 ) -> None:
-    """Accumulate gradients in ordinary ``parameter.grad`` tensors."""
+    """Accumulate gradients in ordinary `parameter.grad` tensors."""
     parameters = dict(model.named_parameters())
     previous_requires_grad = {
         name: parameter.requires_grad for name, parameter in parameters.items()
@@ -181,24 +197,24 @@ def select_sparse_global_topk(
 
 def apply_sparse_removals_randomized(
     model: nn.Module,
-    selected: list[WeightInfo | dict[str, Any]],
+    selected: Sequence[WeightInfo],
     already_removed: dict[str, set[int]],
     x_factor: int,
 ) -> dict[str, int]:
-    """Replace each selected removal with ``x_factor`` random flat removals."""
+    """Replace each selected removal with `x_factor` random flat removals."""
     if x_factor < 1:
         raise ValueError("x_factor must be at least 1")
 
     selected_by_parameter: dict[str, set[int]] = {}
     for item in selected:
-        selected_by_parameter.setdefault(
-            _weight_field(item, "parameter_name"), set()
-        ).add(_weight_field(item, "flat_index"))
+        selected_by_parameter.setdefault(item.parameter_name, set()).add(
+            item.flat_index
+        )
 
     counts: dict[str, int] = {}
     with torch.no_grad():
         for item in selected:
-            parameter_name = _weight_field(item, "parameter_name")
+            parameter_name = item.parameter_name
             parameter = model.get_parameter(parameter_name)
             param_numel = parameter.numel()
             removed = already_removed.setdefault(parameter_name, set())
@@ -238,16 +254,14 @@ def apply_sparse_removals_randomized(
 
 def apply_sparse_removals(
     model: nn.Module,
-    selected: list[WeightInfo | dict[str, Any]],
+    selected: Sequence[WeightInfo],
     already_removed: dict[str, set[int]],
 ) -> dict[str, int]:
     parameters = dict(model.named_parameters())
     counts: dict[str, int] = {}
     grouped: dict[str, list[int]] = {}
     for item in selected:
-        grouped.setdefault(_weight_field(item, "parameter_name"), []).append(
-            _weight_field(item, "flat_index")
-        )
+        grouped.setdefault(item.parameter_name, []).append(item.flat_index)
     with torch.no_grad():
         for name, indices in grouped.items():
             parameter = parameters[name]
@@ -262,16 +276,29 @@ def apply_sparse_removals(
     return counts
 
 
-def _safe_file_name(parameter_name: str) -> str:
-    return hashlib.sha256(parameter_name.encode()).hexdigest()[:20] + ".mask"
+class MaskTensorRecord(BaseModel):
+    """Metadata for one mask, optionally with its data cached in memory."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
 
-@dataclass(frozen=True)
-class MaskTensorRecord:
     parameter_info: ParameterInfo
-    # Boolean array with shape == parameter_info.shape.
-    mask: np.ndarray
-    convention: str = "true_is_keep"
+
+    # Boolean keep-mask: True keeps an element and False removes it. These two
+    # runtime representations are excluded from the JSON manifest. Neither is
+    # present on a disk-backed record; both may never be present together.
+    mask: np.ndarray | None = Field(default=None, exclude=True)
+    compressed_mask: bytes | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def check_storage_representation(self) -> "MaskTensorRecord":
+        if self.mask is not None and self.compressed_mask is not None:
+            raise ValueError("mask and compressed_mask cannot both be present")
+        return self
+
+    @computed_field
+    @property
+    def mask_filename(self) -> str:
+        return f"{self.parameter_info.parameter_name}.mask.msgpack.lz4"
 
     @property
     def parameter_name(self) -> str:
@@ -285,27 +312,50 @@ class MaskTensorRecord:
     def numel(self) -> int:
         return self.parameter_info.numel
 
-    def to_serializable(self) -> dict:
-        return {
-            "parameter_info": self.parameter_info.to_serializable(),
-            "mask": util.pack_array(np.ascontiguousarray(self.mask)),
-            "convention": self.convention,
-        }
+    def get_mask(self, directory: str | Path | None = None) -> np.ndarray:
+        if self.mask is not None:
+            return self.mask
+        if self.compressed_mask is not None:
+            return util.unpack_array_compressed(self.compressed_mask)
+        if directory is None:
+            raise ValueError(
+                f"mask {self.parameter_name!r} is not cached; a directory is required"
+            )
+        compressed_mask = (Path(directory) / self.mask_filename).read_bytes()
+        return util.unpack_array_compressed(compressed_mask)
 
-    def save(self, path: str | Path) -> None:
-        util.save_lz4_msgpack_obj(self.to_serializable(), path)
-
-    @classmethod
-    def load(cls, path: str | Path) -> "MaskTensorRecord":
-        obj = util.load_lz4_msgpack_obj(Path(path))
-        return cls(
-            parameter_info=ParameterInfo.from_serializable(obj["parameter_info"]),
-            mask=util.unpack_array(obj["mask"]),
-            convention=obj["convention"],
+    def to_compressed(self, directory: str | Path | None = None) -> "MaskTensorRecord":
+        """Return an equivalent record with its mask cached as compressed bytes."""
+        if self.compressed_mask is not None:
+            return self
+        return MaskTensorRecord(
+            parameter_info=self.parameter_info,
+            compressed_mask=util.pack_array_compressed(self.get_mask(directory)),
         )
 
-    # applies the mask, and returns the number of modified elements
-    def apply(self, model: nn.Module, inverse: bool = False) -> int:
+    def save_mask(self, directory: str | Path) -> None:
+        """Write only the compressed array data; metadata lives in the manifest."""
+        if self.mask is None and self.compressed_mask is None:
+            raise ValueError(f"mask {self.parameter_name!r} is not cached")
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        if self.compressed_mask is not None:
+            compressed_mask = self.compressed_mask
+        else:
+            mask = self.mask
+            assert mask is not None
+            compressed_mask = util.pack_array_compressed(mask)
+        (directory / self.mask_filename).write_bytes(compressed_mask)
+
+    def apply(
+        self,
+        model: nn.Module,
+        inverse: bool = False,
+        *,
+        directory: str | Path | None = None,
+    ) -> int:
+        """Apply the mask and return the number of selected elements."""
+        mask = torch.from_numpy(np.ascontiguousarray(self.get_mask(directory)))
         with torch.no_grad():
             parameter = model.get_parameter(self.parameter_name)
             if tuple(parameter.shape) != self.shape:
@@ -313,59 +363,183 @@ class MaskTensorRecord:
                     f"shape mismatch for {self.parameter_name}: model has "
                     f"{tuple(parameter.shape)}, mask expects {self.shape}"
                 )
-            mask = self.mask
-            if isinstance(mask, np.ndarray):
-                mask = torch.from_numpy(np.ascontiguousarray(mask))
             mask = mask.to(device=parameter.device).reshape(parameter.shape).bool()
-            # convention names which side of the mask is *kept*; zero the other side.
-            drop = ~mask if self.convention == "true_is_keep" else mask
+            drop = ~mask
             if inverse:
                 drop = ~drop
-            # prev_data = parameter.data.clone()
             parameter.data[drop] = 0
-            # assert (parameter.data != prev_data).any()
-            n_modified = int(drop.sum())
-            return n_modified
+            return int(drop.sum())
+
+    def randomized_apply(
+        self,
+        model: nn.Module,
+        inverse: bool = False,
+        x_factor: float = 1,
+        *,
+        directory: str | Path | None = None,
+    ) -> int:
+        """Apply random removals matching this mask's removal count."""
+        with torch.no_grad():
+            parameter = model.get_parameter(self.parameter_name)
+            if tuple(parameter.shape) != self.shape:
+                raise ValueError(
+                    f"shape mismatch for {self.parameter_name}: model has "
+                    f"{tuple(parameter.shape)}, mask expects {self.shape}"
+                )
+            source_keep = self.get_mask(directory).reshape(-1)
+            if source_keep.dtype != np.bool_:
+                raise TypeError(f"mask {self.parameter_name!r} must have boolean dtype")
+            source_drop = ~source_keep
+            if inverse:
+                source_drop = ~source_drop
+            n_to_remove = int(source_drop.sum() * x_factor)
+
+            already_removed = parameter.detach().reshape(-1).eq(0).cpu().numpy()
+            eligible_indices = np.flatnonzero(~already_removed)
+            if n_to_remove > eligible_indices.size:
+                raise ValueError(
+                    f"cannot remove {n_to_remove} weights from "
+                    f"{self.parameter_name}: only {eligible_indices.size} "
+                    "nonzero weights remain"
+                )
+
+            random_keep = np.ones(self.numel, dtype=bool)
+            random_indices = np.random.choice(
+                eligible_indices, size=n_to_remove, replace=False
+            )
+            random_keep[random_indices] = False
+            random_record = MaskTensorRecord(
+                parameter_info=self.parameter_info,
+                mask=random_keep.reshape(self.shape),
+            )
+            return random_record.apply(model)
 
 
-# @dataclass(frozen=True)
-# class MaskArtifact:
-#     directory: Path
+class MaskArtifact(BaseModel):
+    """A manifest of mask metadata plus an optional mask-file directory."""
 
-#     # small models keep records in memory; large models store per-parameter file names
-#     record_dict: dict[str, "MaskTensorRecord | str"]
+    model_config = ConfigDict(frozen=True)
 
-#     def _resolve(self, record: "MaskTensorRecord | str") -> MaskTensorRecord:
-#         if isinstance(record, str):
-#             return MaskTensorRecord.load(self.directory / record)
-#         return record
+    directory: Path | str | None
+    record_dict: dict[str, MaskTensorRecord]
 
-#     def apply(self, model: nn.Module, inverse: bool = False) -> int:
-#         n_modified = 0
-#         for _, record in self.record_dict.items():
-#             record = self._resolve(record)
-#             n_modified += record.apply(model, inverse)
-#         return n_modified
+    @model_validator(mode="after")
+    def check_record_names(self) -> "MaskArtifact":
+        for name, record in self.record_dict.items():
+            if name != record.parameter_name:
+                raise ValueError(
+                    f"record key {name!r} does not match parameter "
+                    f"{record.parameter_name!r}"
+                )
+        return self
 
-#     def save(self) -> None:
-#         self.directory.mkdir(parents=True, exist_ok=True)
-#         record_files: dict[str, str] = {}
-#         for name, record in self.record_dict.items():
-#             if isinstance(record, str):
-#                 record_files[name] = record
-#             else:
-#                 filename = _safe_file_name(name)
-#                 record.save(self.directory / filename)
-#                 record_files[name] = filename
-#         util.save_lz4_msgpack_obj(
-#             {"record_dict": record_files}, self.directory / "manifest"
-#         )
+    def apply(self, model: nn.Module, inverse: bool = False) -> int:
+        return sum(
+            record.apply(model, inverse, directory=self.directory)
+            for record in self.record_dict.values()
+        )
 
-#     @classmethod
-#     def load(cls, directory: str | Path) -> "MaskArtifact":
-#         directory = Path(directory)
-#         manifest = util.load_lz4_msgpack_obj(directory / "manifest")
-#         return cls(directory=directory, record_dict=dict(manifest["record_dict"]))
+    def randomized_apply(
+        self, model: nn.Module, inverse: bool = False, x_factor: float = 1
+    ) -> int:
+        if not math.isfinite(x_factor) or x_factor < 0:
+            raise ValueError("x_factor must be a finite, non-negative number")
+        return sum(
+            record.randomized_apply(model, inverse, x_factor, directory=self.directory)
+            for record in self.record_dict.values()
+        )
+
+    def save(self) -> None:
+        if self.directory is None:
+            raise ValueError("an artifact directory is required to save masks")
+        directory = Path(self.directory)
+        directory.mkdir(parents=True, exist_ok=True)
+
+        for record in self.record_dict.values():
+            mask_path = directory / record.mask_filename
+            if record.mask is not None or record.compressed_mask is not None:
+                record.save_mask(directory)
+            elif not mask_path.is_file():
+                raise FileNotFoundError(f"disk-backed mask does not exist: {mask_path}")
+
+        # Runtime mask fields are excluded; parameter_info and the computed
+        # mask_filename are included automatically.
+        manifest = {
+            "record_dict": {
+                name: record.model_dump(mode="json")
+                for name, record in self.record_dict.items()
+            }
+        }
+        util.write_json(manifest, directory / "manifest")
+
+    @classmethod
+    def from_masktensor_generator(
+        cls,
+        generator: Generator[MaskTensorRecord, None, None],
+        keep_in_memory: bool = False,
+        save_directory: str | Path | None = None,
+        compressed: bool = False,
+    ) -> "MaskArtifact":
+        if compressed and not keep_in_memory:
+            raise ValueError("compressed is only relevant when keep_in_memory is True")
+        if not keep_in_memory and save_directory is None:
+            raise ValueError("save_directory is required when keep_in_memory is False")
+
+        directory = Path(save_directory) if save_directory is not None else None
+        record_dict: dict[str, MaskTensorRecord] = {}
+        for record in generator:
+            if directory is not None and not keep_in_memory:
+                # Persist before advancing the generator to bound memory use.
+                record.save_mask(directory)
+            if keep_in_memory:
+                stored_record = record.to_compressed() if compressed else record
+            else:
+                stored_record = MaskTensorRecord(parameter_info=record.parameter_info)
+            record_dict[record.parameter_name] = stored_record
+
+        artifact = cls(directory=directory, record_dict=record_dict)
+        if directory is not None:
+            artifact.save()
+        return artifact
+
+    @classmethod
+    def load(
+        cls,
+        directory: str | Path,
+        keep_in_memory: bool = False,
+        compressed: bool = False,
+    ) -> "MaskArtifact":
+        if compressed and not keep_in_memory:
+            raise ValueError("compressed is only relevant when keep_in_memory is True")
+
+        directory = Path(directory)
+        manifest = util.load_json(directory / "manifest")
+        records: dict[str, MaskTensorRecord] = {}
+        for name, record_data in manifest["record_dict"].items():
+            record = MaskTensorRecord(
+                parameter_info=ParameterInfo.from_serializable(
+                    record_data["parameter_info"]
+                )
+            )
+            stored_filename = record_data.get("mask_filename")
+            if stored_filename != record.mask_filename:
+                raise ValueError(
+                    f"invalid mask filename for {name!r}: {stored_filename!r}"
+                )
+            records[name] = record
+        if keep_in_memory:
+            records = {
+                name: (
+                    record.to_compressed(directory)
+                    if compressed
+                    else MaskTensorRecord(
+                        parameter_info=record.parameter_info,
+                        mask=record.get_mask(directory),
+                    )
+                )
+                for name, record in records.items()
+            }
+        return cls(directory=directory, record_dict=records)
 
 
 def _iter_finite_scores(
@@ -375,8 +549,8 @@ def _iter_finite_scores(
     chunk_size: int,
     excluded: dict[str, set[int]] | None,
 ):
-    """Yield ``(name, start, end, scores, valid)`` per chunk; ``valid`` excludes
-    non-finite scores and any ``excluded`` flat indices. Scores are recomputed on
+    """Yield `(name, start, end, scores, valid)` per chunk; `valid` excludes
+    non-finite scores and any `excluded` flat indices. Scores are recomputed on
     each scan, so nothing but one chunk is ever held in memory."""
     parameters = dict(model.named_parameters())
     for name in parameter_names:
@@ -425,11 +599,11 @@ def get_global_topk_threshold(
 
     A single parameter fits in memory but the whole model does not, so we never hold
     all scores at once. Each round rescans the (recomputed) scores, bins the values that
-    fall inside the current ``[lo, hi]`` bracket into ``n_bins`` integer counters, and
+    fall inside the current `[lo, hi]` bracket into `n_bins` integer counters, and
     narrows the bracket to the bin (plus one neighbour each side, for edge safety) that
     contains the k-th largest value. A final pass resolves the exact attained value.
 
-    Integer ``bucketize`` + ``bincount`` are used instead of ``torch.histc`` because the
+    Integer `bucketize` + `bincount` are used instead of `torch.histc` because the
     latter returns floats and loses precision once a bin exceeds ~16M entries.
     """
 
@@ -516,6 +690,7 @@ def get_global_topk_threshold(
     raise RuntimeError("threshold bracketing failed: rank falls below the bracket")
 
 
+# produces non-compressed masks ready to be applied
 def make_dense_global_topk_mask_generator(
     model: nn.Module,
     *,
@@ -528,15 +703,13 @@ def make_dense_global_topk_mask_generator(
     # dir_suffix: str = "",
 ) -> Generator[MaskTensorRecord, None, None]:
     """
-    ``select='keep'`` keeps the top-k (zeros everything else on ``apply``); ``select='remove'``
-    zeros the top-k. Equal boundary scores are broken deterministically by parameter order
-    then flat index, so the artifact holds exactly ``k`` selected entries.
+    `select='keep'` keeps the top-k (zeros everything else on `apply`);
+    `select='remove'` zeros the top-k. Equal boundary scores are broken
+    deterministically by parameter order then flat index, so the artifact holds
+    exactly `k` selected entries.
     """
     if select not in ("keep", "remove"):
         raise ValueError("select must be 'keep' or 'remove'")
-    # directory = Path(directory) / dir_suffix
-    # log.info("directory: %s; dir len: %d", directory, len(str(directory)))
-    # directory.mkdir(parents=True, exist_ok=True)
 
     tau = get_global_topk_threshold(
         model,
@@ -560,10 +733,8 @@ def make_dense_global_topk_mask_generator(
 
     parameters = dict(model.named_parameters())
     parameter_infos = get_parameter_infos(model)
-    record_dict: dict[str, str] = {}
     selected_total = 0
-    total_mask_bytes = 0
-    total_lz4_bytes = 0
+
     for name in parameter_names:
         parameter = parameters[name]
         if parameter.grad is None:
@@ -572,7 +743,7 @@ def make_dense_global_topk_mask_generator(
         weight = parameter.detach().reshape(-1)
         grad = parameter.grad.detach().reshape(-1)
         banned = excluded.get(name, set()) if excluded else set()
-        # A single parameter's boolean mask fits in memory (1 byte/elem, < the param itself).
+        # A parameter's boolean mask uses 1 byte/element, less than the parameter.
         selected = np.zeros(numel, dtype=bool)
         for start in range(0, numel, chunk_size):
             end = min(start + chunk_size, numel)
@@ -601,70 +772,111 @@ def make_dense_global_topk_mask_generator(
         record = MaskTensorRecord(
             parameter_info=parameter_infos[name],
             mask=keep.reshape(tuple(parameter.shape)),
-            convention="true_is_keep",
-        )
-        # estimate in-memory cost of caching this mask uncompressed (1 byte/elem
-        # numpy bool) vs lz4-compressed (dense masks are mostly runs of a single
-        # value, so they compress heavily)
-        mask_bytes = int(record.mask.nbytes)
-        lz4_bytes = len(lz4.frame.compress(np.ascontiguousarray(record.mask).tobytes()))
-        total_mask_bytes += mask_bytes
-        total_lz4_bytes += lz4_bytes
-        log.debug(
-            "mask %s: full=%d B lz4=%d B ratio=%.1fx",
-            name,
-            mask_bytes,
-            lz4_bytes,
-            mask_bytes / max(lz4_bytes, 1),
         )
         yield record
-
-    log.info(
-        "mask sizes (all scoped params): full=%.2f MiB lz4=%.2f MiB ratio=%.1fx",
-        total_mask_bytes / 2**20,
-        total_lz4_bytes / 2**20,
-        total_mask_bytes / max(total_lz4_bytes, 1),
-    )
 
     if selected_total != k:
         raise RuntimeError(f"selected {selected_total} entries, expected exactly {k}")
 
 
-# def get_all_global_topk_masks(
-#     model: nn.Module,
-#     *,
-#     parameter_names: tuple[str, ...],
-#     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-#     k: int,
-#     directory: str | Path,
-#     select: str = "keep",
-#     chunk_size: int = 4_000_000,
-#     excluded: dict[str, set[int]] | None = None,
-#     dir_suffix: str = "",
-#     save_to_disk: bool = False,
-# ) -> MaskArtifact:
-#     """Select exactly the global top-``k`` scores
-#     Write a keep-mask ``MaskArtifact`` if ``save_to_disk`` is True.
-#     """
-#     mask_generator = make_global_topk_mask_generator(
-#         model,
-#         parameter_names=parameter_names,
-#         score_fn=score_fn,
-#         k=k,
-#         directory=directory,
-#         select=select,
-#         chunk_size=chunk_size,
-#         excluded=excluded,
-#         dir_suffix=dir_suffix,
-#     )
+# We know how many elements we removed only after mask application
+# (it depends on the `inverse` flag)
+# Thus, we have to compute stats during mask application
+# and return ParameterRemovalInfo with MaskArtifact
+@dataclass
+class GlobalTopKMaskApplicationResult:
+    mask_artifact: MaskArtifact
+    parameter_removal_info: ParameterRemovalInfo
 
-#     record_dict: dict[str, str] = {}
-#     for record in mask_generator:
-#         name = record.parameter_name
-#         filename = _safe_file_name(name)
-#         record.save(directory / filename)
-#         record_dict[name] = filename
 
-#     artifact = MaskArtifact(directory=directory, record_dict=record_dict)
-#     artifact.save()
-#     return artifact
+# there are three options for storing the masks:
+# 1. keep mask in memory as is, usable only for small models
+# 2. compress masks and keep them in memory. Should work for large models
+#    when mask has only a tiny fraction of zero elements
+# 3. compress masks and save them to disk. Should work for large models
+#    with only restriction that a single parameter must fit in memory
+# setting keep_in_memory=False and mask_artifact_save_dir=None (default)
+# is useful for quick experiments where we discard all masks right after
+# appliction, and don't need to store or re-use them later
+# Even though lz4 is fast, it's not free and it might slow down such experiments
+# on large models
+def apply_global_topk_masks(
+    model: nn.Module,
+    mask_generator: Generator[MaskTensorRecord, None, None],
+    *,
+    inverse: bool = False,
+    keep_in_memory: bool = False,
+    mask_artifact_save_dir: str | Path | None,
+    show_lz4_stats: bool = False,
+) -> GlobalTopKMaskApplicationResult:
+    """Apply generated masks and optionally retain them in memory or on disk."""
+
+    if not keep_in_memory and not mask_artifact_save_dir:
+        log.warning(
+            "both keep_in_memory and mask_artifact_save_dir are false; "
+            "the returned artifact contains metadata only"
+        )
+
+    save_dir = mask_artifact_save_dir
+    if save_dir:
+        save_dir = Path(save_dir)
+        log.info("directory: %s; dir len: %d", save_dir, len(str(save_dir)))
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+    total_mask_bytes = 0
+    total_lz4_bytes = 0
+
+    record_dict: dict[str, MaskTensorRecord] = {}
+
+    parameter_infos = get_parameter_infos(model)
+    parameter_removal_info = ParameterRemovalInfo()
+    for record in mask_generator:
+        name = record.parameter_name
+        mask = record.get_mask()
+
+        if save_dir and not keep_in_memory:
+            # Write each mask before advancing the generator so only one
+            # uncompressed parameter mask needs to be resident at a time.
+            record.save_mask(save_dir)
+
+        record_dict[name] = (
+            record
+            if keep_in_memory
+            else MaskTensorRecord(parameter_info=record.parameter_info)
+        )
+
+        if show_lz4_stats:
+            # estimate the cost of the two in-memory representations.
+            mask_bytes = int(mask.nbytes)
+            lz4_bytes = len(util.pack_array_compressed(mask))
+            total_mask_bytes += mask_bytes
+            total_lz4_bytes += lz4_bytes
+            log.debug(
+                "mask %s: full=%d B lz4=%d B ratio=%.1fx",
+                name,
+                mask_bytes,
+                lz4_bytes,
+                mask_bytes / max(lz4_bytes, 1),
+            )
+        n_removed = record.apply(model, inverse)
+        parameter_removal_info.rm_info[name] = SingleParameterRemovalInfo(
+            parameter_info=parameter_infos[name],
+            n_removed=n_removed,
+        )
+
+    if show_lz4_stats:
+        log.info(
+            "mask sizes (all scoped params): full=%.2f MiB lz4=%.2f MiB ratio=%.1fx",
+            total_mask_bytes / 2**20,
+            total_lz4_bytes / 2**20,
+            total_mask_bytes / max(total_lz4_bytes, 1),
+        )
+
+    artifact = MaskArtifact(directory=save_dir, record_dict=record_dict)
+    if save_dir:
+        artifact.save()
+
+    return GlobalTopKMaskApplicationResult(
+        mask_artifact=artifact,
+        parameter_removal_info=parameter_removal_info,
+    )

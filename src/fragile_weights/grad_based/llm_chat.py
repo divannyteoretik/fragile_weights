@@ -38,7 +38,7 @@ def main():
     parser.add_argument(
         "--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16"
     )
-    parser.add_argument("--use-cache", action="store_true")
+    parser.add_argument("--disable-cache", action="store_true")
     parser.add_argument(
         "--seed",
         type=int,
@@ -68,13 +68,14 @@ def main():
     set_seed(args.seed)
 
     with open(args.launch_result_file, "r") as f:
-        launch_result = json.load(f)
-
-    launch_result = FragileWeightsLaunchResult(**launch_result)
+        serialized_launch_result = json.load(f)
+    if not isinstance(serialized_launch_result, dict):
+        raise TypeError("launch result must be a JSON object")
+    launch_result = FragileWeightsLaunchResult.model_validate(serialized_launch_result)
     if launch_result.config.get("dense_mask_fraction", 0) > 0:
         raise ValueError(
             "dense-mask launch results are not supported: their masks are stored "
-            "separately and cannot be reconstructed from selected_weights"
+            "separately and cannot be reconstructed as sparse removals"
         )
 
     model_path = launch_result.config["model"]
@@ -83,10 +84,8 @@ def main():
         model_path,
         dtype=torch_dtype(args.dtype),
         device_map=args.device_map,
-        use_cache=args.use_cache,
     )
     model.eval()
-    model.config.use_cache = args.use_cache
 
     loaded_tokenizer = AutoTokenizer.from_pretrained(model_path)
     if loaded_tokenizer is None:
@@ -110,7 +109,11 @@ def main():
 
     while True:
         cur_iter_info = launch_result.history[current_iteration]
-        ppl = cur_iter_info["evaluation"]["ppl"]
+        ppl = (
+            cur_iter_info.eval_result.get("ppl")
+            if cur_iter_info.eval_result is not None
+            else None
+        )
         n_removed = get_n_removed()
 
         print("=" * 100)
@@ -132,12 +135,12 @@ def main():
                 continue
 
             current_iteration += 1
-            selected_weights = launch_result.history[current_iteration].get(
-                "selected_weights", []
-            )
+            selected_weights = launch_result.history[
+                current_iteration
+            ].sparse_removed_params
             if not selected_weights:
                 raise ValueError(
-                    f"iteration {current_iteration} has no sparse selected weights"
+                    f"iteration {current_iteration} has no sparse removed parameters"
                 )
 
             if args.randomize:
@@ -189,7 +192,7 @@ def main():
                 max_new_tokens=args.max_new_tokens,
                 do_sample=do_sample,
                 temperature=temperature,
-                use_cache=args.use_cache,
+                use_cache=not args.disable_cache,
                 pad_token_id=tokenizer.pad_token_id,
                 return_dict_in_generate=args.sampling_stats,
                 output_scores=args.sampling_stats,

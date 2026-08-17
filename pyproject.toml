@@ -18,6 +18,7 @@ dependencies = [
     "msgpack>=1.1.1",
     "multiprocess>=0.70.16",
     "numpy>=2.2.6",
+    "pydantic>=2.0",
     "torch>=2.7.0",
     "torchmetrics>=1.7.4",
     "transformers==5.10.0", # TODO: set to >= 5.10.0? 5.14.0 hangs on mac systems

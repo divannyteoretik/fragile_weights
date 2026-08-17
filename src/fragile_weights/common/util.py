@@ -1,6 +1,8 @@
 import dataclasses
 import enum
+import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from itertools import product
@@ -32,9 +34,36 @@ def torch_dtype(name: str) -> torch.dtype:
     }[name]
 
 
+class CountingWriter:
+    def __init__(self, f):
+        self.f = f
+        self.bytes_written = 0
+
+    def write(self, data):
+        self.bytes_written += len(data)
+        return self.f.write(data)
+
+
+@dataclass
+class LZ4MsgpackStats:
+    bytes_packed: int = 0
+    bytes_compressed: int = 0
+
+    def __add__(self, other: "LZ4MsgpackStats") -> "LZ4MsgpackStats":
+        return LZ4MsgpackStats(
+            bytes_packed=self.bytes_packed + other.bytes_packed,
+            bytes_compressed=self.bytes_compressed + other.bytes_compressed,
+        )
+
 def save_lz4_msgpack_obj(obj, fname):
     with lz4.frame.open(fname, "wb") as f:
-        msgpack.pack(obj, f)
+        writer = CountingWriter(f)
+        msgpack.pack(obj, writer)
+    compressed_size = os.path.getsize(fname)
+    return LZ4MsgpackStats(
+        bytes_packed=writer.bytes_written,
+        bytes_compressed=compressed_size,
+    )
 
 
 def load_lz4_msgpack_obj(fname):
@@ -50,7 +79,26 @@ def load_lz4_msgpack_obj(fname):
 
 def pack_array(arr: np.ndarray) -> dict:
     arr = np.ascontiguousarray(arr)
-    return {"shape": list(arr.shape), "dtype": arr.dtype.str, "data": arr.tobytes()}
+    record = {"shape": list(arr.shape), "dtype": arr.dtype.str}
+    if arr.dtype == np.bool_:
+        record["bitpacked"] = True
+        record["data"] = np.packbits(
+            arr.reshape(-1), bitorder="little"
+        ).tobytes()
+    else:
+        record["data"] = arr.tobytes()
+    return record
+
+
+def pack_array_compressed(arr: np.ndarray) -> bytes:
+    packed = pack_array(arr)
+    return lz4.frame.compress(msgpack.packb(packed))
+
+
+def unpack_array_compressed(some_bytes: bytes) -> np.ndarray:
+    uncompressed_bytes = lz4.frame.decompress(some_bytes)
+    unpacked = msgpack.unpackb(uncompressed_bytes, strict_map_key=False)
+    return unpack_array(unpacked)
 
 
 def pack_tensor(t: torch.Tensor) -> dict:
@@ -64,11 +112,22 @@ def unpack_array(
 ) -> np.ndarray:
     """Load array from a pack_array/pack_tensor record.
     If as_dtype is None, return the stored dtype (bit-exact round-trip).
-    If set (e.g. np.float32), decode with the stored dtype, then cast — avoids
+    If set (e.g. np.float32), decode with the stored dtype, then cast to avoid
     doing arithmetic in bf16/fp16 where reductions can overflow or lose precision.
     """
     storage_dt = np.dtype(rec["dtype"])
-    arr = np.frombuffer(rec["data"], dtype=storage_dt).reshape(rec["shape"]).copy()
+    if rec.get("bitpacked", False):
+        if storage_dt != np.dtype(np.bool_):
+            raise ValueError("only boolean arrays may use bitpacked storage")
+        arr = np.unpackbits(
+            np.frombuffer(rec["data"], dtype=np.uint8),
+            count=math.prod(rec["shape"]),
+            bitorder="little",
+        ).view(np.bool_).reshape(rec["shape"])
+    else:
+        # Records written before bit-packing was introduced have no marker and
+        # continue to decode using their original byte-per-element format.
+        arr = np.frombuffer(rec["data"], dtype=storage_dt).reshape(rec["shape"]).copy()
     if as_dtype is not None:
         arr = arr.astype(np.dtype(as_dtype))
     return arr
@@ -447,7 +506,7 @@ def get_array_stats(arr: torch.Tensor | np.ndarray | list) -> dict[str, float | 
 
 
 def get_module_embeddings(module: nn.Module) -> nn.Module | None:
-    # pleasing type checker
+    # pleasing the type checker
     # it's basically module.get_output_embeddings()
     # but we add those checks since nn.Module might be a Tensor
     get_output_embeddings = getattr(module, "get_output_embeddings", None)
@@ -458,3 +517,13 @@ def get_module_embeddings(module: nn.Module) -> nn.Module | None:
         output_embeddings if isinstance(output_embeddings, nn.Module) else None
     )
     return output_embeddings
+
+
+def write_json(obj: Any, path: Path | str) -> None:
+    with open(path, "w") as f:
+        json.dump(obj, f, indent=2, sort_keys=True, default=str)
+
+
+def load_json(path: Path | str) -> Any:
+    with open(path, "r") as f:
+        return json.load(f)

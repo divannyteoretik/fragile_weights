@@ -2,7 +2,7 @@
 
 These tests are intentionally coupled to the model implementations we support:
 when Transformers changes an MoE layout, they should fail and prompt inspection
-of ``model.named_modules()`` before new experiment results are produced.
+of `model.named_modules()` before new experiment results are produced.
 """
 
 import re
@@ -150,9 +150,7 @@ def test_installed_moe_parameter_layout(
 
     # This path-based check is deliberately independent of class-name parsing.
     expert_parameter_names = {
-        name
-        for name in canonical_by_id.values()
-        if EXPERT_PATH_RE.search(name)
+        name for name in canonical_by_id.values() if EXPERT_PATH_RE.search(name)
     }
     assert expert_parameter_names
     for parameter_name in expert_parameter_names:

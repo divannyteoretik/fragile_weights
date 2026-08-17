@@ -1,0 +1,58 @@
+import torch
+import torch.nn as nn
+
+from fragile_weights.grad_based.act_helpers import (
+    ActivationTopKCollector,
+    transformer_dim_reduction,
+)
+
+
+def test_transformer_dim_reduction_covers_supported_transformer_layouts():
+    two_dimensional = torch.arange(3 * 4).reshape(3, 4).float()
+    reduced = transformer_dim_reduction("gpt2", "projection", two_dimensional)
+    assert reduced.shape == (4,)
+    assert torch.equal(reduced, two_dimensional.abs().amax(dim=0))
+
+    three_dimensional = torch.arange(2 * 3 * 4).reshape(2, 3, 4).float()
+    reduced = transformer_dim_reduction("gpt2", "projection", three_dimensional)
+    assert reduced.shape == (4,)
+    assert torch.equal(reduced, three_dimensional.abs().amax(dim=(0, 1)))
+
+    gemma = torch.arange(2 * 3 * 5 * 4).reshape(2, 3, 5, 4).float()
+    reduced = transformer_dim_reduction("gemma3_text", "q_norm", gemma)
+    assert reduced.shape == (3, 4)
+    assert torch.equal(reduced, gemma.abs().amax(dim=(0, 2)))
+
+    qwen = torch.arange(2 * 5 * 3 * 4).reshape(2, 5, 3, 4).float()
+    reduced = transformer_dim_reduction("qwen3", "q_norm", qwen)
+    assert reduced.shape == (3, 4)
+    assert torch.equal(reduced, qwen.abs().amax(dim=(0, 1)))
+
+
+def test_collector_uses_custom_reduction_and_deduplicates_coordinates():
+    calls = []
+
+    def reduction(
+        model_name: str, module_name: str, activations: torch.Tensor
+    ) -> torch.Tensor:
+        calls.append((model_name, module_name))
+        return activations.abs().amax(dim=0)
+
+    model = nn.Sequential(nn.Linear(2, 2, bias=False))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.eye(2))
+
+    collector = ActivationTopKCollector(
+        model=model,
+        topk_k_to_collect=2,
+        dim_reduction_fn=reduction,
+    )
+    collector.collect({"input": torch.tensor([[1.0, 2.0]])})
+    collector.collect({"input": torch.tensor([[3.0, 1.0]])})
+
+    assert calls == [("Sequential", "0"), ("Sequential", "0")]
+    topk = collector.get_topk_global()
+    assert [(activation.index, activation.value) for activation in topk] == [
+        ((0,), 3.0),
+        ((1,), 2.0),
+    ]

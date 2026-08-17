@@ -7,8 +7,8 @@ There are two main purposes for this file:
 Shared, architecture-neutral parameter classification and filtering.
 
 A filter first selects from the universe of supported floating-point
-parameters. With ``inverse=True`` its result is complemented relative to that
-same universe, never relative to every object in ``state_dict``.
+parameters. With `inverse=True` its result is complemented relative to that
+same universe, never relative to every object in `state_dict`.
 """
 
 from __future__ import annotations
