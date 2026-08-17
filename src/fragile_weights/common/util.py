@@ -99,7 +99,21 @@ def unpack_array_compressed(some_bytes: bytes) -> np.ndarray:
 
 
 def pack_tensor(t: torch.Tensor) -> dict:
-    return pack_array(t.detach().cpu().contiguous().numpy())
+    t = t.detach().cpu().contiguous()
+    if t.dtype == torch.bfloat16:
+        # NumPy has no native bfloat16 dtype. Store its exact 16-bit IEEE
+        # representation and expand it to float32 only when loading as NumPy.
+        storage_dtype = np.dtype("<u2")
+        raw = np.asarray(
+            t.view(torch.int16).numpy().view(np.uint16), dtype=storage_dtype
+        )
+        return {
+            "shape": list(t.shape),
+            "dtype": "bfloat16",
+            "storage_dtype": storage_dtype.str,
+            "data": raw.tobytes(),
+        }
+    return pack_array(t.numpy())
 
 
 def unpack_array(
@@ -107,25 +121,32 @@ def unpack_array(
     *,
     as_dtype: np.dtype | str | None = None,
 ) -> np.ndarray:
-    """Load array from a pack_array/pack_tensor record.
-    If as_dtype is None, return the stored dtype (bit-exact round-trip).
-    If set (e.g. np.float32), decode with the stored dtype, then cast to avoid
-    doing arithmetic in bf16/fp16 where reductions can overflow or lose precision.
+    """Load a NumPy array from a pack_array/pack_tensor record.
+
+    BF16 tensors are stored bit-exactly in 16 bits per element and expanded to
+    NumPy float32 on load. Other arrays retain their stored dtype unless
+    ``as_dtype`` requests a cast.
     """
-    storage_dt = np.dtype(rec["dtype"])
     shape = tuple(int(size) for size in rec["shape"])
-    if rec.get("bitpacked", False):
-        if storage_dt != np.dtype(np.bool_):
-            raise ValueError("only boolean arrays may use bitpacked storage")
-        unpacked = np.unpackbits(
-            np.frombuffer(rec["data"], dtype=np.uint8),
-            count=math.prod(shape),
-            bitorder="little",
-        ).view(np.bool_)
-        arr = np.reshape(unpacked, shape)
+    if rec["dtype"] == "bfloat16":
+        storage_dt = np.dtype(rec.get("storage_dtype", "<u2"))
+        bf16_bits = np.frombuffer(rec["data"], dtype=storage_dt)
+        fp32_bits = bf16_bits.astype(np.uint32) << 16
+        arr = np.reshape(fp32_bits.view(np.float32), shape).copy()
     else:
-        unpacked = np.frombuffer(rec["data"], dtype=storage_dt)
-        arr = np.reshape(unpacked, shape).copy()
+        storage_dt = np.dtype(rec["dtype"])
+        if rec.get("bitpacked", False):
+            if storage_dt != np.dtype(np.bool_):
+                raise ValueError("only boolean arrays may use bitpacked storage")
+            unpacked = np.unpackbits(
+                np.frombuffer(rec["data"], dtype=np.uint8),
+                count=math.prod(shape),
+                bitorder="little",
+            ).view(np.bool_)
+            arr = np.reshape(unpacked, shape)
+        else:
+            unpacked = np.frombuffer(rec["data"], dtype=storage_dt)
+            arr = np.reshape(unpacked, shape).copy()
     if as_dtype is not None:
         arr = arr.astype(np.dtype(as_dtype))
     return arr
