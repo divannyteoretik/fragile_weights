@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from typing import Iterator
+from collections.abc import Iterable
+from functools import partial
 
 import numpy as np
 import torch
 from datasets import load_dataset
-from transformers import PreTrainedTokenizer
 from torch import nn
+from torch.utils.data import DataLoader, TensorDataset, default_collate
+from transformers import PreTrainedTokenizer
 
 from fragile_weights.common.dataset_params import LLMDatasetParams
 from fragile_weights.common.lm_eval_cached import eval_tasks_cached
@@ -17,50 +18,43 @@ from fragile_weights.common.util import log
 LLM_DATASET_CACHE = {}
 LLM_RAW_DATASET_CACHE = {}
 
-
-# dataloader for the poor
-@dataclass(frozen=True, kw_only=True)
-class NNInputs:
-    data: dict[str, torch.Tensor]
-    fields_to_iterate: tuple[str, ...] | None = None
-
-    # if fields to iterate are provided, each field in fields_to_iterate must
-    # have the same number of entries
-    # Otherwise, all fields must have the same number of entries
-    def iterate(
-        self,
-        batch_size: int,
-        device: torch.device | str | None = None,
-    ) -> Iterator[dict[str, torch.Tensor]]:
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-        if not self.data:
-            raise ValueError("data must contain at least one field")
-
-        fields_to_iterate = tuple(self.fields_to_iterate or self.data.keys())
-        first_field = fields_to_iterate[0]
-        n_entries = len(self.data[first_field])
-        for field in fields_to_iterate:
-            if len(self.data[field]) != n_entries:
-                raise ValueError(
-                    "All fields must have the same number of entries, "
-                    f"but {field} has {len(self.data[field])} entries "
-                    f"while {first_field} has {n_entries} entries"
-                )
-
-        for start in range(0, n_entries, batch_size):
-            end = min(start + batch_size, n_entries)
-            batch = {key: value[start:end] for key, value in self.data.items()}
-            if device is not None:
-                batch = {key: value.to(device) for key, value in batch.items()}
-            yield batch
-
-    def get_data(self, device: torch.device) -> dict[str, torch.Tensor]:
-        return {k: v.to(device) for k, v in self.data.items()}
+LLMBatch = dict[str, torch.Tensor]
 
 
-# class LLMInputs(NNInputs):
-#     fields_to_iterate: tuple[str, ...] = ("input_ids", "attention_mask")
+def _collate_llm_batch(
+    samples: list[tuple[torch.Tensor, torch.Tensor]],
+    *,
+    device: torch.device | str,
+) -> LLMBatch:
+    input_ids, attention_mask = default_collate(samples)
+    return {
+        "input_ids": input_ids.to(device),
+        "attention_mask": attention_mask.to(device),
+    }
+
+
+def _get_llm_input_device(model: nn.Module) -> torch.device:
+    """Return the device that consumes an LLM's token inputs."""
+    get_embeddings = getattr(model, "get_input_embeddings", None)
+    embeddings = get_embeddings() if callable(get_embeddings) else None
+    if embeddings is not None:
+        return embeddings.weight.device
+    return next(model.parameters()).device
+
+
+def make_llm_dataloader(
+    model: nn.Module,
+    inputs: tuple[torch.Tensor, torch.Tensor],
+    batch_size: int,
+) -> DataLoader:
+    return DataLoader(
+        TensorDataset(*inputs),
+        batch_size=batch_size,
+        collate_fn=partial(
+            _collate_llm_batch,
+            device=_get_llm_input_device(model),
+        ),
+    )
 
 
 def get_llm_dataset(
@@ -117,13 +111,11 @@ def get_llm_dataset(
 # This implementation has been modified for dataset loading, caching,
 # preprocessing, and deferred device placement.
 # adapted from https://github.com/huggingface/evaluate/blob/7fa754cc38c523b69054c67b8c3b8e3f4962fbf6/measurements/perplexity/perplexity.py
-# we don't move the data to the GPU/NPU here to keep memory usage low and
-# instead, we lazily load data in the NNInputs `iterate` or `get_data` methods.
 def build_llm_inputs(
     tokenizer,
     dsp: LLMDatasetParams,
     cache=True,
-) -> NNInputs:
+) -> tuple[torch.Tensor, torch.Tensor]:
     raw_data = get_llm_dataset(dsp, cache=cache)[dsp.column]
     data = [x for x in raw_data if isinstance(x, str) and x.strip()]
     # Apply character truncation *before* tokenizer invocation. At the default
@@ -233,7 +225,7 @@ def build_llm_inputs(
             ", and remove all empty input strings."
         )
 
-    return NNInputs(data={"input_ids": encoded_texts, "attention_mask": attn_masks})
+    return encoded_texts, attn_masks
 
 
 def llm_loss_and_tokens(
@@ -256,14 +248,12 @@ def llm_loss(model: nn.Module, input_data: dict[str, torch.Tensor]) -> torch.Ten
     return llm_loss_and_tokens(model, input_data)[0]
 
 
-def perplexity(model: nn.Module, inputs: NNInputs, batch_size: int):
+def perplexity(model: nn.Module, batches: Iterable[LLMBatch]):
     with torch.inference_mode():
-        device = next(model.parameters()).device
-
         total_loss = np.float64(0.0)
         total_tokens = np.int64(0)
 
-        for batch in inputs.iterate(batch_size, device):
+        for batch in batches:
             loss, n_tokens = llm_loss_and_tokens(model, batch)
             total_loss += float(loss)
             total_tokens += n_tokens
@@ -278,12 +268,9 @@ def compute_perplexity(
     batch_size: int,
     cache=True,
 ):
-    inp = build_llm_inputs(
-        tokenizer,
-        dsp,
-        cache=cache,
-    )
-    return perplexity(model, inp, batch_size)
+    inputs = build_llm_inputs(tokenizer, dsp, cache=cache)
+    batches = make_llm_dataloader(model, inputs, batch_size)
+    return perplexity(model, batches)
 
 
 def eval_ppl_and_acc(

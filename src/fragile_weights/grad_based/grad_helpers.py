@@ -1,9 +1,9 @@
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Generator
+from typing import Any, Callable, Generator
 
 import numpy as np
 import torch
@@ -11,7 +11,6 @@ import torch.nn as nn
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
 from fragile_weights.common import util
-from fragile_weights.common.eval_util import NNInputs
 from fragile_weights.common.util import log
 from fragile_weights.grad_based.parameter_filters import (
     ParameterInfo,
@@ -59,20 +58,18 @@ def get_sparse_param_removal_info(
 
 def collect_loss_gradients(
     model: nn.Module,
-    grad_fn: Callable,
-    nn_inputs: NNInputs,
+    grad_fn: Callable[[nn.Module, dict[str, Any]], torch.Tensor],
+    batches: Iterable[dict[str, Any]],
     parameter_names: tuple[str, ...],
     *,
-    micro_bs: int,
     all_grads_on_collection: bool = False,
 ) -> None:
-    """Accumulate gradients in ordinary `parameter.grad` tensors."""
+    """Accumulate gradients from an iterable of already-collated batches."""
     parameters = dict(model.named_parameters())
     previous_requires_grad = {
         name: parameter.requires_grad for name, parameter in parameters.items()
     }
     wanted = set(parameter_names)
-    device = next(model.parameters()).device
     try:
         for name, parameter in parameters.items():
             if all_grads_on_collection:
@@ -81,7 +78,7 @@ def collect_loss_gradients(
                 parameter.requires_grad_(name in wanted)
         model.eval()
         model.zero_grad(set_to_none=True)
-        for m_idx, input_data in enumerate(nn_inputs.iterate(micro_bs, device), 1):
+        for m_idx, input_data in enumerate(batches, 1):
             start = time.perf_counter()
             loss = grad_fn(model, input_data)
             log.info(

@@ -11,11 +11,9 @@ from typing import Any, Callable
 
 import lz4.frame
 import msgpack
-import multiprocess as mp
 import numpy as np
 import torch
 import torch.nn as nn
-
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
@@ -55,6 +53,7 @@ class LZ4MsgpackStats:
             bytes_compressed=self.bytes_compressed + other.bytes_compressed,
         )
 
+
 def save_lz4_msgpack_obj(obj, fname):
     with lz4.frame.open(fname, "wb") as f:
         writer = CountingWriter(f)
@@ -82,9 +81,7 @@ def pack_array(arr: np.ndarray) -> dict:
     record = {"shape": list(arr.shape), "dtype": arr.dtype.str}
     if arr.dtype == np.bool_:
         record["bitpacked"] = True
-        record["data"] = np.packbits(
-            arr.reshape(-1), bitorder="little"
-        ).tobytes()
+        record["data"] = np.packbits(arr.reshape(-1), bitorder="little").tobytes()
     else:
         record["data"] = arr.tobytes()
     return record
@@ -116,18 +113,19 @@ def unpack_array(
     doing arithmetic in bf16/fp16 where reductions can overflow or lose precision.
     """
     storage_dt = np.dtype(rec["dtype"])
+    shape = tuple(int(size) for size in rec["shape"])
     if rec.get("bitpacked", False):
         if storage_dt != np.dtype(np.bool_):
             raise ValueError("only boolean arrays may use bitpacked storage")
-        arr = np.unpackbits(
+        unpacked = np.unpackbits(
             np.frombuffer(rec["data"], dtype=np.uint8),
-            count=math.prod(rec["shape"]),
+            count=math.prod(shape),
             bitorder="little",
-        ).view(np.bool_).reshape(rec["shape"])
+        ).view(np.bool_)
+        arr = np.reshape(unpacked, shape)
     else:
-        # Records written before bit-packing was introduced have no marker and
-        # continue to decode using their original byte-per-element format.
-        arr = np.frombuffer(rec["data"], dtype=storage_dt).reshape(rec["shape"]).copy()
+        unpacked = np.frombuffer(rec["data"], dtype=storage_dt)
+        arr = np.reshape(unpacked, shape).copy()
     if as_dtype is not None:
         arr = arr.astype(np.dtype(as_dtype))
     return arr

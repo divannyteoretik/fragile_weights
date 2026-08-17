@@ -7,8 +7,8 @@ import time
 from typing import TYPE_CHECKING, Any
 
 import lm_eval
-import lm_eval.api.model
 import lm_eval.api.metrics
+import lm_eval.api.model
 import lm_eval.api.registry
 import lm_eval.api.task
 import lm_eval.models

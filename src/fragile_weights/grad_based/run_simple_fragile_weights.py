@@ -24,6 +24,7 @@ from fragile_weights.common.eval_util import (
     build_llm_inputs,
     eval_ppl_and_acc,
     llm_loss,
+    make_llm_dataloader,
 )
 from fragile_weights.common.util import log
 from fragile_weights.config.dataset_configs import (
@@ -269,8 +270,8 @@ def main() -> None:
     calib_ds_params = replace(calib_ds_params, **ppl_calib_params)
 
     calib_inputs = build_llm_inputs(tokenizer, calib_ds_params)
+    calib_batches = make_llm_dataloader(model, calib_inputs, args.calib_bs)
 
-    device = next(model.parameters()).device
     if args.act_samples > 0:
         act_params = {
             "max_length": args.act_max_length,
@@ -278,16 +279,17 @@ def main() -> None:
         }
         act_ds_params = replace(calib_ds_params, **act_params)
         act_inputs = build_llm_inputs(tokenizer, act_ds_params)
+        act_batches = make_llm_dataloader(model, act_inputs, args.act_samples)
 
     def collect_act():
         log.info("collecting large activations")
-        data = act_inputs.get_data(device)
         act_collector = ActivationTopKCollector(
             topk_k_to_collect=args.act_topk_k,
             model=model,
             dim_reduction_fn=transformer_dim_reduction,
         )
-        act_collector.collect(data)
+        for batch in act_batches:
+            act_collector.collect(batch)
         # log.info(f"per layer top-k activations: {act_collector.topk_per_module}")
         log.info("global top-k activations: %s", act_collector.get_topk_global())
 
@@ -322,9 +324,8 @@ def main() -> None:
         collect_loss_gradients(
             model,
             grad_fn=llm_loss,
-            nn_inputs=calib_inputs,
+            batches=calib_batches,
             parameter_names=parameter_names,
-            micro_bs=args.calib_bs,
             all_grads_on_collection=args.all_grads_on_collection,
         )
 
