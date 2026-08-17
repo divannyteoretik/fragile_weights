@@ -37,7 +37,7 @@ if __name__ == "__main__":
 
     n_topk_arr = [10, 100]
     if DEBUG_MODE:
-        n_topk_arr = [100]
+        n_topk_arr = [1]
 
     la_selection_params = {
         f"nla={n_topk}_maxtokenonly=1": {
@@ -147,6 +147,7 @@ if __name__ == "__main__":
     }
     if DEBUG_MODE:
         input_tokens_type_dict = {
+            # "codeparrot": InputTokensType.CODEPARROT_DATASET,
             "bos": InputTokensType.BOS_OR_0,
         }
 

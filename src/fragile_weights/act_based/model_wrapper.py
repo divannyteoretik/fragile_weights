@@ -221,15 +221,14 @@ class ModelWrapper:
                 log.warning(f"IGNORING dtype={dtype} for gemma-3 models")
             model = Gemma3ForCausalLM.from_pretrained(
                 checkpoint,
-                torch_dtype=torch.bfloat16,
+                dtype=torch.bfloat16,
                 device_map=device_map,
                 use_cache=self.use_cache,
             )
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 checkpoint,
-                # torch_dtype=torch.float16,
-                torch_dtype=dtype,
+                dtype=dtype,
                 device_map=device_map,
                 use_cache=self.use_cache,
             )

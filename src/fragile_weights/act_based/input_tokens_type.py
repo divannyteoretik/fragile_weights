@@ -13,6 +13,22 @@ class InputTokensType(enum.Enum):
     CODEPARROT_DATASET = enum.auto()
 
 
+# Since the first experiments were not supposed to run on batch size > 1
+# we take only the first sequence
+# It's kind of comparable with the grad-based experiments: you
+# can set --calib-samples=1 and see that the grad-based approach
+# does work on a single sequence. Verified it on
+# uv run -m fragile_weights.grad_based.run_simple_fragile_weights --model HuggingFaceTB/SmolLM2-135M --accuracy-tasks  --iterations 100  --filter all --calib-samples 1  # noqa: E501
+def _first_unpadded_sequence(input_ids, attention_mask) -> list[int]:
+    """Convert a tokenized dataset to the single sequence used by LA runs."""
+    if input_ids.ndim != 2 or attention_mask.shape != input_ids.shape:
+        raise ValueError("input_ids and attention_mask must be equally sized "
+        "2D tensors")
+    if input_ids.shape[0] == 0:
+        raise ValueError("tokenized dataset must contain at least one sequence")
+    return input_ids[0][attention_mask[0].bool()].tolist()
+
+
 def get_calib_input_tokens(
     tokenizer,
     input_tokens_type: InputTokensType,
@@ -20,8 +36,8 @@ def get_calib_input_tokens(
 ):
 
     if llm_dataset_params is not None:
-        inp = build_llm_inputs(tokenizer, llm_dataset_params)
-        return inp.encoded_texts
+        input_ids, attention_mask = build_llm_inputs(tokenizer, llm_dataset_params)
+        return _first_unpadded_sequence(input_ids, attention_mask)
 
     bos_or_0 = tokenizer.bos_token_id or 0
     eos_or_0 = tokenizer.eos_token_id or 0
@@ -31,8 +47,10 @@ def get_calib_input_tokens(
     elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
         input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
     elif input_tokens_type == InputTokensType.CODEPARROT_DATASET:
-        inp = build_llm_inputs(tokenizer, CALIB_CODEPARROT_PARAMS)
-        input_tokens = inp.encoded_texts
+        input_ids, attention_mask = build_llm_inputs(
+            tokenizer, CALIB_CODEPARROT_PARAMS
+        )
+        input_tokens = _first_unpadded_sequence(input_ids, attention_mask)
     else:
         raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
     return input_tokens

@@ -321,10 +321,7 @@ def compute_and_save_la_dynamics(
         "maxtoken_only", False
     )
 
-    single_token = (
-        input_tokens_type == InputTokensType.BOS_OR_0
-        or input_tokens_type == InputTokensType.BOS_OR_EOS_OR_0
-    )
+    single_token = input_tokens_type == InputTokensType.BOS_OR_0
 
     eval_batch_size = experiment_params.get("eval_batch_size", 1)
 
