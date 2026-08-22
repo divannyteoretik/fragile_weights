@@ -21,13 +21,14 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenize
 from fragile_weights import RESULTS_DIR
 from fragile_weights.common import util
 from fragile_weights.common.eval_util import (
-    build_llm_inputs,
     eval_ppl_and_acc,
+    get_llm_input_device,
     llm_loss,
-    make_llm_dataloader,
+    make_llm_padded_dataloader,
 )
 from fragile_weights.common.util import log
 from fragile_weights.config.dataset_configs import (
+    ACT_CODEPARROT_PARAMS,
     CALIB_CODEPARROT_PARAMS,
     LLM_EVAL_ACC_TASKS,
     LLM_EVAL_PPL_TASKS,
@@ -136,6 +137,7 @@ def main() -> None:
     # set act-samples to 0 to disable large activation collection
     parser.add_argument("--act-samples", type=int, default=10)
     parser.add_argument("--act-max-length", type=int, default=256)
+    parser.add_argument("--act-bs", type=int, default=1)
     parser.add_argument("--act-topk-k", type=int, default=10)
 
     parser.add_argument("--calib-samples", type=int, default=8)
@@ -202,7 +204,7 @@ def main() -> None:
         raise TypeError(
             f"unsupported tokenizer type: {type(loaded_tokenizer).__name__}"
         )
-    tokenizer = loaded_tokenizer
+    tokenizer: PreTrainedTokenizerBase = loaded_tokenizer
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model = AutoModelForCausalLM.from_pretrained(
@@ -253,33 +255,50 @@ def main() -> None:
     log.info("=" * 100)
 
     def evaluate():
+        ppl_tasks = LLM_EVAL_PPL_TASKS
+        ppl_tasks = [
+            replace(task, n_samples=args.eval_samples, max_length=args.eval_max_length)
+            for task in ppl_tasks
+        ]
+
         return eval_ppl_and_acc(
             model,
             tokenizer,
             args.eval_samples,
             args.accuracy_tasks,
-            LLM_EVAL_PPL_TASKS,
+            ppl_tasks,
             args.eval_bs,
         )
 
+    input_device = get_llm_input_device(model)
+
     calib_ds_params = CALIB_CODEPARROT_PARAMS
-    ppl_calib_params = {
+    calib_params = {
         "max_length": args.calib_max_length,
         "n_samples": args.calib_samples,
     }
-    calib_ds_params = replace(calib_ds_params, **ppl_calib_params)
+    calib_ds_params = replace(calib_ds_params, **calib_params)
 
-    calib_inputs = build_llm_inputs(tokenizer, calib_ds_params)
-    calib_batches = make_llm_dataloader(model, calib_inputs, args.calib_bs)
+    calib_batches = make_llm_padded_dataloader(
+        dsp=calib_ds_params,
+        tokenizer=tokenizer,
+        batch_size=args.calib_bs,
+        device=input_device,
+    )
 
     if args.act_samples > 0:
+        act_ds_params = ACT_CODEPARROT_PARAMS
         act_params = {
             "max_length": args.act_max_length,
             "n_samples": args.act_samples,
         }
-        act_ds_params = replace(calib_ds_params, **act_params)
-        act_inputs = build_llm_inputs(tokenizer, act_ds_params)
-        act_batches = make_llm_dataloader(model, act_inputs, args.act_samples)
+        act_ds_params = replace(act_ds_params, **act_params)
+        act_batches = make_llm_padded_dataloader(
+            dsp=act_ds_params,
+            tokenizer=tokenizer,
+            batch_size=args.act_bs,
+            device=input_device,
+        )
 
     def collect_act():
         log.info("collecting large activations")

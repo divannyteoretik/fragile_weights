@@ -10,6 +10,7 @@ from transformers import (
     set_seed,
 )
 
+from fragile_weights.common.eval_util import get_llm_input_device
 from fragile_weights.common.util import log, torch_dtype
 from fragile_weights.grad_based.grad_helpers import (
     apply_sparse_removals,
@@ -80,11 +81,28 @@ def main():
 
     model_path = launch_result.config["model"]
     log.info("Loading model from %s", model_path)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        dtype=torch_dtype(args.dtype),
-        device_map=args.device_map,
-    )
+    model_kwargs = {
+        "dtype": torch_dtype(args.dtype),
+        "device_map": args.device_map,
+    }
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
+    except ValueError as error:
+        if "Unrecognized configuration class" not in str(error):
+            raise
+        try:
+            from transformers import AutoModelForImageTextToText
+        except ImportError:
+            raise error from None
+        log.warning(
+            "AutoModelForCausalLM does not support %s; trying "
+            "AutoModelForImageTextToText instead",
+            model_path,
+        )
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_path,
+            **model_kwargs,
+        )
     model.eval()
 
     loaded_tokenizer = AutoTokenizer.from_pretrained(model_path)
@@ -97,10 +115,8 @@ def main():
     tokenizer = loaded_tokenizer
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
-    embedding_device = model.get_input_embeddings().weight.device
-    if not isinstance(embedding_device, torch.device):
-        raise TypeError(f"unexpected model device: {embedding_device!r}")
-    device = embedding_device
+
+    device = get_llm_input_device(model)
     current_iteration = 0
     already_removed = {}
 
