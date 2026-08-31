@@ -26,6 +26,7 @@ DEFAULT_TOKENDIM_MAP = defaultdict(lambda: 1)
 DEFAULT_TOKENDIM_MAP["gemma3_text"] = -2
 
 DimReductionFn = Callable[[str, str, torch.Tensor], torch.Tensor]
+ActivationForwardFn = Callable[[nn.Module, Any], Any]
 
 
 def transformer_dim_reduction(
@@ -82,6 +83,7 @@ class ActivationTopKCollector(BaseModel):
     # is bound to the collector. Use None as the class-level default and assign
     # the callback to the instance in __init__ instead.
     _dim_reduction_fn: DimReductionFn | None = PrivateAttr(default=None)
+    _forward_fn: ActivationForwardFn | None = PrivateAttr(default=None)
 
     # filled by `set_hooks`, not passed to constructor
     _norm_params: dict[str, Any] = PrivateAttr(default_factory=dict)
@@ -97,11 +99,13 @@ class ActivationTopKCollector(BaseModel):
         *,
         model: nn.Module | None = None,
         dim_reduction_fn: DimReductionFn = batch_reduction_fn,
+        forward_fn: ActivationForwardFn | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self._model = model
         self._dim_reduction_fn = dim_reduction_fn
+        self._forward_fn = forward_fn
         if model is not None:
             self._model_name = getattr(
                 getattr(model, "config", None),
@@ -118,7 +122,10 @@ class ActivationTopKCollector(BaseModel):
         try:
             self.set_hooks()
             with torch.inference_mode():
-                self._model(**data)
+                if self._forward_fn is None:
+                    self._model(**data)
+                else:
+                    self._forward_fn(self._model, data)
         finally:
             self.remove_hooks()
             self._model.train(was_training)

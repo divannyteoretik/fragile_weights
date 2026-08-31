@@ -4,16 +4,19 @@ import json
 import logging
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import lz4.frame
 import msgpack
 import numpy as np
 import torch
 import torch.nn as nn
+
+T = TypeVar("T")
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 
@@ -439,6 +442,37 @@ def paramdict_to_named_paramdict(grid_search_dict):
         else:
             raise ValueError(f"Invalid type: {type(param_values)}")
     return res
+
+
+def dataclass_from_config(
+    cls: type[T],
+    config: Mapping[str, Any] | object,
+) -> T:
+    """Build a dataclass from matching config values, ignoring extra values.
+
+    Missing values are omitted so that dataclass defaults and default factories
+    are applied normally. The generated ``__init__`` reports any missing
+    required fields.
+    """
+    if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
+        raise TypeError(f"expected a dataclass type, got {cls!r}")
+
+    config_values = dict(config) if isinstance(config, Mapping) else vars(config)
+    init_values = {
+        field.name: config_values[field.name]
+        for field in dataclasses.fields(cls)
+        if field.init and field.name in config_values
+    }
+    return cls(**init_values)
+
+
+def config_to_dict(config: Mapping[str, Any] | object) -> dict[str, Any]:
+    if isinstance(config, Mapping):
+        return dict(config)
+    try:
+        return dict(vars(config))
+    except TypeError as error:
+        raise TypeError("config must be a mapping or namespace-like object") from error
 
 
 def grid_search_named(param_grid, experiment_fn):

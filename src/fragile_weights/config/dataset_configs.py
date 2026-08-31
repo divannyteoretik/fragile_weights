@@ -1,19 +1,19 @@
 from dataclasses import replace
 
-from fragile_weights.common.dataset_params import LLMDatasetParams
+from fragile_weights.common.dataloader_params import LLMDataloaderParams
 
 PPL_ACT_PARAMS = {"offset": 2000, "n_samples": 10}
 PPL_EVAL_PARAMS = {"offset": 1000, "n_samples": 25}
 PPL_CALIB_PARAMS = {"offset": 0, "n_samples": 8}
 
-CODEPARROT_PARAMS = LLMDatasetParams(
+CODEPARROT_PARAMS = LLMDataloaderParams(
     path="codeparrot/codeparrot-clean-valid",
     column="content",
     split="train",
     max_length=512,
 )
 
-EMOZILLA_PG19_PARAMS = LLMDatasetParams(
+EMOZILLA_PG19_PARAMS = LLMDataloaderParams(
     path="emozilla/pg19",
     column="text",
     config="en",
@@ -21,7 +21,7 @@ EMOZILLA_PG19_PARAMS = LLMDatasetParams(
     max_length=512,
 )
 
-TINY_SHAKESPEARE_PARAMS = LLMDatasetParams(
+TINY_SHAKESPEARE_PARAMS = LLMDataloaderParams(
     path="karpathy/tiny_shakespeare",
     column="text",
     split="train",

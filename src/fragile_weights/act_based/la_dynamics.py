@@ -1,41 +1,39 @@
 import os
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 from torch import nn
 from transformers import AutoTokenizer, pytorch_utils
 
 from fragile_weights.act_based.core import (
+    NORM_CLASSES,
     ActivationInfo,
     InferenceInfo,
     SingleLargeActivationInfo,
     WeightInfo,
 )
-
-from fragile_weights.act_based.model_activation_data import ModelActivationData
-from fragile_weights.act_based.model_wrapper import ModelWrapper
-from fragile_weights.act_based.layer_selection import SimpleLayerSelection
-
-from fragile_weights.common.eval_util import eval_ppl_and_acc
 from fragile_weights.act_based.input_tokens_type import (
     InputTokensType,
     get_calib_input_tokens,
 )
-from fragile_weights.act_based.core import NORM_CLASSES
+from fragile_weights.act_based.layer_selection import SimpleLayerSelection
+from fragile_weights.act_based.model_activation_data import ModelActivationData
+from fragile_weights.act_based.model_wrapper import ModelWrapper
+from fragile_weights.common import util
+from fragile_weights.common.llm_util import eval_ppl_and_acc
+from fragile_weights.common.util import log
+from fragile_weights.config.dataset_configs import (
+    LLM_EVAL_ACC_TASKS,
+    LLM_EVAL_PPL_TASKS,
+)
 from fragile_weights.config.global_config import (
     EVAL_ACC,
     LOG_MAX_ACTIVATION_INFO,
     SAVE_ACTIVATION_MODE,
     SAVE_LA_INPUTS_AND_WEIGHTS,
 )
-from fragile_weights.config.dataset_configs import (
-    LLM_EVAL_ACC_TASKS,
-    LLM_EVAL_PPL_TASKS,
-)
-
-from fragile_weights.common.util import log
-from fragile_weights.common import util
 
 
 def get_activations_info(
@@ -352,13 +350,15 @@ def compute_and_save_la_dynamics(
 
     def eval_fn(some_model):
         acc_tasks = LLM_EVAL_ACC_TASKS if EVAL_ACC else None
+        eval_tasks = [
+            replace(t, batch_size=eval_batch_size) for t in LLM_EVAL_PPL_TASKS
+        ]
         return eval_ppl_and_acc(
             some_model,
             tokenizer=tokenizer,
             n_samples=n_samples,
             acc_tasks=acc_tasks,
-            ppl_tasks=LLM_EVAL_PPL_TASKS,
-            batch_size=eval_batch_size,
+            ppl_tasks=eval_tasks,
         )
 
     # TODO?: pass layer selection as a class instance

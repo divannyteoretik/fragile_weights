@@ -5,7 +5,7 @@ import time
 import numpy as np
 import torch
 import util
-from eval_util import eval_ppl_and_acc
+from fragile_weights.common.llm_util import eval_ppl_and_acc
 from global_config import (
     EVAL_ACC_TASKS,
     EVAL_PPL_TASKS,

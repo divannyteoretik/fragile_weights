@@ -3,15 +3,13 @@ import json
 
 import torch
 from transformers import (
-    AutoModelForCausalLM,
     AutoTokenizer,
     BatchEncoding,
     PreTrainedTokenizerBase,
     set_seed,
 )
 
-from fragile_weights.common.eval_util import get_llm_input_device
-from fragile_weights.common.util import log, torch_dtype
+from fragile_weights.common import llm_util
 from fragile_weights.grad_based.grad_helpers import (
     apply_sparse_removals,
     apply_sparse_removals_randomized,
@@ -19,6 +17,21 @@ from fragile_weights.grad_based.grad_helpers import (
 from fragile_weights.grad_based.run_simple_fragile_weights import (
     FragileWeightsLaunchResult,
 )
+
+
+# removal command is "rm [n_iterations]"
+# where [n_iteration] is an optional integer
+def n_removal_iterations_from_input(some_input: str) -> int | None:
+    split_inp = some_input.split()
+    if not split_inp or split_inp[0] != "rm":
+        return None
+    if len(split_inp) > 1:
+        try:
+            return int(split_inp[1])
+        except ValueError:
+            return None
+    # that was "rm" without a number => going through one removal iteration
+    return 1
 
 
 def main():
@@ -73,38 +86,22 @@ def main():
     if not isinstance(serialized_launch_result, dict):
         raise TypeError("launch result must be a JSON object")
     launch_result = FragileWeightsLaunchResult.model_validate(serialized_launch_result)
-    if launch_result.config.get("dense_mask_fraction", 0) > 0:
+    if launch_result.config.get("dense_fraction_per_iter", 0) > 0:
         raise ValueError(
             "dense-mask launch results are not supported: their masks are stored "
             "separately and cannot be reconstructed as sparse removals"
         )
 
-    model_path = launch_result.config["model"]
-    log.info("Loading model from %s", model_path)
-    model_kwargs = {
-        "dtype": torch_dtype(args.dtype),
-        "device_map": args.device_map,
-    }
-    try:
-        model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
-    except ValueError as error:
-        if "Unrecognized configuration class" not in str(error):
-            raise
-        try:
-            from transformers import AutoModelForImageTextToText
-        except ImportError:
-            raise error from None
-        log.warning(
-            "AutoModelForCausalLM does not support %s; trying "
-            "AutoModelForImageTextToText instead",
-            model_path,
-        )
-        model = AutoModelForImageTextToText.from_pretrained(
-            model_path,
-            **model_kwargs,
-        )
+    load_config = dict(launch_result.config)
+    load_config.update(
+        dtype=args.dtype,
+        device_map=args.device_map,
+        use_cache=not args.disable_cache,
+    )
+    model = llm_util.load_model(load_config)
     model.eval()
 
+    model_path = load_config["model"]
     loaded_tokenizer = AutoTokenizer.from_pretrained(model_path)
     if loaded_tokenizer is None:
         raise RuntimeError(f"failed to load tokenizer from {model_path}")
@@ -113,10 +110,9 @@ def main():
             f"unsupported tokenizer type: {type(loaded_tokenizer).__name__}"
         )
     tokenizer = loaded_tokenizer
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    llm_util.ensure_pad_token(tokenizer)
 
-    device = get_llm_input_device(model)
+    device = llm_util.get_llm_input_device(model)
     current_iteration = 0
     already_removed = {}
 
@@ -142,32 +138,36 @@ def main():
         print("=" * 100)
         inp = input("Enter a message or type 'rm' to remove weights\n\n>")
         print("-" * 100 + "\n")
+        if not inp:
+            continue
         if inp == "exit":
             break
 
-        if inp == "rm":
-            if current_iteration + 1 >= len(launch_result.history):
-                print("No more removal iterations are available.\n")
-                continue
+        n_removal_iters = n_removal_iterations_from_input(inp)
+        if n_removal_iters is not None:
+            for _ in range(n_removal_iters):
+                if current_iteration + 1 >= len(launch_result.history):
+                    print("No more removal iterations are available.\n")
+                    break
+                current_iteration += 1
+                selected_weights = launch_result.history[
+                    current_iteration
+                ].sparse_removed_params
+                if not selected_weights:
+                    raise ValueError(
+                        f"iteration {current_iteration} has no sparse removed "
+                        "parameters"
+                    )
 
-            current_iteration += 1
-            selected_weights = launch_result.history[
-                current_iteration
-            ].sparse_removed_params
-            if not selected_weights:
-                raise ValueError(
-                    f"iteration {current_iteration} has no sparse removed parameters"
-                )
-
-            if args.randomize:
-                apply_sparse_removals_randomized(
-                    model,
-                    selected_weights,
-                    already_removed,
-                    args.randomize_x_factor,
-                )
-            else:
-                apply_sparse_removals(model, selected_weights, already_removed)
+                if args.randomize:
+                    apply_sparse_removals_randomized(
+                        model,
+                        selected_weights,
+                        already_removed,
+                        args.randomize_x_factor,
+                    )
+                else:
+                    apply_sparse_removals(model, selected_weights, already_removed)
             continue
 
         messages = [{"role": "user", "content": inp}]

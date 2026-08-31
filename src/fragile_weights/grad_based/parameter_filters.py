@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Literal, TypeAlias
@@ -313,6 +314,39 @@ class ParamFilter:
 
         result = (base - selected) if self.inverse else selected
         return tuple(name for name in canonical if name in result)
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any] | object) -> "ParamFilter":
+        """Create a filter from a mapping, Namespace, or SimpleNamespace."""
+        if isinstance(config, Mapping):
+            values = config
+        else:
+            try:
+                values = vars(config)
+            except TypeError as error:
+                raise TypeError(
+                    "config must be a mapping or namespace-like object"
+                ) from error
+
+        filter_name = str(values.get("filter", "all"))
+        if filter_name != "custom":
+            try:
+                return FILTERS[filter_name]
+            except KeyError as error:
+                raise ValueError(f"unknown parameter filter: {filter_name}") from error
+
+        roles_value = values.get("filter_roles", "")
+        if isinstance(roles_value, str):
+            role_names = (item.strip() for item in roles_value.split(","))
+        else:
+            role_names = roles_value
+        roles = [PhysicalRole(role) for role in role_names if role]
+        return cls(
+            name="custom",
+            param_regex=values.get("filter_regex"),
+            roles=roles,
+            inverse=bool(values.get("filter_inverse", False)),
+        )
 
 
 FILTERS = {

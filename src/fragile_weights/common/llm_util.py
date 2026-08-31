@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
+from typing import Any, Mapping
 
 import numpy as np
 import torch
 from datasets import load_dataset
 from torch import nn
 from torch.utils.data import DataLoader
-from transformers import DataCollatorWithPadding, PreTrainedTokenizerBase
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    DataCollatorWithPadding,
+    PreTrainedTokenizerBase,
+)
 
-from fragile_weights.common.dataset_params import LLMDatasetParams
+from fragile_weights.common import util
+from fragile_weights.common.dataloader_params import LLMDataloaderParams
 from fragile_weights.common.lm_eval_cached import eval_tasks_cached
 from fragile_weights.common.util import log
 
@@ -18,6 +25,39 @@ LLM_DATASET_CACHE = {}
 LLM_RAW_DATASET_CACHE = {}
 
 LLMBatch = dict[str, torch.Tensor]
+
+
+def load_model(config: Mapping[str, Any] | object) -> torch.nn.Module:
+    """Load a causal (or multimodal causal) model from CLI-like config."""
+    values = util.config_to_dict(config)
+    model_name = values["model"]
+    model_config = AutoConfig.from_pretrained(model_name)
+    if hasattr(model_config, "use_cache"):
+        model_config.use_cache = bool(values.get("use_cache", True))
+
+    model_kwargs = {
+        "config": model_config,
+        "dtype": util.torch_dtype(values.get("dtype", "bfloat16")),
+        "device_map": values.get("device_map", "auto"),
+    }
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
+    except ValueError as error:
+        if "Unrecognized configuration class" not in str(error):
+            raise
+        try:
+            from transformers import AutoModelForImageTextToText
+        except ImportError:
+            raise error from None
+        log.warning(
+            "AutoModelForCausalLM does not support %s; trying "
+            "AutoModelForImageTextToText",
+            model_name,
+        )
+        model = AutoModelForImageTextToText.from_pretrained(model_name, **model_kwargs)
+
+    model.eval()
+    return model
 
 
 def get_llm_input_device(model: nn.Module) -> torch.device:
@@ -30,53 +70,53 @@ def get_llm_input_device(model: nn.Module) -> torch.device:
 
 
 def get_llm_dataset(
-    dsp: LLMDatasetParams,
+    dlp: LLMDataloaderParams,
     cache=True,
 ):
-    if cache and dsp in LLM_DATASET_CACHE:
-        return LLM_DATASET_CACHE[dsp]
+    if cache and dlp in LLM_DATASET_CACHE:
+        return LLM_DATASET_CACHE[dlp]
 
-    raw_key = (dsp.path, dsp.config, dsp.column, dsp.split)
+    raw_key = (dlp.path, dlp.config, dlp.column, dlp.split)
     if cache and raw_key in LLM_RAW_DATASET_CACHE:
         dataset = LLM_RAW_DATASET_CACHE[raw_key]
     else:
-        log.info(f"loading dataset: {dsp=}")
-        dataset = load_dataset(path=dsp.path, config=dsp.config)[dsp.split]
+        log.info(f"loading dataset: {dlp=}")
+        dataset = load_dataset(path=dlp.path, config=dlp.config)[dlp.split]
         log.info(f"dataset: {dataset}")
         if cache:
             LLM_RAW_DATASET_CACHE[raw_key] = dataset
-    if dsp.offset is not None:
-        start = max(0, dsp.offset)
+    if dlp.offset is not None:
+        start = max(0, dlp.offset)
         end = (
             dataset.num_rows
-            if dsp.n_samples is None
-            else min(dataset.num_rows, start + dsp.n_samples)
+            if dlp.n_samples is None
+            else min(dataset.num_rows, start + dlp.n_samples)
         )
         if start >= dataset.num_rows:
             raise ValueError(
                 f"dataset offset {start} is beyond {dataset.num_rows} rows"
             )
         dataset = dataset.select(range(start, end))
-    elif dsp.n_samples is not None:
+    elif dlp.n_samples is not None:
         # Deterministic sampled regime when no explicit contiguous offset was
-        # requested. Persisting DatasetParams reproduces the selected row order.
-        dataset = dataset.shuffle(seed=dsp.seed).select(
-            range(min(dataset.num_rows, dsp.n_samples))
+        # requested. Persisting DataloaderParams reproduces the selected row order.
+        dataset = dataset.shuffle(seed=dlp.seed).select(
+            range(min(dataset.num_rows, dlp.n_samples))
         )
-    if dsp.n_samples is not None and dataset.num_rows < dsp.n_samples:
+    if dlp.n_samples is not None and dataset.num_rows < dlp.n_samples:
         log.warning(
             "requested %d samples but selected only %d",
-            dsp.n_samples,
+            dlp.n_samples,
             dataset.num_rows,
         )
 
     if cache:
-        LLM_DATASET_CACHE[dsp] = dataset
+        LLM_DATASET_CACHE[dlp] = dataset
 
     return dataset
 
 
-def _ensure_pad_token(tokenizer: PreTrainedTokenizerBase) -> None:
+def ensure_pad_token(tokenizer: PreTrainedTokenizerBase) -> None:
     if tokenizer.pad_token is not None:
         return
     if tokenizer.eos_token is not None:
@@ -89,20 +129,19 @@ def _ensure_pad_token(tokenizer: PreTrainedTokenizerBase) -> None:
 
 
 def make_llm_padded_dataloader(
-    dsp: LLMDatasetParams,
+    dlp: LLMDataloaderParams,
     tokenizer: PreTrainedTokenizerBase,
-    batch_size: int,
     device: torch.device | str | None = None,
 ) -> DataLoader:
-    _ensure_pad_token(tokenizer)
-    dataset = get_llm_dataset(dsp)
+    ensure_pad_token(tokenizer)
+    dataset = get_llm_dataset(dlp)
 
     def tokenize(batch):
         encodings = tokenizer(
-            batch[dsp.column],
+            batch[dlp.column],
             add_special_tokens=False,
-            truncation=bool(dsp.max_length),
-            max_length=dsp.max_length,
+            truncation=bool(dlp.max_length),
+            max_length=dlp.max_length,
         )
         if tokenizer.bos_token_id is not None:
             encodings["input_ids"] = [
@@ -125,7 +164,7 @@ def make_llm_padded_dataloader(
             else {name: value.to(device) for name, value in batch.items()}
         )
 
-    return DataLoader(ds, batch_size=batch_size, collate_fn=collate)
+    return DataLoader(ds, batch_size=dlp.batch_size, collate_fn=collate)
 
 
 def llm_loss_and_tokens(
@@ -164,14 +203,12 @@ def perplexity(model: nn.Module, batches: Iterable[LLMBatch]):
 def compute_perplexity(
     model: nn.Module,
     tokenizer: PreTrainedTokenizerBase,
-    dsp: LLMDatasetParams,
-    batch_size: int,
+    dlp: LLMDataloaderParams,
     cache=True,
 ):
     batches = make_llm_padded_dataloader(
-        dsp,
+        dlp,
         tokenizer,
-        batch_size,
         device=get_llm_input_device(model),
     )
     return perplexity(model, batches)
@@ -182,19 +219,16 @@ def eval_ppl_and_acc(
     tokenizer,
     n_samples,
     acc_tasks: list[str],
-    ppl_tasks: list[LLMDatasetParams],
-    batch_size: int,
+    ppl_tasks: list[LLMDataloaderParams],
 ):
     log.info("performing evaluation")
     start_time = time.time()
     ppl_results = {}
     for task in ppl_tasks:
-        ppl_results[task.path] = compute_perplexity(
-            model, tokenizer, dsp=task, batch_size=batch_size
-        )
+        ppl_results[task.path] = compute_perplexity(model, tokenizer, dlp=task)
 
     log.info(f"============= ppl_results: {ppl_results}")
-    mean_ppl = sum(ppl_results.values()) / len(ppl_results)
+    mean_ppl = sum(ppl_results.values()) / len(ppl_results) if ppl_results else None
     log.info(f"============= mean_ppl: {mean_ppl}")
 
     mean_acc = None

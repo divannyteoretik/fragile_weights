@@ -1,10 +1,16 @@
 import enum
 
-from fragile_weights.common.eval_util import (
-    LLMDatasetParams,
-    build_llm_inputs,
-)
+from fragile_weights.common.dataloader_params import LLMDataloaderParams
+from fragile_weights.common.llm_util import make_llm_padded_dataloader
 from fragile_weights.config.dataset_configs import CALIB_CODEPARROT_PARAMS
+
+
+def _build_llm_inputs(tokenizer, dsp: LLMDataloaderParams):
+    """Build the CPU tensors needed by the legacy activation-based API."""
+    batch_size = dsp.n_samples if dsp.n_samples is not None else 1
+    batches = make_llm_padded_dataloader(dsp, tokenizer, batch_size=batch_size)
+    batch = next(iter(batches))
+    return batch["input_ids"], batch["attention_mask"]
 
 
 class InputTokensType(enum.Enum):
@@ -32,11 +38,13 @@ def _first_unpadded_sequence(input_ids, attention_mask) -> list[int]:
 def get_calib_input_tokens(
     tokenizer,
     input_tokens_type: InputTokensType,
-    llm_dataset_params: LLMDatasetParams | None = None,
+    llm_dataloader_params: LLMDataloaderParams | None = None,
 ):
 
-    if llm_dataset_params is not None:
-        input_ids, attention_mask = build_llm_inputs(tokenizer, llm_dataset_params)
+    if llm_dataloader_params is not None:
+        input_ids, attention_mask = _build_llm_inputs(
+            tokenizer, llm_dataloader_params
+        )
         return _first_unpadded_sequence(input_ids, attention_mask)
 
     bos_or_0 = tokenizer.bos_token_id or 0
@@ -47,7 +55,7 @@ def get_calib_input_tokens(
     elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
         input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
     elif input_tokens_type == InputTokensType.CODEPARROT_DATASET:
-        input_ids, attention_mask = build_llm_inputs(
+        input_ids, attention_mask = _build_llm_inputs(
             tokenizer, CALIB_CODEPARROT_PARAMS
         )
         input_tokens = _first_unpadded_sequence(input_ids, attention_mask)
