@@ -41,6 +41,9 @@ def load_model(config: Mapping[str, Any] | object) -> torch.nn.Module:
         "dtype": util.torch_dtype(values.get("dtype", "bfloat16")),
         "device_map": values.get("device_map", "auto"),
     }
+    attn_implementation = values.get("attn_implementation")
+    if attn_implementation is not None:
+        model_kwargs["attn_implementation"] = attn_implementation
     try:
         model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
     except ValueError as error:
