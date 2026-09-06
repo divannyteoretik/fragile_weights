@@ -115,45 +115,41 @@ def select_sparse_global_topk(
     parameters = dict(model.named_parameters())
     parameter_infos = get_parameter_infos(model)
     candidates: list[tuple[torch.Tensor, torch.Tensor, str]] = []
-    for name in parameter_names:
-        parameter = parameters[name]
-        if parameter.grad is None:
-            continue
-        weight = parameter.detach().reshape(-1)
-        grad = parameter.grad.detach().reshape(-1)
+    for name, chunk_start, chunk_end, scores, eligible in _iter_eligible_scores(
+        model, parameter_names, score_fn, chunk_size
+    ):
         removed = already_removed.get(name, set())
-        for chunk_start in range(0, parameter.numel(), chunk_size):
-            chunk_end = min(chunk_start + chunk_size, parameter.numel())
-            scores = (
-                score_fn(grad[chunk_start:chunk_end], weight[chunk_start:chunk_end])
-                .detach()
-                .float()
-            )
-            if removed:
-                local_removed = [
-                    index - chunk_start
-                    for index in removed
-                    if chunk_start <= index < chunk_end
-                ]
-                if local_removed:
-                    scores[
-                        torch.tensor(
-                            local_removed, device=scores.device, dtype=torch.long
-                        )
-                    ] = -torch.inf
-            local_k = min(k, scores.numel())
-            values, indices = torch.topk(scores, local_k)
-            finite = torch.isfinite(values)
-            if finite.any():
-                candidates.append(
-                    (
-                        values[finite].cpu(),
-                        (indices[finite] + chunk_start).cpu(),
-                        name,
-                    )
+        if removed:
+            local_removed = [
+                index - chunk_start
+                for index in removed
+                if chunk_start <= index < chunk_end
+            ]
+            if local_removed:
+                local_removed_tensor = torch.tensor(
+                    local_removed, device=eligible.device, dtype=torch.long
                 )
+                eligible[local_removed_tensor] = False
+
+        eligible_count = int(eligible.sum())
+        if eligible_count == 0:
+            continue
+
+        # Ineligible entries are masked before topk so they cannot crowd out
+        # eligible candidates. Limiting local_k to eligible_count guarantees
+        # that topk returns no masked -inf entries.
+        masked_scores = scores.masked_fill(~eligible, -torch.inf)
+        local_k = min(k, eligible_count)
+        values, indices = torch.topk(masked_scores, local_k)
+        candidates.append(
+            (
+                values.cpu(),
+                (indices + chunk_start).cpu(),
+                name,
+            )
+        )
     if not candidates:
-        raise RuntimeError("no finite gradient scores were produced")
+        raise RuntimeError("no eligible gradient scores were produced")
 
     # topk returns _ordered_ results, and we use that to
     # take the max (the first elem) of top-k scores from all parameters
@@ -275,6 +271,7 @@ def apply_sparse_removals(
     selected: Sequence[WeightInfo],
     already_removed: dict[str, set[int]],
 ) -> dict[str, int]:
+    log.info(f"removing {selected}")
     parameters = dict(model.named_parameters())
     counts: dict[str, int] = {}
     grouped: dict[str, list[int]] = {}
@@ -590,15 +587,17 @@ class MaskArtifact(BaseModel):
         return cls(directory=directory, record_dict=records)
 
 
-def _iter_finite_scores(
+def _iter_eligible_scores(
     model: nn.Module,
     parameter_names: tuple[str, ...],
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     chunk_size: int,
 ):
-    """Yield `(name, start, end, scores, valid)` per chunk.
+    """Yield `(name, start, end, scores, eligible)` per chunk.
 
-    Non-finite scores and zero weights are ineligible. Scores are recomputed on
+    Raise ValueError on non-finite scores (the result is invalid anyway in this case).
+
+    Zero weights are ineligible. Scores are recomputed on
     each scan, so nothing but one chunk is ever held in memory.
     """
     parameters = dict(model.named_parameters())
@@ -614,16 +613,28 @@ def _iter_finite_scores(
             scores = score_fn(grad[start:end], weight[start:end]).detach().float()
 
             # log.info("torch.sum(scores): %d", torch.sum(scores))
-            valid = torch.isfinite(scores)
-            # log.info("torch.sum(valid): %d", torch.sum(valid))
+            finite = torch.isfinite(scores)
+            if not finite.all():
+                nonfinite_indices = (~finite).nonzero(as_tuple=False).flatten()
+                raise ValueError(
+                    f"non-finite scores for {name} at local indices "
+                    f"{nonfinite_indices[:20].tolist()}"
+                )
+            # log.info("torch.sum(finite): %d", torch.sum(finite))
             # log.info("torch.numel(scores): %d", torch.numel(scores))
 
             # already-removed weights are zeroed, so treat any w==0 as ineligible.
             # this prevents them from being re-selected (and, for scores whose
             # maximum is attained at w==0 such as neg_abs_grad_x_w, avoids a
             # huge tie pile at the top-k threshold).
-            valid &= weight[start:end] != 0
-            yield name, start, end, scores, valid
+            # Yes, it makes more sense to set a different (non-zero) value for
+            # "removing" a weight on some layers (e.g., in gemma norms)
+            # and it also makes even more sense to simply add grads instead of
+            # zeroing weights. We remove weights to make this work similar to
+            # "super weights" and "massive weights" and don't add custom logic
+            # per layers to keep it simple
+            eligible = weight[start:end] != 0
+            yield name, start, end, scores, eligible
 
 
 def get_global_topk_threshold(
@@ -649,7 +660,7 @@ def get_global_topk_threshold(
     """
 
     def scan():
-        return _iter_finite_scores(model, parameter_names, score_fn, chunk_size)
+        return _iter_eligible_scores(model, parameter_names, score_fn, chunk_size)
 
     n_finite = 0
     lo = math.inf
@@ -758,7 +769,7 @@ def make_dense_global_topk_mask_generator(
     )
 
     greater = 0
-    for _, _, _, scores, valid in _iter_finite_scores(
+    for _, _, _, scores, valid in _iter_eligible_scores(
         model, parameter_names, score_fn, chunk_size
     ):
         s = scores[valid]
@@ -785,7 +796,7 @@ def make_dense_global_topk_mask_generator(
             end = min(start + chunk_size, numel)
             scores = score_fn(grad[start:end], weight[start:end]).detach().float()
             valid = torch.isfinite(scores)
-            # keep this eligibility rule identical to _iter_finite_scores so the
+            # keep this eligibility rule identical to _iter_eligible_scores so the
             # threshold and this selection pass agree on exactly k entries
             valid &= weight[start:end] != 0
             chosen = valid & (scores > tau)
