@@ -23,7 +23,18 @@ dependencies = [
     "torch>=2.7.0",
     "torchmetrics>=1.7.4",
     "torchvision>=0.28.0",
-    "transformers==5.10.0", # TODO: set to >= 5.10.0? 5.14.0 hangs on mac systems
+
+    # (relevant at least for gpt2)
+    # If you have exploding grads on mac
+    # or the script silently exist
+    # or it hangs
+    # then you can use an older version of transformers
+    # Alternatively, pass --dtype float32 as a fix for silent exist/hangs
+    # and add --cpu as a fix for exploding grads
+    # "transformers==5.6.0",
+
+    "transformers>=5.16.0",
+
     "triton>=3.4.0; sys_platform =='linux'",
 ]
 
