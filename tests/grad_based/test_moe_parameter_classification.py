@@ -18,7 +18,7 @@ from transformers import (
     Qwen2MoeConfig,
 )
 
-from fragile_weights.grad_based.parameter_filters import (
+from fragile_weights.grad_based.base.parameter_filters import (
     PhysicalRole,
     TransformerParameterAttributes,
     _is_experts_module,

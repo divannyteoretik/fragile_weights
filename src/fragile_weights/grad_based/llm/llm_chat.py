@@ -10,13 +10,11 @@ from transformers import (
 )
 
 from fragile_weights.common import llm_util
-from fragile_weights.grad_based.grad_helpers import (
+from fragile_weights.grad_based.base.grad_helpers import (
     apply_sparse_removals,
     apply_sparse_removals_randomized,
 )
-from fragile_weights.grad_based.run_simple_fragile_weights import (
-    FragileWeightsLaunchResult,
-)
+from fragile_weights.grad_based.results import FragileWeightsLaunchResult
 
 
 # removal command is "rm [n_iterations]"

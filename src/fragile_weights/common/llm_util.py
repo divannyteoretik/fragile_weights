@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 import numpy as np
 import torch
 from datasets import load_dataset
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -18,6 +18,7 @@ from transformers import (
 
 from fragile_weights.common import util
 from fragile_weights.common.dataloader_params import LLMDataloaderParams
+from fragile_weights.common.dataset_util import select_samples
 from fragile_weights.common.lm_eval_cached import eval_tasks_cached
 from fragile_weights.common.util import log
 
@@ -76,37 +77,22 @@ def get_llm_dataset(
     if cache and dlp in LLM_DATASET_CACHE:
         return LLM_DATASET_CACHE[dlp]
 
-    raw_key = (dlp.path, dlp.config, dlp.column, dlp.split)
+    raw_key = (dlp.path, dlp.name, dlp.column, dlp.split)
     if cache and raw_key in LLM_RAW_DATASET_CACHE:
         dataset = LLM_RAW_DATASET_CACHE[raw_key]
     else:
         log.info(f"loading dataset: {dlp=}")
-        dataset = load_dataset(path=dlp.path, config=dlp.config)[dlp.split]
+        dataset = load_dataset(path=dlp.path, name=dlp.name)[dlp.split]
         log.info(f"dataset: {dataset}")
         if cache:
             LLM_RAW_DATASET_CACHE[raw_key] = dataset
-    if dlp.offset is not None:
-        start = max(0, dlp.offset)
-        end = (
-            dataset.num_rows
-            if dlp.n_samples is None
-            else min(dataset.num_rows, start + dlp.n_samples)
-        )
-        if start >= dataset.num_rows:
-            raise ValueError(
-                f"dataset offset {start} is beyond {dataset.num_rows} rows"
-            )
-        dataset = dataset.select(range(start, end))
-    elif dlp.n_samples is not None:
-        # Deterministic sampled regime when no explicit contiguous offset was
-        # requested. Persisting DataloaderParams reproduces the selected row order.
-        dataset = dataset.shuffle(seed=dlp.seed).select(
-            range(min(dataset.num_rows, dlp.n_samples))
-        )
-    if dlp.n_samples is not None and dataset.num_rows < dlp.n_samples:
+    row_n_samples = None if dlp.is_single_document else dlp.n_samples
+    if not dlp.is_single_document:
+        dataset = select_samples(dataset, dlp)
+    if row_n_samples is not None and dataset.num_rows < row_n_samples:
         log.warning(
             "requested %d samples but selected only %d",
-            dlp.n_samples,
+            row_n_samples,
             dataset.num_rows,
         )
 
@@ -153,7 +139,38 @@ def make_llm_padded_dataloader(
             ]
         return encodings
 
-    ds = dataset.map(tokenize, batched=True, remove_columns=dataset.column_names)
+    if dlp.is_single_document:
+        if dataset.num_rows != 1:
+            raise ValueError(
+                f"expected one document, but dataset has {dataset.num_rows} rows"
+            )
+        if dlp.max_length <= 0:
+            raise ValueError("max_length must be positive for a single document")
+        token_ids = tokenizer(dataset[0][dlp.column], add_special_tokens=False)[
+            "input_ids"
+        ]
+        chunk_offset = max(0, dlp.offset or 0)
+        start = chunk_offset * dlp.max_length
+        available = max(0, len(token_ids) - start) // dlp.max_length
+        n_samples = dlp.n_samples if dlp.n_samples is not None else available
+        if n_samples < 0 or n_samples > available:
+            raise ValueError(
+                f"requested {n_samples} chunks but only {available} are available"
+            )
+        end = start + n_samples * dlp.max_length
+        samples: list[dict[str, list[int]]] = []
+        for i in range(start, end, dlp.max_length):
+            input_ids = token_ids[i : i + dlp.max_length]
+            if tokenizer.bos_token_id is not None:
+                input_ids = [tokenizer.bos_token_id, *input_ids]
+            samples.append(
+                {"input_ids": input_ids, "attention_mask": [1] * len(input_ids)}
+            )
+        # DataLoader accepts indexable sequences at runtime, but its annotation
+        # requires the nominal Dataset type.
+        ds = cast(Dataset[dict[str, list[int]]], samples)
+    else:
+        ds = dataset.map(tokenize, batched=True, remove_columns=dataset.column_names)
     collator = DataCollatorWithPadding(tokenizer=tokenizer, return_tensors="pt")
 
     def collate(samples):

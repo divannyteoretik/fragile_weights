@@ -1,7 +1,7 @@
 import torch
 import torch.nn as nn
 
-from fragile_weights.grad_based.act_helpers import (
+from fragile_weights.grad_based.base.act_helpers import (
     ActivationTopKCollector,
     transformer_dim_reduction,
 )
@@ -38,9 +38,10 @@ def test_collector_uses_custom_reduction_and_deduplicates_coordinates():
         calls.append((model_name, module_name))
         return activations.abs().amax(dim=0)
 
-    model = nn.Sequential(nn.Linear(2, 2, bias=False))
+    linear = nn.Linear(2, 2, bias=False)
+    model = nn.Sequential(linear)
     with torch.no_grad():
-        model[0].weight.copy_(torch.eye(2))
+        linear.weight.copy_(torch.eye(2))
 
     collector = ActivationTopKCollector(
         model=model,

@@ -3,7 +3,7 @@ import torch.nn as nn
 from transformers import AutoModelForCausalLM, GPT2Config, LlamaConfig, OPTConfig
 from transformers.pytorch_utils import Conv1D
 
-from fragile_weights.grad_based.parameter_filters import (
+from fragile_weights.grad_based.base.parameter_filters import (
     FILTERS,
     ConvNetParameterAttributes,
     ModuleRole,
@@ -48,6 +48,33 @@ def test_conv_parameter_info_contains_convnet_attributes():
     assert info.attributes.is_pointwise
     assert not info.attributes.is_depthwise
     assert ParameterInfo.from_serializable(info.to_serializable()) == info
+
+
+def test_all_conv_filter_selects_only_convolution_parameters():
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, kernel_size=3),
+        nn.BatchNorm2d(8),
+        nn.Flatten(),
+        nn.Linear(8, 2),
+    )
+
+    assert FILTERS["all_conv"].resolve(model) == ("0.weight", "0.bias")
+
+
+def test_all_norms_filter_selects_batch_norm_parameters():
+    model = nn.Sequential(nn.Conv2d(3, 8, kernel_size=3), nn.BatchNorm2d(8))
+
+    assert FILTERS["all_norms"].resolve(model) == ("1.weight", "1.bias")
+
+
+def test_named_filter_can_be_inverted_from_config():
+    model = nn.Sequential(nn.Conv2d(3, 8, kernel_size=3), nn.BatchNorm2d(8))
+    param_filter = ParamFilter.from_config(
+        {"filter": "all_norms", "filter_inverse": True}
+    )
+
+    assert param_filter.inverse
+    assert param_filter.resolve(model) == ("0.weight", "0.bias")
 
 
 def test_tied_linear_filter_returns_the_canonical_parameter_name():

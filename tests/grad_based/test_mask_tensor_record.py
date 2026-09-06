@@ -2,13 +2,14 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
-from fragile_weights.grad_based.grad_helpers import (
+
+from fragile_weights.grad_based.base.grad_helpers import (
     MaskArtifact,
     MaskTensorRecord,
     apply_global_topk_masks,
     make_dense_global_topk_mask_generator,
 )
-from fragile_weights.grad_based.parameter_filters import get_parameter_infos
+from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
 
 
 def test_mask_record_uses_parameter_info_and_round_trips(tmp_path):
@@ -135,10 +136,11 @@ def test_dense_global_topk_mask_removes_expected_weights(
 
 
 def test_randomized_apply_removes_exact_count_from_loaded_artifact(tmp_path):
-    model = nn.Sequential(nn.Linear(5, 2, bias=False))
+    linear = nn.Linear(5, 2, bias=False)
+    model = nn.Sequential(linear)
     with torch.no_grad():
-        model[0].weight.fill_(1)
-        model[0].weight.reshape(-1)[0] = 0
+        linear.weight.fill_(1)
+        linear.weight.reshape(-1)[0] = 0
 
     parameter_info = get_parameter_infos(model)["0.weight"]
     keep_mask = np.ones(parameter_info.shape, dtype=bool)
@@ -153,7 +155,7 @@ def test_randomized_apply_removes_exact_count_from_loaded_artifact(tmp_path):
     loaded = MaskArtifact.load(tmp_path)
     removal_info = loaded.randomized_apply(model, seed=123)
     assert removal_info.rm_info["0.weight"].n_removed == 2
-    assert int(model[0].weight.eq(0).sum()) == 3
+    assert int(linear.weight.eq(0).sum()) == 3
 
 
 def test_randomized_apply_seed_is_reproducible(tmp_path):
@@ -171,10 +173,10 @@ def test_randomized_apply_seed_is_reproducible(tmp_path):
         },
     )
 
-    models = [nn.Sequential(nn.Linear(5, 2, bias=False)) for _ in range(2)]
-    for model in models:
+    layers = [nn.Linear(5, 2, bias=False) for _ in range(2)]
+    for linear in layers:
         with torch.no_grad():
-            model[0].weight.fill_(1)
-        artifact.randomized_apply(model, seed=987)
+            linear.weight.fill_(1)
+        artifact.randomized_apply(nn.Sequential(linear), seed=987)
 
-    assert torch.equal(models[0][0].weight, models[1][0].weight)
+    assert torch.equal(layers[0].weight, layers[1].weight)

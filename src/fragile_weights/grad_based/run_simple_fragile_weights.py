@@ -16,60 +16,26 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from pydantic import BaseModel
 
 from fragile_weights import RESULTS_DIR
-from fragile_weights.common import llm_util, util
+from fragile_weights.common import util
 from fragile_weights.common.util import log
-from fragile_weights.config.dataset_configs import LLM_EVAL_ACC_TASKS
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
-from fragile_weights.grad_based.act_helpers import ActivationTopKCollector
-from fragile_weights.grad_based.grad_helpers import (
-    MaskArtifact,
-    ParameterRemovalInfo,
-    WeightInfo,
+from fragile_weights.grad_based.add_args_dict import ADD_ARGS_DICT
+from fragile_weights.grad_based.base.grad_helpers import (
     apply_global_topk_masks,
     apply_sparse_removals,
     get_sparse_param_removal_info,
     make_dense_global_topk_mask_generator,
     select_sparse_global_topk,
 )
-from fragile_weights.grad_based.grad_score_fn import GRAD_SCORE_FN
-from fragile_weights.grad_based.llm_adapter import (
-    LLMModelAdapter,
-    LLMModelAdapterConfig,
+from fragile_weights.grad_based.base.grad_score_fn import GRAD_SCORE_FN
+from fragile_weights.grad_based.base.model_adapter import ModelAdapter
+from fragile_weights.grad_based.model_adapter_dict import MODEL_ADAPTER_DICT
+from fragile_weights.grad_based.results import (
+    FragileWeightsIterationResult,
+    FragileWeightsLaunchResult,
 )
-from fragile_weights.grad_based.model_adapter import ModelAdapter
-from fragile_weights.grad_based.parameter_filters import ParamFilter
-
-
-class FragileWeightsIterationResult(BaseModel):
-    iteration: int
-
-    sparse_removed_params: list[WeightInfo] | None
-    dense_removed_params: MaskArtifact | None
-
-    act_collector: ActivationTopKCollector | None
-    rm_param_stats: ParameterRemovalInfo | None
-
-    eval_result: dict[str, Any] | None
-
-    def short_summary(self) -> str:
-        total_removed = (
-            sum(info.n_removed for info in self.rm_param_stats.rm_info.values())
-            if self.rm_param_stats is not None
-            else 0
-        )
-        summary = f"removed {total_removed} params"
-        if self.act_collector is not None:
-            topk_act = self.act_collector.get_topk_global()
-            summary += f", topk act: {topk_act}"
-        return summary
-
-
-class FragileWeightsLaunchResult(BaseModel):
-    config: dict[str, Any]
-    history: list[FragileWeightsIterationResult]
 
 
 # at least one of sparse_k_per_iter or dense_fraction_per_iter must be set
@@ -170,7 +136,7 @@ def run_simple_fragile_weights(
 
     log.info("=" * 100)
     log.info(
-        "scope: tensors=%d elements=%d total_elements=%d fraction=%.2f",
+        "scope: tensors=%d elements=%d total_elements=%d fraction=%.4f",
         len(parameter_names),
         n_kept_elements,
         n_total_elements,
@@ -181,6 +147,8 @@ def run_simple_fragile_weights(
     launch_config = dict(additional_meta or {})
     launch_config.update(asdict(experiment_config))
     launch_result = FragileWeightsLaunchResult(config=launch_config, history=[])
+    zeroth_eval = adapter.evaluate()
+    log.info("baseline eval: %s", zeroth_eval)
     launch_result.history.append(
         FragileWeightsIterationResult(
             iteration=0,
@@ -188,7 +156,7 @@ def run_simple_fragile_weights(
             dense_removed_params=None,
             rm_param_stats=None,
             act_collector=adapter.collect_topk_act(),
-            eval_result=adapter.evaluate(),
+            eval_result=zeroth_eval,
         )
     )
     util.write_json(launch_result.model_dump(mode="json"), result_path)
@@ -277,25 +245,26 @@ def main() -> None:
     parser.add_argument(
         "--device-map", choices=["cuda", "auto", "cpu", "mps"], default="auto"
     )
+    parser.add_argument("--streaming", action="store_true")
+    parser.add_argument(
+        "--streaming-cache-dir", type=Path, default=Path(".dataset_cache")
+    )
+
+    parser.add_argument("--mode", choices=sorted(MODEL_ADAPTER_DICT), default="llm")
 
     # set act-samples to 0 to disable large activation collection
     parser.add_argument("--act-samples", type=int, default=10)
-    parser.add_argument("--act-max-length", type=int, default=256)
     parser.add_argument("--act-bs", type=int, default=1)
     parser.add_argument("--act-topk-k", type=int, default=10)
 
     parser.add_argument("--calib-samples", type=int, default=8)
-    parser.add_argument("--calib-max-length", type=int, default=256)
     parser.add_argument("--calib-bs", type=int, default=1)
 
     # If set, gradients are collected on the entire adapter target model;
     # otherwise, only parameters selected by the filter require gradients.
     parser.add_argument("--all-grads-on-collection", action="store_true")
 
-    parser.add_argument("--use-cache", action="store_true")
-
     parser.add_argument("--eval-samples", type=int, default=25)
-    parser.add_argument("--eval-max-length", type=int, default=256)
     parser.add_argument("--eval-bs", type=int, default=1)
 
     parser.add_argument("--filter", default="all")
@@ -314,7 +283,6 @@ def main() -> None:
     )
     parser.add_argument("--score-chunk-size", type=int, default=4_000_000)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--accuracy-tasks", nargs="*", default=LLM_EVAL_ACC_TASKS)
 
     # if set, we modify k% of the selected weights that have the highest score values
     parser.add_argument("--dense-fraction-per-iter", type=float, default=0.0)
@@ -326,6 +294,14 @@ def main() -> None:
 
     parser.add_argument("--save-mask-artifact", action="store_true")
 
+    # Discover the selected modality without triggering required-argument or
+    # --help handling on the full parser, then register modality-specific options.
+    mode_parser = argparse.ArgumentParser(add_help=False)
+    mode_parser.add_argument(
+        "--mode", choices=sorted(MODEL_ADAPTER_DICT), default="llm"
+    )
+    mode_args, _ = mode_parser.parse_known_args()
+    ADD_ARGS_DICT[mode_args.mode](parser)
     args = parser.parse_args()
 
     # if we set dense mode, unset default sparse mode
@@ -333,12 +309,11 @@ def main() -> None:
         args.sparse_k_per_iter = 0
 
     full_config = util.config_to_dict(args)
-
     experiment_config = FragileWeightsConfig.from_config(full_config)
 
     res_fname = args.out_file
     if res_fname is None:
-        res_fname = make_default_res_fname(vars(args))
+        res_fname = make_default_res_fname(full_config)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -360,12 +335,8 @@ def main() -> None:
     # torch.backends.cuda.enable_mem_efficient_sdp(False)
     # torch.backends.cuda.enable_math_sdp(True)
 
-    param_filter = ParamFilter.from_config(args)
-
     log.info("creating model")
-    model = llm_util.load_model(args)
-    adapter_config = LLMModelAdapterConfig.from_config(args)
-    adapter: ModelAdapter = LLMModelAdapter(model, param_filter, adapter_config)
+    adapter = MODEL_ADAPTER_DICT[args.mode].from_config(args)
 
     run_simple_fragile_weights(
         adapter,

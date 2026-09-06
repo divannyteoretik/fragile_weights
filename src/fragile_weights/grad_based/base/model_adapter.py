@@ -9,14 +9,14 @@ import torch
 import torch.nn as nn
 
 from fragile_weights.common.util import log
-from fragile_weights.grad_based.act_helpers import (
+from fragile_weights.grad_based.base.act_helpers import (
     ActivationForwardFn,
     ActivationTopKCollector,
     DimReductionFn,
     transformer_dim_reduction,
 )
-from fragile_weights.grad_based.grad_helpers import collect_loss_gradients
-from fragile_weights.grad_based.parameter_filters import ParamFilter
+from fragile_weights.grad_based.base.grad_helpers import collect_loss_gradients
+from fragile_weights.grad_based.base.parameter_filters import ParamFilter
 
 Batch = Any
 GradLossFn = Callable[[Any, Batch], torch.Tensor]

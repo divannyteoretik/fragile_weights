@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal, TypeAlias
 
@@ -32,6 +32,17 @@ CONV_LIKE = (
     nn.ConvTranspose1d,
     nn.ConvTranspose2d,
     nn.ConvTranspose3d,
+)
+NORM_LIKE = (
+    nn.LayerNorm,
+    nn.GroupNorm,
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+    nn.SyncBatchNorm,
+    nn.InstanceNorm1d,
+    nn.InstanceNorm2d,
+    nn.InstanceNorm3d,
 )
 ConvModule: TypeAlias = (
     nn.Conv1d
@@ -151,10 +162,10 @@ def _is_experts_module(module: nn.Module) -> bool:
 
 
 def _is_norm_module(module: nn.Module) -> bool:
-    # Transformers has many architecture-local RMSNorm classes. Their stable
-    # common API is their class name.
+    # Transformers has many architecture-local normalization classes. Their
+    # stable common API is their class name.
     class_name = type(module).__name__.lower()
-    return isinstance(module, nn.LayerNorm) or class_name.endswith(
+    return isinstance(module, NORM_LIKE) or class_name.endswith(
         ("layernorm", "rmsnorm")
     )
 
@@ -331,9 +342,12 @@ class ParamFilter:
         filter_name = str(values.get("filter", "all"))
         if filter_name != "custom":
             try:
-                return FILTERS[filter_name]
+                param_filter = FILTERS[filter_name]
             except KeyError as error:
                 raise ValueError(f"unknown parameter filter: {filter_name}") from error
+            return replace(
+                param_filter, inverse=bool(values.get("filter_inverse", False))
+            )
 
         roles_value = values.get("filter_roles", "")
         if isinstance(roles_value, str):
@@ -351,14 +365,15 @@ class ParamFilter:
 
 FILTERS = {
     "all": ParamFilter("all"),
-    "transformer_block": ParamFilter("transformer_block", block_only=True),
     "all_linear": ParamFilter("all_linear", roles=[PhysicalRole.LINEAR]),
+    "all_conv": ParamFilter("all_conv", roles=[PhysicalRole.CONV]),
+    "all_norms": ParamFilter("all_norms", roles=[PhysicalRole.NORM]),
+    "transformer_block": ParamFilter("transformer_block", block_only=True),
     "transformer_block_linear": ParamFilter(
         "transformer_block_linear",
         roles=[PhysicalRole.LINEAR],
         block_only=True,
     ),
-    "all_norms": ParamFilter("all_norms", roles=[PhysicalRole.NORM]),
     "transformer_block_norms": ParamFilter(
         "transformer_block_norms",
         roles=[PhysicalRole.NORM],

@@ -9,7 +9,7 @@ from typing import Any
 import torch.nn as nn
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from fragile_weights.common import util
+from fragile_weights.common import llm_util, util
 from fragile_weights.common.dataloader_params import LLMDataloaderParams
 from fragile_weights.common.llm_util import (
     eval_ppl_and_acc,
@@ -24,11 +24,9 @@ from fragile_weights.config.dataset_configs import (
     LLM_EVAL_ACC_TASKS,
     LLM_EVAL_PPL_TASKS,
 )
-from fragile_weights.grad_based.act_helpers import transformer_dim_reduction
-from fragile_weights.grad_based.model_adapter import (
-    BaseModelAdapter,
-)
-from fragile_weights.grad_based.parameter_filters import ParamFilter
+from fragile_weights.grad_based.base.act_helpers import transformer_dim_reduction
+from fragile_weights.grad_based.base.model_adapter import BaseModelAdapter
+from fragile_weights.grad_based.base.parameter_filters import ParamFilter
 
 
 @dataclass(frozen=True)
@@ -175,3 +173,11 @@ class LLMModelAdapter(BaseModelAdapter):
             list(self.config.accuracy_tasks),
             list(self.config.eval_dataloader_params),
         )
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any] | object) -> "LLMModelAdapter":
+        values = util.config_to_dict(config)
+        model = llm_util.load_model(values)
+        param_filter = ParamFilter.from_config(values)
+        config = LLMModelAdapterConfig.from_config(values)
+        return cls(model, param_filter, config)

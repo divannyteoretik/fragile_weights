@@ -7,7 +7,10 @@ import torch.nn as nn
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from fragile_weights.common import util
-from fragile_weights.grad_based.parameter_filters import ModuleRole, get_module_role
+from fragile_weights.grad_based.base.parameter_filters import (
+    ModuleRole,
+    get_module_role,
+)
 
 # usually we don't see outliers on those layers anyway
 # dropout activations during eval are just repetition of the same values

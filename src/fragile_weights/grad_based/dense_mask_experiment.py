@@ -1,201 +1,310 @@
+"""Run dense-mask experiments across model-adapter configurations.
+
+Each entry in the ``adapter_config`` grid is a complete configuration accepted
+by one of the adapters in ``MODEL_ADAPTER_DICT``. This lets the same experiment
+cover LLMs, MNIST MLPs, vision transformers, and ResNets.
+"""
+
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 
 from fragile_weights import RESULTS_DIR
-from fragile_weights.common import llm_util, util
-from fragile_weights.common.dataloader_params import LLMDataloaderParams
+from fragile_weights.common import util
 from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
-from fragile_weights.grad_based.act_helpers import ActivationTopKCollector
-from fragile_weights.grad_based.grad_helpers import MaskArtifact, ParameterRemovalInfo
-from fragile_weights.grad_based.llm_adapter import (
-    LLMModelAdapter,
-    LLMModelAdapterConfig,
+from fragile_weights.grad_based.base.grad_helpers import MaskArtifact
+from fragile_weights.grad_based.base.model_adapter import ModelAdapter
+from fragile_weights.grad_based.image_classification.mnist_experiments import (
+    train_from_grid,
 )
-from fragile_weights.grad_based.parameter_filters import FILTERS
+from fragile_weights.grad_based.model_adapter_dict import MODEL_ADAPTER_DICT
+from fragile_weights.grad_based.results import FragileWeightsLaunchResult
 from fragile_weights.grad_based.run_simple_fragile_weights import (
     FragileWeightsConfig,
-    FragileWeightsLaunchResult,
     make_default_res_fname,
     run_simple_fragile_weights,
 )
 
 N_RANDOM_LAUNCHES = 5
 
-CALIB_dataloader_params = LLMDataloaderParams(
-    path="codeparrot/codeparrot-clean-valid",
-    column="content",
-    split="train",
-    offset=0,
-    n_samples=8,
-    max_length=256,
-    batch_size=1,
-)
-ACT_dataloader_params = LLMDataloaderParams(
-    path="codeparrot/codeparrot-clean-valid",
-    column="content",
-    split="train",
-    offset=2_000,
-    n_samples=10,
-    max_length=256,
-    batch_size=1,
-)
-
-MODELS_ARR = [
+LLM_MODELS = [
     "gpt2",
     # "google/gemma3-1b-it",
     # "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
+VIT_MODELS = ["facebook/deit-small-patch16-224"]
+RESNET_MODELS = ["microsoft/resnet-34"]
 
-GRAD_SCORE_FN_ARR = [
-    "neg_grad_x_w",
-    "abs_grad_x_w",
-]
+GRAD_SCORE_FNS = ["neg_grad_x_w", "abs_grad_x_w"]
+DENSE_FRACTIONS = [0.001, 0.01]
+MNIST_DENSE_FRACTIONS = [*DENSE_FRACTIONS, 0.05]
+SCHEDULES = {"single": {"iterations": 1}}
 
-SCHEDULES = {
-    "single": {"n_iters": 1, "fraction_per_iter": 0.001},
+# MNIST checkpoints are trained once before the experiment grid is expanded.
+MNIST_TRAIN_GRID = {
+    "optimizer": {
+        "adam": torch.optim.Adam,
+        "sgd": torch.optim.SGD,
+    },
+    # SGD only reaches about 0.34 at lr=0.0001 after 15 epochs.
+    "lr": [0.01, 0.001],
+    "seed": list(range(5)),
+}
+MNIST_CHECKPOINT_ACCURACIES = (0.70, 0.80)
+
+COMMON_ADAPTER_CONFIG: dict[str, Any] = {
+    "filter": "all",
+    "device_map": "auto",
+    "streaming": False,
+    "calib_samples": 8,
+    "calib_bs": 1,
+    "act_samples": 10,
+    "act_bs": 1,
+    "act_topk_k": 10,
+    "eval_samples": 25,
+    "eval_bs": 1,
+    "all_grads_on_collection": False,
 }
 
-PARAMS_GRID = {
-    "model": MODELS_ARR,
-    "grad_score_fn": GRAD_SCORE_FN_ARR,
-    "schedule": SCHEDULES,
+IMAGE_ADAPTER_CONFIG: dict[str, Any] = {
+    **COMMON_ADAPTER_CONFIG,
+    "dtype": "float32",
+    "streaming": True,
+    "dataset": "ILSVRC/imagenet-1k",
+    "dataset_split": "validation",
+    "image_column": "image",
+    "label_column": "label",
+}
+
+LLM_ADAPTER_CONFIG: dict[str, Any] = {
+    **COMMON_ADAPTER_CONFIG,
+    "dtype": "bfloat16",
+    "use_cache": False,
+    "calib_max_length": 256,
+    "act_max_length": 256,
+    "eval_max_length": 256,
+    "accuracy_tasks": (),
 }
 
 
-def _make_adapter(model: nn.Module) -> LLMModelAdapter:
-    return LLMModelAdapter(
-        model,
-        FILTERS["all"],
-        LLMModelAdapterConfig(
-            act_dataloader_params=ACT_dataloader_params,
-            calib_dataloader_params=CALIB_dataloader_params,
-            eval_dataloader_params=(),
-            accuracy_tasks=(),
-            act_topk_k=10,
-            all_grads_on_collection=False,
-        ),
+def get_mnist_configs() -> dict[str, dict[str, Any]]:
+    """Train/reuse MNIST runs and return configs for selected checkpoints."""
+    log.info("training or loading MNIST checkpoints")
+    checkpoint_grid = train_from_grid(
+        MNIST_TRAIN_GRID,
+        checkpoint_accuracies=MNIST_CHECKPOINT_ACCURACIES,
     )
+
+    configs: dict[str, dict[str, Any]] = {}
+    for checkpoint_name, (checkpoint_path, seed) in checkpoint_grid.items():
+        if checkpoint_path.stem == "final":
+            continue
+        accuracy = float(checkpoint_path.stem.removeprefix("accuracy_"))
+        if accuracy not in MNIST_CHECKPOINT_ACCURACIES:
+            continue
+        configs[f"mnist__{checkpoint_name}"] = {
+            **COMMON_ADAPTER_CONFIG,
+            "type": "mnistmlp",
+            "model": str(checkpoint_path),
+            "dtype": "float32",
+            "dataset": "ylecun/mnist",
+            "hidden_size": 256,
+            "negative_slope": 0.0,
+            "seed": seed,
+        }
+    return configs
+
+
+def get_llm_configs() -> dict[str, dict[str, Any]]:
+    return {
+        f"llm__{model_path}": {
+            **LLM_ADAPTER_CONFIG,
+            "type": "llm",
+            "model": model_path,
+        }
+        for model_path in LLM_MODELS
+    }
+
+
+def get_vit_configs() -> dict[str, dict[str, Any]]:
+    return {
+        f"vit__{model_path}": {
+            **IMAGE_ADAPTER_CONFIG,
+            "type": "vit",
+            "model": model_path,
+        }
+        for model_path in VIT_MODELS
+    }
+
+
+def get_resnet_configs() -> dict[str, dict[str, Any]]:
+    return {
+        f"resnet__{model_path}": {
+            **IMAGE_ADAPTER_CONFIG,
+            "type": "resnet",
+            "model": model_path,
+        }
+        for model_path in RESNET_MODELS
+    }
+
+
+def get_adapter_configs() -> dict[str, dict[str, Any]]:
+    """Build the named values used by the adapter-config grid dimension."""
+    configs: dict[str, dict[str, Any]] = {}
+    for get_configs in (
+        get_llm_configs,
+        get_vit_configs,
+        get_resnet_configs,
+        get_mnist_configs,
+    ):
+        configs.update(get_configs())
+    if not configs:
+        raise ValueError("the adapter configuration grid is empty")
+    return configs
+
+
+def make_params_grid(
+    adapter_configs: Mapping[str, dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "adapter_config": dict(adapter_configs),
+        "grad_score_fn": GRAD_SCORE_FNS,
+        "schedule": SCHEDULES,
+        "dense_fraction_per_iter": MNIST_DENSE_FRACTIONS,
+    }
+
+
+def make_adapter(config: Mapping[str, Any]) -> ModelAdapter:
+    adapter_type = str(config["type"])
+    try:
+        adapter_class = MODEL_ADAPTER_DICT[adapter_type]
+    except KeyError as error:
+        raise ValueError(f"unknown model adapter type: {adapter_type!r}") from error
+    return adapter_class.from_config(config)
 
 
 def dense_experiment(
-    model_path: str,
+    adapter_config: Mapping[str, Any],
+    *,
     grad_score_fn: str,
-    fraction_per_iter: float,
-    n_iters: int,
-    inverse: bool = False,
-) -> None:
-    seed = 0
+    dense_fraction_per_iter: float,
+    iterations: int,
+) -> Path:
+    """Run a dense removal and compare its mask with control masks."""
+    seed = int(adapter_config.get("seed", 0))
     torch.manual_seed(seed)
     experiment_config = FragileWeightsConfig(
-        iterations=n_iters,
+        iterations=iterations,
         sparse_k_per_iter=0,
-        dense_fraction_per_iter=fraction_per_iter,
+        dense_fraction_per_iter=dense_fraction_per_iter,
         score=grad_score_fn,
         seed=seed,
         save_mask_artifact=True,
     )
 
-    additional_meta = {
-        "model": model_path,
-        "dtype": "bfloat16",
-        "device_map": "auto",
-        "use_cache": False,
-        "filter": "all",
-        "seed": seed,
-    }
-
+    additional_meta = dict(adapter_config)
     launch_config = {**additional_meta, **asdict(experiment_config)}
-    out_dir = RESULTS_DIR / EXPERIMENT_FAMILY
+    out_dir = RESULTS_DIR / EXPERIMENT_FAMILY / "dense_masks"
     out_dir.mkdir(parents=True, exist_ok=True)
-    res_path = out_dir / make_default_res_fname(launch_config)
+    result_path = out_dir / make_default_res_fname(launch_config)
+    result = FragileWeightsLaunchResult.load_completed(result_path, iterations)
+    if result is not None:
+        log.info("reusing completed dense-mask experiment: %s", result_path)
+    else:
+        if result_path.exists():
+            log.info("restarting incomplete dense-mask experiment: %s", result_path)
+        adapter = make_adapter(adapter_config)
+        run_simple_fragile_weights(
+            adapter,
+            experiment_config,
+            result_path=result_path,
+            additional_meta=additional_meta,
+        )
+        del adapter
 
-    adapter = _make_adapter(llm_util.load_model(additional_meta))
-    run_simple_fragile_weights(
-        adapter,
-        experiment_config,
-        result_path=res_path,
-        additional_meta=additional_meta,
-    )
-
-    res_fst = FragileWeightsLaunchResult.model_validate_json(res_path.read_text())
-    mask_artifact_ref = res_fst.history[-1].dense_removed_params
+    result = FragileWeightsLaunchResult.model_validate_json(result_path.read_text())
+    mask_artifact_ref = result.history[-1].dense_removed_params
     if mask_artifact_ref is None:
-        raise ValueError("No mask artifact found")
+        raise ValueError("no mask artifact found in the dense experiment result")
     if mask_artifact_ref.directory is None:
-        raise ValueError("Mask artifact has no directory; cannot reload masks")
+        raise ValueError("mask artifact has no directory; cannot reload masks")
     mask_artifact = MaskArtifact.load(mask_artifact_ref.directory)
 
-    def write_updated_result(
-        act_collector: ActivationTopKCollector | None,
-        param_stats: ParameterRemovalInfo,
-        path: Path,
-        *,
-        result_seed: int | None = None,
-    ) -> None:
-        result = copy.deepcopy(res_fst)
-        if result_seed is not None:
-            result.config["seed"] = result_seed
-        result.history[-1].act_collector = act_collector
-        result.history[-1].rm_param_stats = param_stats
-        util.write_json(result.model_dump(mode="json"), path)
+    controls = [("inverse", True, None)] + [
+        (variant, inverse, random_seed)
+        for variant, inverse in (("random", False), ("random_inverse", True))
+        for random_seed in range(N_RANDOM_LAUNCHES)
+    ]
+    for variant, inverse, random_seed in controls:
+        suffix = variant if random_seed is None else f"{variant}_{random_seed}"
+        path = result_path.with_name(f"{result_path.stem}__{suffix}.json")
+        if path.exists():
+            log.info("skipping completed mask control: %s", path)
+            continue
 
-    log.info("=" * 100)
-    log.info("applying inverse mask")
-    inverse_adapter = _make_adapter(llm_util.load_model(additional_meta))
-    inverse_param_stats = mask_artifact.apply(
-        inverse_adapter.target_model,
-        inverse=True,
-    )
-    inverse_act_collector = inverse_adapter.collect_topk_act()
-    path_inverse = res_path.with_name(f"{res_path.stem}__inverse.json")
-    write_updated_result(inverse_act_collector, inverse_param_stats, path_inverse)
+        log.info("applying %s mask", suffix)
+        if random_seed is not None:
+            torch.manual_seed(random_seed)
+        control_adapter = make_adapter(adapter_config)
+        if random_seed is None:
+            param_stats = mask_artifact.apply(
+                control_adapter.target_model, inverse=inverse
+            )
+        else:
+            param_stats = mask_artifact.randomized_apply(
+                control_adapter.target_model, inverse=inverse, seed=random_seed
+            )
 
-    log.info("=" * 100)
-    log.info("applying random masks")
-    random_suffix = "random_inverse" if inverse else "random"
-    for random_seed in range(N_RANDOM_LAUNCHES):
-        torch.manual_seed(random_seed)
-        random_adapter = _make_adapter(llm_util.load_model(additional_meta))
-        param_stats = mask_artifact.randomized_apply(
-            random_adapter.target_model,
-            inverse=inverse,
-            seed=random_seed,
-        )
-        act_collector = random_adapter.collect_topk_act()
-        path_random = res_path.with_name(
-            f"{res_path.stem}__{random_suffix}_{random_seed}.json"
-        )
-        write_updated_result(
-            act_collector,
-            param_stats,
-            path_random,
-            result_seed=random_seed,
-        )
+        control_result = copy.deepcopy(result)
+        control_result.config["seed"] = seed if random_seed is None else random_seed
+        control_result.config["mask_variant"] = variant
+        last_iteration = control_result.history[-1]
+        last_iteration.act_collector = control_adapter.collect_topk_act()
+        last_iteration.rm_param_stats = param_stats
+        last_iteration.eval_result = control_adapter.evaluate()
+        util.write_json(control_result.model_dump(mode="json"), path)
+        del control_adapter
+
+    return result_path
 
 
 def dense_experiment_from_grid(experiment_info: dict[str, Any]) -> None:
-    experiment_params = experiment_info["experiment_params"]
-    schedule = experiment_params["schedule"]
+    params = experiment_info["experiment_params"]
+    adapter_config = params["adapter_config"]
+    dense_fraction = float(params["dense_fraction_per_iter"])
+    allowed_fractions = (
+        MNIST_DENSE_FRACTIONS
+        if adapter_config["type"] == "mnistmlp"
+        else DENSE_FRACTIONS
+    )
+    if dense_fraction not in allowed_fractions:
+        log.info(
+            "skipping MNIST-only dense fraction %.4f for %s",
+            dense_fraction,
+            adapter_config["model"],
+        )
+        return
+
+    schedule = params["schedule"]
     dense_experiment(
-        model_path=experiment_params["model"],
-        grad_score_fn=experiment_params["grad_score_fn"],
-        fraction_per_iter=schedule["fraction_per_iter"],
-        n_iters=schedule["n_iters"],
-        inverse=bool(experiment_params.get("inverse", False)),
+        adapter_config,
+        grad_score_fn=str(params["grad_score_fn"]),
+        dense_fraction_per_iter=dense_fraction,
+        iterations=int(schedule["iterations"]),
     )
 
 
 def main() -> None:
-    util.grid_search_named(PARAMS_GRID, dense_experiment_from_grid)
+    params_grid = make_params_grid(get_adapter_configs())
+    util.grid_search_named(params_grid, dense_experiment_from_grid)
 
 
 if __name__ == "__main__":

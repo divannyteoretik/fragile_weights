@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import product
@@ -573,8 +574,20 @@ def get_module_embeddings(module: nn.Module) -> nn.Module | None:
 
 
 def write_json(obj: Any, path: Path | str) -> None:
-    with open(path, "w") as f:
-        json.dump(obj, f, indent=2, sort_keys=True, default=str)
+    """Publish complete JSON atomically, preserving the previous file on failure."""
+    path = Path(path)
+    # Keep the temporary file on the same filesystem so replace is atomic.
+    fd, temporary_path = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, sort_keys=True, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        Path(temporary_path).unlink(missing_ok=True)
 
 
 def load_json(path: Path | str) -> Any:

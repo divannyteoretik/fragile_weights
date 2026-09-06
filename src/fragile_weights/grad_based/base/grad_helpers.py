@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validat
 
 from fragile_weights.common import util
 from fragile_weights.common.util import log
-from fragile_weights.grad_based.parameter_filters import (
+from fragile_weights.grad_based.base.parameter_filters import (
     ParameterInfo,
     get_parameter_infos,
 )
@@ -32,8 +32,9 @@ class WeightInfo(BaseModel):
 
     parameter_info: ParameterInfo
     flat_index: int
-    score: float
-    gradient: float
+    # Random removals have no computed score or gradient.
+    score: float | None
+    gradient: float | None
     weight_before: float
 
     @property
@@ -188,7 +189,10 @@ def select_sparse_global_topk(
                     )
                 )
                 break
-    selected.sort(key=lambda item: item.score, reverse=True)
+    selected.sort(
+        key=lambda item: item.score if item.score is not None else -math.inf,
+        reverse=True,
+    )
     return selected
 
 
@@ -197,8 +201,10 @@ def apply_sparse_removals_randomized(
     selected: Sequence[WeightInfo],
     already_removed: dict[str, set[int]],
     x_factor: int,
+    *,
+    removed_weights: list[WeightInfo] | None = None,
 ) -> dict[str, int]:
-    """Replace each selected removal with `x_factor` random flat removals."""
+    """Replace selected removals with random ones; optionally record their values."""
     if x_factor < 1:
         raise ValueError("x_factor must be at least 1")
 
@@ -234,6 +240,21 @@ def apply_sparse_removals_randomized(
             index_tensor = torch.tensor(
                 sorted(random_idxs), device=parameter.device, dtype=torch.long
             )
+
+            # a hack to make random remval results compatible with
+            # usual removal results
+            if removed_weights is not None:
+                values = flat_parameter[index_tensor].detach().cpu().tolist()
+                removed_weights.extend(
+                    WeightInfo(
+                        parameter_info=item.parameter_info,
+                        flat_index=idx,
+                        score=None,
+                        gradient=None,
+                        weight_before=value,
+                    )
+                    for idx, value in zip(sorted(random_idxs), values, strict=True)
+                )
             flat_parameter[index_tensor] = 0
             removed.update(random_idxs)
             counts[parameter_name] = counts.get(parameter_name, 0) + len(random_idxs)

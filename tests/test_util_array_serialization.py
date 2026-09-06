@@ -71,7 +71,7 @@ def test_float16_tensor_remains_float16_unless_cast_is_requested():
     packed = util.pack_tensor(tensor)
 
     restored = util.unpack_array(packed)
-    restored_fp32 = util.unpack_array(packed, as_dtype=np.float32)
+    restored_fp32 = util.unpack_array(packed, as_dtype=np.dtype(np.float32))
 
     assert restored.dtype == np.float16
     assert len(packed["data"]) == tensor.numel() * 2
