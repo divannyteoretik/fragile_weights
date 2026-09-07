@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fragile_weights.common.util import log
 from fragile_weights.grad_based.base.act_helpers import ActivationTopKCollector
@@ -39,7 +39,14 @@ class FragileWeightsIterationResult(BaseModel):
 
 class FragileWeightsLaunchResult(BaseModel):
     config: dict[str, Any]
+    # Default keeps launch files written before this metadata was added readable.
+    selected_parameter_names: list[str] = Field(default_factory=list)
     history: list[FragileWeightsIterationResult]
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        """Load and validate a serialized launch result."""
+        return cls.model_validate_json(path.read_text())
 
     def validate_for_replay(
         self, *, iterations: int | None = None
@@ -99,7 +106,7 @@ class FragileWeightsLaunchResult(BaseModel):
     def load_completed(cls, path: Path, iterations: int) -> Self | None:
         """Load a complete replayable result, or None if it needs to be rerun."""
         try:
-            result = cls.model_validate_json(path.read_text())
+            result = cls.load(path)
             if not result.history or result.history[-1].iteration != iterations:
                 return None
             result.validate_for_replay(iterations=iterations)

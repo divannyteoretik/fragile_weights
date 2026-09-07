@@ -23,6 +23,8 @@ from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
 from fragile_weights.grad_based.add_args_dict import ADD_ARGS_DICT
 from fragile_weights.grad_based.base.grad_helpers import (
+    ParameterRemovalInfo,
+    SingleParameterRemovalInfo,
     apply_global_topk_masks,
     apply_sparse_removals,
     get_sparse_param_removal_info,
@@ -31,6 +33,7 @@ from fragile_weights.grad_based.base.grad_helpers import (
 )
 from fragile_weights.grad_based.base.grad_score_fn import GRAD_SCORE_FN
 from fragile_weights.grad_based.base.model_adapter import ModelAdapter
+from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
 from fragile_weights.grad_based.model_adapter_dict import MODEL_ADAPTER_DICT
 from fragile_weights.grad_based.results import (
     FragileWeightsIterationResult,
@@ -48,6 +51,7 @@ class FragileWeightsConfig:
     save_mask_artifact: bool = False
     score: str = "neg_grad_x_w"
     score_chunk_size: int = 4_000_000
+    is_deterministic: bool = False
     seed: int = 0
 
     @classmethod
@@ -84,15 +88,13 @@ def dict_hash(a_dict: dict[str, Any], hash_len: int = 16) -> str:
 
 def experiment_dict_hash(config: dict[str, Any]) -> str:
     config_no_seed = config.copy()
-    del config_no_seed["seed"]
+    config_no_seed.pop("seed", None)
+    config_no_seed.pop("print_filename_only", None)
     return dict_hash(config_no_seed)
 
 
 def make_default_res_fname(config: dict[str, Any]) -> str:
-    hash = experiment_dict_hash(config)
-    res_name = f"{hash}__"
-
-    res_name += config["model"].split("/")[-1]
+    res_name = config["model"].split("/")[-1]
 
     if config.get("dense_fraction_per_iter", 0) > 0:
         rm_fraction = config["dense_fraction_per_iter"]
@@ -109,7 +111,11 @@ def make_default_res_fname(config: dict[str, Any]) -> str:
     n_iters = config["iterations"]
     res_name += f"__n_iters_{n_iters:04d}"
 
-    res_name += f"__seed_{config['seed']}"
+    res_name += f"__seed_{config['seed']}__"
+
+    hash = experiment_dict_hash(config)
+    res_name += f"{hash}"
+
     res_name += ".json"
     return res_name
 
@@ -126,7 +132,19 @@ def run_simple_fragile_weights(
     log.info(f"experiment_config: {experiment_config}")
     log.info(f"adapter: {adapter}")
     log.info(f"additional_meta: {additional_meta}")
+
     torch.manual_seed(experiment_config.seed)
+    if experiment_config.is_deterministic:
+        torch.use_deterministic_algorithms(True)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(experiment_config.seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_math_sdp(True)
+
     result_path.parent.mkdir(parents=True, exist_ok=True)
     target_model = adapter.target_model
     parameter_names = adapter.parameter_names
@@ -146,22 +164,39 @@ def run_simple_fragile_weights(
 
     launch_config = dict(additional_meta or {})
     launch_config.update(asdict(experiment_config))
-    launch_result = FragileWeightsLaunchResult(config=launch_config, history=[])
+    launch_result = FragileWeightsLaunchResult(
+        config=launch_config,
+        selected_parameter_names=list(parameter_names),
+        history=[],
+    )
     zeroth_eval = adapter.evaluate()
+
+    # Keep a complete parameter catalog in iteration zero so result analysis
+    # can calculate both selected-scope and target-model-wide fractions without
+    # loading the model again.
+    parameter_infos = get_parameter_infos(target_model)
+    rm_param_stats = ParameterRemovalInfo(
+        rm_info={
+            name: SingleParameterRemovalInfo(
+                parameter_info=parameter_info,
+                n_removed=0,
+            )
+            for name, parameter_info in parameter_infos.items()
+        }
+    )
     log.info("baseline eval: %s", zeroth_eval)
     launch_result.history.append(
         FragileWeightsIterationResult(
             iteration=0,
             sparse_removed_params=None,
             dense_removed_params=None,
-            rm_param_stats=None,
+            rm_param_stats=rm_param_stats,
             act_collector=adapter.collect_topk_act(),
             eval_result=zeroth_eval,
         )
     )
     util.write_json(launch_result.model_dump(mode="json"), result_path)
 
-    exp_hash = experiment_dict_hash(launch_config)
     already_removed: dict[str, set[int]] = {}
     for iteration in range(1, experiment_config.iterations + 1):
         sparse_removed_params = None
@@ -191,7 +226,7 @@ def run_simple_fragile_weights(
             save_dir = None
             if experiment_config.save_mask_artifact:
                 save_dir = (
-                    result_path.parent / f"{exp_hash}__mask_artifact_{iteration:04d}"
+                    result_path.parent / f"{result_path.stem}__mask_{iteration:04d}"
                 )
 
             mask_result = apply_global_topk_masks(
@@ -249,6 +284,7 @@ def main() -> None:
     parser.add_argument(
         "--streaming-cache-dir", type=Path, default=Path(".dataset_cache")
     )
+    parser.add_argument("--streaming-cache-rounding", type=int, default=1000)
 
     parser.add_argument("--mode", choices=sorted(MODEL_ADAPTER_DICT), default="llm")
 
@@ -282,6 +318,8 @@ def main() -> None:
         "--score", choices=sorted(GRAD_SCORE_FN), default="neg_grad_x_w"
     )
     parser.add_argument("--score-chunk-size", type=int, default=4_000_000)
+
+    parser.add_argument("--deterministic", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
 
     # if set, we modify k% of the selected weights that have the highest score values
@@ -293,6 +331,8 @@ def main() -> None:
     parser.add_argument("--out-file", type=Path, default=None)
 
     parser.add_argument("--save-mask-artifact", action="store_true")
+
+    parser.add_argument("--print-filename-only", action="store_true")
 
     # Discover the selected modality without triggering required-argument or
     # --help handling on the full parser, then register modality-specific options.
@@ -315,25 +355,15 @@ def main() -> None:
     if res_fname is None:
         res_fname = make_default_res_fname(full_config)
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
     res_path = args.out_dir / res_fname
+    if args.print_filename_only:
+        print(res_path)
+        return
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     log.info("=" * 100)
-    log.info(f"results path: {res_path}")
+    log.info("results path: %s", res_path)
     log.info("=" * 100)
-
-    torch.manual_seed(args.seed)
-
-    # TODO: add '--deterministic'
-    # move deterministic settings to run_simple_fragile_weights
-    # torch.cuda.manual_seed_all(args.seed)
-    # torch.backends.cudnn.deterministic = True
-    # torch.backends.cudnn.benchmark = False
-    # torch.use_deterministic_algorithms(True)
-
-    # torch.backends.cuda.enable_flash_sdp(False)
-    # torch.backends.cuda.enable_mem_efficient_sdp(False)
-    # torch.backends.cuda.enable_math_sdp(True)
 
     log.info("creating model")
     adapter = MODEL_ADAPTER_DICT[args.mode].from_config(args)

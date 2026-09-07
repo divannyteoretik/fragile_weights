@@ -20,6 +20,7 @@ EXCLUDED_NAME_SUBSTRINGS = [
     # "wte",
     # "wpe",
     "dropout",
+    ".activation",  # for resnet
     # "embed",
     # "rotary",
     # "lm_head"
