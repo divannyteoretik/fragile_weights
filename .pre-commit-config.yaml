@@ -36,3 +36,13 @@ repos:
           - src/fragile_weights/grad_based
           - src/fragile_weights/common
           - src/fragile_weights/config
+
+      - id: pytest
+        name: pytest
+        entry: pytest
+        language: system
+        files: ^(src/fragile_weights/(grad_based|common|config)/|tests/)
+        types: [python]
+        pass_filenames: false
+        args:
+          - tests
