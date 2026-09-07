@@ -174,33 +174,41 @@ class ActivationTopKCollector(BaseModel):
             return
         topk_values = torch.topk(flat, k=k)
         coordinates = torch.unravel_index(topk_values.indices, reduced.shape)
-        bucket = self.topk_per_module.setdefault(module_name, [])
-        for position, value in enumerate(topk_values.values):
-            index = tuple(int(axis[position].item()) for axis in coordinates)
-            bucket.append(
-                ActivationValue(
-                    value=value.item(),
-                    index=index,
-                    module_name=module_name,
-                    role=module_role,
-                )
+        new_topk = [
+            ActivationValue(
+                value=value.item(),
+                index=tuple(int(axis[position].item()) for axis in coordinates),
+                module_name=module_name,
+                role=module_role,
             )
+            for position, value in enumerate(topk_values.values)
+        ]
+        self._merge_module_topk(module_name, new_topk)
 
     def remove_hooks(self) -> None:
         for handle in self._registered_hooks:
             handle.remove()
         self._registered_hooks.clear()
 
+    def _merge_module_topk(
+        self, module_name: str, new_topk: list[ActivationValue]
+    ) -> None:
+        """Set a module's values to top-k(current top-k + new top-k)."""
+        idx2val: dict[tuple[int, ...], ActivationValue] = {}
+        for activation in [*self.topk_per_module.get(module_name, ()), *new_topk]:
+            previous = idx2val.get(activation.index)
+            if previous is None or activation.value > previous.value:
+                idx2val[activation.index] = activation
+        self.topk_per_module[module_name] = sorted(
+            idx2val.values(), key=lambda activation: activation.value, reverse=True
+        )[: self.topk_k_to_collect]
+
     def get_topk_global(self) -> list[ActivationValue]:
-        # A module can run once per activation batch. Keep only the largest
-        # observation for each retained coordinate across those calls.
-        best: dict[tuple[str, tuple[int, ...]], ActivationValue] = {}
-        for act_list in self.topk_per_module.values():
-            for activation in act_list:
-                key = (activation.module_name, activation.index)
-                previous = best.get(key)
-                if previous is None or activation.value > previous.value:
-                    best[key] = activation
-        return sorted(best.values(), key=lambda x: x.value, reverse=True)[
-            : self.topk_k_to_collect
-        ]
+        activations = (
+            activation
+            for module_values in self.topk_per_module.values()
+            for activation in module_values
+        )
+        return sorted(
+            activations, key=lambda activation: activation.value, reverse=True
+        )[: self.topk_k_to_collect]

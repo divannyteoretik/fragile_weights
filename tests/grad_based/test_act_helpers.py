@@ -52,6 +52,7 @@ def test_collector_uses_custom_reduction_and_deduplicates_coordinates():
     collector.collect({"input": torch.tensor([[3.0, 1.0]])})
 
     assert calls == [("Sequential", "0"), ("Sequential", "0")]
+    assert len(collector.topk_per_module["0"]) == 2
     topk = collector.get_topk_global()
     assert [(activation.index, activation.value) for activation in topk] == [
         ((0,), 3.0),
