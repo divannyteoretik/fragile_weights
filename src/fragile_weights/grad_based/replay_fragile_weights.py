@@ -1,0 +1,189 @@
+"""Replay the removals in a sparse or dense launch result.
+
+By default the recorded removals are reproduced exactly. Pass ``--randomize``
+to replace them with same-tensor random removals, as in ``llm_chat.py``::
+
+    python -m fragile_weights.grad_based.replay_fragile_weights \
+        --launch-result-file results/run.json
+
+    python -m fragile_weights.grad_based.replay_fragile_weights \
+        --launch-result-file results/run.json --randomize \
+        --randomize-x-factor 3 --seed 0
+
+No gradients are recomputed. Both modes emit ``FragileWeightsLaunchResult``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from transformers import set_seed
+
+from fragile_weights.common import util
+from fragile_weights.grad_based.base.grad_helpers import (
+    MaskArtifact,
+    WeightInfo,
+    apply_sparse_removals,
+    apply_sparse_removals_randomized,
+    get_sparse_param_removal_info,
+)
+from fragile_weights.grad_based.base.model_adapter import ModelAdapter
+from fragile_weights.grad_based.model_adapter_dict import MODEL_ADAPTER_DICT
+from fragile_weights.grad_based.results import (
+    FragileWeightsIterationResult,
+    FragileWeightsLaunchResult,
+)
+
+
+def replay_result(
+    adapter: ModelAdapter,
+    source: FragileWeightsLaunchResult,
+    *,
+    randomize: bool = False,
+    x_factor: int = 1,
+    seed: int = 0,
+) -> FragileWeightsLaunchResult:
+    """Replay a launch on a fresh adapter, optionally randomizing removals."""
+    if x_factor < 1:
+        raise ValueError("x_factor must be at least 1")
+    if not randomize and x_factor != 1:
+        raise ValueError("x_factor requires randomize=True")
+
+    mode = source.validate_for_replay()
+    config = dict(source.config)
+    config["replay"] = {
+        "randomize": randomize,
+        "x_factor": x_factor,
+        "seed": seed,
+    }
+    if randomize:
+        if mode == "dense":
+            config["dense_fraction_per_iter"] = (
+                config.get("dense_fraction_per_iter", 0) * x_factor
+            )
+            config["save_mask_artifact"] = False
+        else:
+            config["sparse_k_per_iter"] = config.get("sparse_k_per_iter", 0) * x_factor
+
+    result = FragileWeightsLaunchResult(
+        config=config,
+        selected_parameter_names=source.selected_parameter_names,
+        history=[],
+    )
+    set_seed(seed)
+    already_removed: dict[str, set[int]] = {}
+
+    for step in source.history:
+        sparse_removals: list[WeightInfo] | None = None
+        dense_removals = None
+        # Preserve the parameter catalog stored in iteration zero.
+        removal_stats = step.rm_param_stats if step.iteration == 0 else None
+
+        if step.iteration > 0:
+            if mode == "dense":
+                reference = step.dense_removed_params
+                assert reference is not None and reference.directory is not None
+                artifact = MaskArtifact.load(reference.directory)
+                if randomize:
+                    removal_stats = artifact.randomized_apply(
+                        adapter.target_model,
+                        x_factor=x_factor,
+                        seed=seed + step.iteration - 1,
+                    )
+                else:
+                    removal_stats = artifact.apply(adapter.target_model)
+                    dense_removals = reference
+            else:
+                source_removals = step.sparse_removed_params or []
+                if randomize:
+                    sparse_removals = []
+                    apply_sparse_removals_randomized(
+                        adapter.target_model,
+                        source_removals,
+                        already_removed,
+                        x_factor,
+                        removed_weights=sparse_removals,
+                    )
+                else:
+                    sparse_removals = source_removals
+                    apply_sparse_removals(
+                        adapter.target_model, sparse_removals, already_removed
+                    )
+                removal_stats = get_sparse_param_removal_info(sparse_removals)
+
+        iteration_result = FragileWeightsIterationResult(
+            iteration=step.iteration,
+            sparse_removed_params=sparse_removals,
+            dense_removed_params=dense_removals,
+            rm_param_stats=removal_stats,
+            eval_result=adapter.evaluate(),
+            act_collector=adapter.collect_topk_act(),
+        )
+        result.history.append(iteration_result)
+        util.log.info(
+            "replayed iteration=%d randomize=%s %s",
+            step.iteration,
+            randomize,
+            iteration_result.short_summary(),
+        )
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--launch-result-file", type=Path, required=True)
+    parser.add_argument("--randomize", action="store_true")
+    parser.add_argument("--randomize-x-factor", "--x-factor", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out-file", type=Path)
+    parser.add_argument("--device-map", choices=["auto", "cpu", "cuda", "mps"])
+    parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"])
+    args = parser.parse_args()
+    if args.randomize_x_factor < 1:
+        parser.error("--randomize-x-factor must be at least 1")
+    if not args.randomize and args.randomize_x_factor != 1:
+        parser.error("--randomize-x-factor requires --randomize")
+
+    source_path = args.launch_result_file
+    if args.randomize:
+        suffix = f"random_x{args.randomize_x_factor}__seed_{args.seed}"
+    else:
+        suffix = "replay"
+    output_path = args.out_file or source_path.with_name(
+        f"{source_path.stem}__{suffix}.json"
+    )
+    if output_path.resolve() == source_path.resolve():
+        parser.error("output must not overwrite the source result")
+    if output_path.exists():
+        parser.error(f"output already exists: {output_path}")
+
+    source = FragileWeightsLaunchResult.load(source_path)
+    source.validate_for_replay()
+    load_config = dict(source.config)
+    for key in ("device_map", "dtype"):
+        value = getattr(args, key)
+        if value is not None:
+            load_config[key] = value
+    # CLI runs use 'mode'; grid runs use 'type'; older runs are LLMs.
+    adapter_type = load_config.get("mode", load_config.get("type", "llm"))
+    if adapter_type not in MODEL_ADAPTER_DICT:
+        parser.error(f"unknown model adapter type: {adapter_type!r}")
+
+    set_seed(args.seed)
+    adapter = MODEL_ADAPTER_DICT[adapter_type].from_config(load_config)
+    result = replay_result(
+        adapter,
+        source.model_copy(update={"config": load_config}),
+        randomize=args.randomize,
+        x_factor=args.randomize_x_factor,
+        seed=args.seed,
+    )
+    result.config["replay"]["source_result"] = str(source_path.resolve())
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    util.write_json(result.model_dump(mode="json"), output_path)
+    util.log.info("saved replay result: %s", output_path)
+
+
+if __name__ == "__main__":
+    main()
