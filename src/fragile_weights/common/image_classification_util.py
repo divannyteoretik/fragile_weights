@@ -16,6 +16,7 @@ from fragile_weights.common.dataloader_params import (
 from fragile_weights.common.dataset_util import (
     load_streaming_dataset_cache,
     materialize_streaming_dataset,
+    rounded_streaming_cache_params,
     select_samples,
 )
 
@@ -79,11 +80,16 @@ def make_image_classification_dataloader(
             split=params.split,
             streaming=params.streaming,
         )
-        dataset = select_samples(loaded, params)
+        cache_params = rounded_streaming_cache_params(params)
+        dataset = select_samples(loaded, cache_params)
         if params.n_samples is not None and isinstance(
             dataset, (Dataset, IterableDataset)
         ):
-            dataset = materialize_streaming_dataset(dataset, params)
+            materialize_streaming_dataset(dataset, cache_params)
+            cached = load_streaming_dataset_cache(params)
+            if cached is None:
+                raise RuntimeError("materialized dataset cache could not be reloaded")
+            dataset = cached
 
     collate = make_image_classification_collate_fn(
         transform,

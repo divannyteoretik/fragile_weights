@@ -48,6 +48,7 @@ class ImageClassificationAdapterConfig:
         seed = int(values.get("seed", 0))
         streaming = bool(values.get("streaming", False))
         streaming_cache_dir = Path(values.get("streaming_cache_dir", ".dataset_cache"))
+        streaming_cache_rounding = int(values.get("streaming_cache_rounding", 1000))
 
         def params(
             *, offset: int, n_samples: int, batch_size: int
@@ -64,6 +65,7 @@ class ImageClassificationAdapterConfig:
                 seed=seed,
                 streaming=streaming,
                 streaming_cache_dir=streaming_cache_dir,
+                streaming_cache_rounding=streaming_cache_rounding,
             )
 
         calib_samples = int(values["calib_samples"])

@@ -10,7 +10,10 @@ from fragile_weights.common import dataset_util, image_classification_util
 from fragile_weights.common.dataloader_params import (
     ImageClassificationDataloaderParams,
 )
-from fragile_weights.common.dataset_util import streaming_cache_path
+from fragile_weights.common.dataset_util import (
+    rounded_streaming_cache_params,
+    streaming_cache_path,
+)
 from fragile_weights.common.image_classification_util import (
     ImageClassificationBatch,
     make_image_classification_dataloader,
@@ -66,6 +69,13 @@ def test_dataloader_params_reject_negative_ranges(field, value):
     with pytest.raises(ValueError, match=f"{field} cannot be negative"):
         ImageClassificationDataloaderParams(
             path="example/images", **{field: value}
+        )
+
+
+def test_dataloader_params_reject_nonpositive_cache_rounding():
+    with pytest.raises(ValueError, match="streaming_cache_rounding must be positive"):
+        ImageClassificationDataloaderParams(
+            path="example/images", streaming_cache_rounding=0
         )
 
 
@@ -132,6 +142,22 @@ def test_streaming_subset_is_materialized_and_reused(monkeypatch, tmp_path):
     assert torch.equal(first[0]["images"], torch.tensor([[2.0], [3.0]]))
     assert torch.equal(second[0]["images"], torch.tensor([[3.0], [4.0]]))
     assert sum(len(batch["labels"]) for batch in second) == 2
+    rounded_params = rounded_streaming_cache_params(params)
+    assert (rounded_params.offset, rounded_params.n_samples) == (0, 1000)
+    assert streaming_cache_path(rounded_params).exists()
+
+
+def test_streaming_cache_rounding_covers_multiple_chunks():
+    params = ImageClassificationDataloaderParams(
+        path="example/images",
+        offset=900,
+        n_samples=200,
+        streaming=True,
+    )
+
+    rounded = rounded_streaming_cache_params(params)
+
+    assert (rounded.offset, rounded.n_samples) == (0, 2000)
 
 
 def test_image_dim_reduction_supports_mlp_vit_and_conv_layouts():

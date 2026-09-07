@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, overload
 
@@ -19,6 +20,28 @@ def _selection_range(params: DataloaderParams) -> tuple[int, int] | None:
         return None
     start = params.offset or 0
     return start, start + params.n_samples
+
+
+def rounded_streaming_cache_params(params: DataloaderParams) -> DataloaderParams:
+    """Expand a bounded streaming selection to rounding-aligned boundaries."""
+
+    selection_range = _selection_range(params)
+    if not params.streaming or selection_range is None:
+        return params
+
+    requested_start, requested_end = selection_range
+    rounding = params.streaming_cache_rounding
+    cache_start = (requested_start // rounding) * rounding
+    cache_end = ((requested_end + rounding - 1) // rounding) * rounding
+
+    # A selection without an explicit offset is shuffled, so retain ``None``
+    # rather than changing its ordering mode to an offset selection.
+    cache_offset = None if params.offset is None else cache_start
+    return replace(
+        params,
+        offset=cache_offset,
+        n_samples=cache_end - cache_start,
+    )
 
 
 def streaming_cache_path(params: DataloaderParams) -> Path:

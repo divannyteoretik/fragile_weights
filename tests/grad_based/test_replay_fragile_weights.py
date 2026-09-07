@@ -11,8 +11,12 @@ from fragile_weights.grad_based.base.grad_helpers import (
     apply_sparse_removals,
 )
 from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
-from fragile_weights.grad_based.randomize_fragile_weights import randomize_result
+from fragile_weights.grad_based.replay_fragile_weights import replay_result
 from fragile_weights.grad_based.results import FragileWeightsLaunchResult
+
+
+def randomize_result(adapter, source, **kwargs):
+    return replay_result(adapter, source, randomize=True, **kwargs)
 
 
 class ToyAdapter:
@@ -70,6 +74,27 @@ def make_source(model: nn.Module) -> FragileWeightsLaunchResult:
             ],
         }
     )
+
+
+def test_exact_sparse_replay_uses_recorded_removals():
+    adapter = ToyAdapter()
+    result = replay_result(adapter, make_source(adapter.target_model), seed=17)
+
+    assert result.config["replay"] == {
+        "randomize": False,
+        "x_factor": 1,
+        "seed": 17,
+    }
+    assert [step.eval_result for step in result.history] == [
+        {"zeros": 0},
+        {"zeros": 1},
+        {"zeros": 2},
+    ]
+    assert [
+        step.sparse_removed_params[0].flat_index
+        for step in result.history[1:]
+        if step.sparse_removed_params
+    ] == [0, 1]
 
 
 def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
@@ -164,6 +189,23 @@ def make_dense_source(model: nn.Module, tmp_path: Path) -> FragileWeightsLaunchR
             tmp_path / f"mask_{step.iteration}"
         )
     return source
+
+
+def test_exact_dense_replay_uses_recorded_masks(tmp_path):
+    adapter = ToyAdapter()
+    source = make_dense_source(adapter.target_model, tmp_path)
+    result = replay_result(adapter, source)
+
+    assert [step.eval_result for step in result.history] == [
+        {"zeros": 0},
+        {"zeros": 1},
+        {"zeros": 2},
+    ]
+    assert result.validate_for_replay() == "dense"
+    assert (
+        result.history[1].dense_removed_params
+        == source.history[1].dense_removed_params
+    )
 
 
 def test_dense_replay_reuses_masks_scales_counts_and_is_seeded(tmp_path):

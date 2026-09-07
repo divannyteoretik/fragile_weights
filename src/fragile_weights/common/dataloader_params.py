@@ -16,12 +16,15 @@ class DataloaderParams:
 
     streaming: bool = False
     streaming_cache_dir: Path = Path(".dataset_cache")
+    streaming_cache_rounding: int = 1000
 
     def __post_init__(self) -> None:
         if self.offset is not None and self.offset < 0:
             raise ValueError("offset cannot be negative")
         if self.n_samples is not None and self.n_samples < 0:
             raise ValueError("n_samples cannot be negative")
+        if self.streaming_cache_rounding <= 0:
+            raise ValueError("streaming_cache_rounding must be positive")
 
 
 @dataclass(frozen=True, kw_only=True)
