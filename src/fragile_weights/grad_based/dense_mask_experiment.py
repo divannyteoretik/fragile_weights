@@ -7,6 +7,7 @@ cover LLMs, MNIST MLPs, vision transformers, and ResNets.
 
 from __future__ import annotations
 
+import argparse
 import copy
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -69,14 +70,12 @@ COMMON_ADAPTER_CONFIG: dict[str, Any] = {
     "act_samples": 10,
     "act_bs": 1,
     "act_topk_k": 10,
-    "eval_samples": 25,
+    "eval_samples": 0,
     "eval_bs": 1,
     "all_grads_on_collection": False,
 }
 
 IMAGE_ADAPTER_CONFIG: dict[str, Any] = {
-    **COMMON_ADAPTER_CONFIG,
-    "dtype": "float32",
     "streaming": True,
     "dataset": "ILSVRC/imagenet-1k",
     "dataset_split": "validation",
@@ -85,8 +84,6 @@ IMAGE_ADAPTER_CONFIG: dict[str, Any] = {
 }
 
 LLM_ADAPTER_CONFIG: dict[str, Any] = {
-    **COMMON_ADAPTER_CONFIG,
-    "dtype": "bfloat16",
     "use_cache": False,
     "calib_max_length": 256,
     "act_max_length": 256,
@@ -126,6 +123,7 @@ def get_mnist_configs() -> dict[str, dict[str, Any]]:
 def get_llm_configs() -> dict[str, dict[str, Any]]:
     return {
         f"llm__{model_path}": {
+            **COMMON_ADAPTER_CONFIG,
             **LLM_ADAPTER_CONFIG,
             "type": "llm",
             "model": model_path,
@@ -137,6 +135,7 @@ def get_llm_configs() -> dict[str, dict[str, Any]]:
 def get_vit_configs() -> dict[str, dict[str, Any]]:
     return {
         f"vit__{model_path}": {
+            **COMMON_ADAPTER_CONFIG,
             **IMAGE_ADAPTER_CONFIG,
             "type": "vit",
             "model": model_path,
@@ -148,6 +147,7 @@ def get_vit_configs() -> dict[str, dict[str, Any]]:
 def get_resnet_configs() -> dict[str, dict[str, Any]]:
     return {
         f"resnet__{model_path}": {
+            **COMMON_ADAPTER_CONFIG,
             **IMAGE_ADAPTER_CONFIG,
             "type": "resnet",
             "model": model_path,
@@ -156,16 +156,19 @@ def get_resnet_configs() -> dict[str, dict[str, Any]]:
     }
 
 
-def get_adapter_configs() -> dict[str, dict[str, Any]]:
+def get_adapter_configs(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     """Build the named values used by the adapter-config grid dimension."""
     configs: dict[str, dict[str, Any]] = {}
     for get_configs in (
         get_llm_configs,
         get_vit_configs,
         get_resnet_configs,
-        get_mnist_configs,
     ):
         configs.update(get_configs())
+
+    if args.add_mnist:
+        configs.update(get_mnist_configs())
+
     if not configs:
         raise ValueError("the adapter configuration grid is empty")
     return configs
@@ -184,6 +187,7 @@ def make_params_grid(
 
 def make_adapter(config: Mapping[str, Any]) -> ModelAdapter:
     adapter_type = str(config["type"])
+    log.info(f"making adapter for {adapter_type} with {config}")
     try:
         adapter_class = MODEL_ADAPTER_DICT[adapter_type]
     except KeyError as error:
@@ -303,7 +307,22 @@ def dense_experiment_from_grid(experiment_info: dict[str, Any]) -> None:
 
 
 def main() -> None:
-    params_grid = make_params_grid(get_adapter_configs())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--add-mnist", action="store_true")
+    parser.add_argument(
+        "--device-map", choices=["cuda", "auto", "cpu", "mps"], default="auto"
+    )
+    parser.add_argument(
+        "--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16"
+    )
+    parser.add_argument("--streaming-cache-rounding", type=int, default=1000)
+    args = parser.parse_args()
+
+    COMMON_ADAPTER_CONFIG["device_map"] = args.device_map
+    COMMON_ADAPTER_CONFIG["dtype"] = args.dtype
+    COMMON_ADAPTER_CONFIG["streaming_cache_rounding"] = args.streaming_cache_rounding
+
+    params_grid = make_params_grid(get_adapter_configs(args))
     util.grid_search_named(params_grid, dense_experiment_from_grid)
 
 
