@@ -88,7 +88,7 @@ class ImageClassificationAdapterConfig:
         eval_params = None
         if eval_samples > 0:
             eval_params = params(
-                offset=calib_samples + max(act_samples, 0),
+                offset=calib_samples + act_samples,
                 n_samples=eval_samples,
                 batch_size=int(values["eval_bs"]),
             )

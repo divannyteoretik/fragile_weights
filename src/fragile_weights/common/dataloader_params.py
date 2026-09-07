@@ -17,6 +17,12 @@ class DataloaderParams:
     streaming: bool = False
     streaming_cache_dir: Path = Path(".dataset_cache")
 
+    def __post_init__(self) -> None:
+        if self.offset is not None and self.offset < 0:
+            raise ValueError("offset cannot be negative")
+        if self.n_samples is not None and self.n_samples < 0:
+            raise ValueError("n_samples cannot be negative")
+
 
 @dataclass(frozen=True, kw_only=True)
 class ImageClassificationDataloaderParams(DataloaderParams):

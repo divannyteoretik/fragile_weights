@@ -14,37 +14,82 @@ from fragile_weights.common.dataloader_params import DataloaderParams
 from fragile_weights.common.util import log
 
 
+def _selection_range(params: DataloaderParams) -> tuple[int, int] | None:
+    if params.n_samples is None:
+        return None
+    start = params.offset or 0
+    return start, start + params.n_samples
+
+
 def streaming_cache_path(params: DataloaderParams) -> Path:
     """Return the deterministic cache path for a bounded dataset subset."""
 
+    # Group ranges from the same deterministic ordering. Explicit offsets use
+    # source order; selections without an offset use the seeded shuffled order.
     cache_key = json.dumps(
         {
-            "version": 1,
+            "version": 3,
             "path": params.path,
             "name": getattr(params, "name", None),
             "split": params.split,
             "streaming": params.streaming,
-            "offset": params.offset,
-            "n_samples": params.n_samples,
-            "seed": params.seed,
+            "selection": "offset" if params.offset is not None else "shuffle",
+            "seed": params.seed if params.offset is None else None,
         },
         sort_keys=True,
     )
     digest = hashlib.sha256(cache_key.encode()).hexdigest()[:20]
-    return params.streaming_cache_dir / "dataset_subsets" / digest
+    selection_range = _selection_range(params)
+    range_name = (
+        "all"
+        if selection_range is None
+        else f"{selection_range[0]}-{selection_range[1]}"
+    )
+    return params.streaming_cache_dir / "dataset_subsets" / digest / range_name
+
+
+def _cached_range(path: Path) -> tuple[int, int] | None:
+    try:
+        start_text, end_text = path.name.split("-", maxsplit=1)
+        start, end = int(start_text), int(end_text)
+    except ValueError:
+        return None
+    return (start, end) if start <= end else None
 
 
 def load_streaming_dataset_cache(params: DataloaderParams) -> Dataset | None:
-    """Load a previously materialized subset before contacting its source."""
+    """Load a cached range containing the requested selection."""
 
+    requested = _selection_range(params)
     cache_path = streaming_cache_path(params)
-    if not cache_path.exists():
-        return None
-    log.info("loading materialized streaming dataset from %s", cache_path)
-    cached = load_from_disk(cache_path)
-    if not isinstance(cached, Dataset):
-        raise TypeError(f"expected cached Dataset, got {type(cached).__name__}")
-    return cached
+    if requested is None:
+        candidates = [(cache_path, (0, 0))] if cache_path.exists() else []
+    elif cache_path.parent.exists():
+        requested_start, requested_end = requested
+        candidates = [
+            (path, cached_range)
+            for path in cache_path.parent.iterdir()
+            if path.is_dir()
+            and (cached_range := _cached_range(path)) is not None
+            and cached_range[0] <= requested_start
+            and cached_range[1] >= requested_end
+        ]
+        candidates.sort(key=lambda item: item[1][1] - item[1][0])
+    else:
+        candidates = []
+
+    for candidate, (cached_start, _) in candidates:
+        log.info("loading materialized streaming dataset from %s", candidate)
+        cached = load_from_disk(candidate)
+        if not isinstance(cached, Dataset):
+            raise TypeError(f"expected cached Dataset, got {type(cached).__name__}")
+        if requested is None:
+            return cached
+        relative_start = requested[0] - cached_start
+        requested_count = requested[1] - requested[0]
+        relative_end = min(relative_start + requested_count, len(cached))
+        return cached.select(range(relative_start, relative_end))
+    return None
 
 
 def materialize_streaming_dataset(
@@ -106,9 +151,6 @@ def select_samples(
     params: DataloaderParams,
 ) -> Dataset | IterableDataset:
     """Select a deterministic bounded range from map or streaming datasets."""
-
-    if params.n_samples is not None and params.n_samples < 0:
-        raise ValueError("n_samples cannot be negative")
 
     if isinstance(dataset, IterableDataset):
         if params.offset is not None:

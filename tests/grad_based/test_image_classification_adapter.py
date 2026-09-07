@@ -59,6 +59,16 @@ class _StreamingRows(_Rows):
         return _StreamingRows(self.rows[:count])
 
 
+@pytest.mark.parametrize(
+    ("field", "value"), [("offset", -1), ("n_samples", -1)]
+)
+def test_dataloader_params_reject_negative_ranges(field, value):
+    with pytest.raises(ValueError, match=f"{field} cannot be negative"):
+        ImageClassificationDataloaderParams(
+            path="example/images", **{field: value}
+        )
+
+
 def test_image_dataloader_selects_and_collates(monkeypatch):
     dataset = _Rows(
         {"image": torch.tensor([float(index)]), "label": index % 2}
@@ -115,11 +125,13 @@ def test_streaming_subset_is_materialized_and_reused(monkeypatch, tmp_path):
         return torch.tensor(image)
 
     first = list(make_image_classification_dataloader(params, transform))
-    second = list(make_image_classification_dataloader(params, transform))
+    contained_params = replace(params, offset=3, n_samples=2)
+    second = list(make_image_classification_dataloader(contained_params, transform))
 
     assert load_calls == 1
     assert torch.equal(first[0]["images"], torch.tensor([[2.0], [3.0]]))
-    assert torch.equal(second[0]["images"], first[0]["images"])
+    assert torch.equal(second[0]["images"], torch.tensor([[3.0], [4.0]]))
+    assert sum(len(batch["labels"]) for batch in second) == 2
 
 
 def test_image_dim_reduction_supports_mlp_vit_and_conv_layouts():
@@ -177,6 +189,7 @@ def test_cache_key_distinguishes_streaming_selection(tmp_path):
     params = ImageClassificationDataloaderParams(
         path="example/images",
         split="test",
+        offset=0,
         n_samples=5,
         streaming_cache_dir=tmp_path,
     )
@@ -186,6 +199,11 @@ def test_cache_key_distinguishes_streaming_selection(tmp_path):
     assert streaming_cache_path(params) == streaming_cache_path(
         replace(params, batch_size=8)
     )
+    contained_path = streaming_cache_path(
+        replace(params, offset=1, n_samples=2)
+    )
+    assert contained_path != streaming_cache_path(params)
+    assert contained_path.parent == streaming_cache_path(params).parent
 
 
 @pytest.mark.parametrize("act_samples", [0, 3])
