@@ -33,7 +33,7 @@ def load_result_frames(
             "path": path,
             "launch": path.stem,
             "model": str(config.get("model", path.stem)),
-            "model_type": str(config.get("type", "")),
+            "model_type": str(config.get("mode", "")),
             "score": str(config.get("score", "")),
             "variant": str(config.get("mask_variant", "usual")),
             "seed": config.get("seed"),

@@ -14,6 +14,7 @@ import lm_eval.api.task
 import lm_eval.models
 import lm_eval.models.huggingface
 import numpy as np
+import torch.nn as nn
 from lm_eval import evaluate, simple_evaluate
 from lm_eval.caching.cache import delete_cache
 from lm_eval.defaults import DEFAULT_OTHER_SEED, DEFAULT_RANDOM_SEED
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     from lm_eval.loggers import EvaluationTracker
     from lm_eval.result_schema import EvalResults
     from lm_eval.tasks.manager import TaskDict
+    from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
     _NestedDict = dict[Group, dict[str, Task] | Group] | dict[str, Task]
 
@@ -492,13 +494,25 @@ TASK_MGR_CACHE = None
 
 
 def eval_tasks_cached(
-    model,
-    tasks,
-    limit=None,
+    model: nn.Module,
+    tasks: list[str] | tuple[str, ...],
+    tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast | None = None,
+    limit: int | None = None,
+    *,
+    log_samples: bool = True,
 ):
     global TASK_DICT_CACHE, TASK_MGR_CACHE
 
-    model_eval_wrapped = lm_eval.models.huggingface.HFLM(pretrained=model)
+    # TaskManager.load() in lm-eval 0.4.12 only accepts lists of tasks (no tuples)
+    if isinstance(tasks, tuple):
+        tasks = list(tasks)
+
+    # passing tokenizer eliminates a few http requests to HF
+    model_eval_wrapped = lm_eval.models.huggingface.HFLM(
+        pretrained=model,
+        tokenizer=tokenizer,
+    )
+
     if TASK_MGR_CACHE is None:
         start = time.time()
         TASK_MGR_CACHE = TaskManager()
@@ -525,6 +539,7 @@ def eval_tasks_cached(
         cache_requests=True,
         # num_fewshot=0,
         limit=limit,
+        log_samples=log_samples,
     )
     return results
 

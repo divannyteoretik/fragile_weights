@@ -29,15 +29,13 @@ def llm_accuracy(eval_result: Mapping[str, Any], task: str | None) -> float:
     accuracy = eval_result.get("acc")
     if not isinstance(accuracy, Mapping):
         raise ValueError("LLM evaluation has no accuracy results")
-    task_results = accuracy.get("results", accuracy)
-    if not isinstance(task_results, Mapping):
-        raise ValueError("LLM accuracy results have an unexpected format")
-
     values: dict[str, float] = {}
-    for task_name, task_result in task_results.items():
-        if not isinstance(task_result, Mapping) or "acc,none" not in task_result:
-            continue
-        values[str(task_name)] = float(task_result["acc,none"])
+    for task_name, task_result in accuracy.items():
+        if not isinstance(task_result, Mapping) or "value" not in task_result:
+            raise ValueError(
+                f"accuracy task {task_name!r} has an unexpected result format"
+            )
+        values[str(task_name)] = float(task_result["value"])
     if task is not None:
         try:
             return values[task]

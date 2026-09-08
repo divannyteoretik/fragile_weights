@@ -7,15 +7,20 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import torch.nn as nn
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import (
+    AutoTokenizer,
+    PreTrainedTokenizer,
+    PreTrainedTokenizerFast,
+)
 
 from fragile_weights.common import llm_util, util
 from fragile_weights.common.dataloader_params import LLMDataloaderParams
 from fragile_weights.common.llm_util import (
-    eval_ppl_and_acc,
+    eval_tasks_cached,
     get_llm_input_device,
     llm_loss,
     make_llm_padded_dataloader,
+    perplexity,
 )
 from fragile_weights.common.util import log
 from fragile_weights.config.dataset_configs import (
@@ -38,8 +43,12 @@ class LLMModelAdapterConfig:
 
     act_topk_k: int | None
     act_dataloader_params: LLMDataloaderParams | None = ACT_CODEPARROT_PARAMS
-    eval_dataloader_params: tuple[LLMDataloaderParams, ...] = tuple(LLM_EVAL_PPL_TASKS)
+
+    eval_ppl_dataloader_params: tuple[LLMDataloaderParams, ...] = tuple(
+        LLM_EVAL_PPL_TASKS
+    )
     accuracy_tasks: tuple[str, ...] = tuple(LLM_EVAL_ACC_TASKS)
+    accuracy_samples: int | None = None
 
     def __post_init__(self) -> None:
         if self.act_topk_k is None and self.act_dataloader_params is not None:
@@ -79,6 +88,8 @@ class LLMModelAdapterConfig:
         eval_params = tuple(LLM_EVAL_PPL_TASKS)
         new_max_length = int(values["eval_max_length"])
         new_n_samples = int(values["eval_samples"])
+        accuracy_tasks = tuple(values["accuracy_tasks"])
+        accuracy_samples = None
         if new_n_samples > 0:
             eval_params = tuple(
                 replace(
@@ -88,22 +99,42 @@ class LLMModelAdapterConfig:
                 )
                 for task in LLM_EVAL_PPL_TASKS
             )
+            accuracy_samples = new_n_samples
         else:
             eval_params = ()
-
-        accuracy_tasks = tuple(values["accuracy_tasks"])
-        if new_n_samples <= 0:
             accuracy_tasks = ()
+
         res = cls(
             act_dataloader_params=act_params,
             calib_dataloader_params=calib_params,
-            eval_dataloader_params=eval_params,
+            eval_ppl_dataloader_params=eval_params,
             accuracy_tasks=accuracy_tasks,
+            accuracy_samples=accuracy_samples,
             act_topk_k=values["act_topk_k"],
             all_grads_on_collection=values["all_grads_on_collection"],
         )
         log.info(f"LLMModelAdapterConfig: {res}")
         return res
+
+
+def compact_accuracy_results(
+    raw_results: Mapping[str, Any],
+    tasks: tuple[str, ...],
+    requested_samples: int | None,
+) -> dict[str, dict[str, Any]]:
+    """Retain aggregate accuracy, uncertainty, and effective sample count."""
+    task_results = raw_results["results"]
+    sample_counts = raw_results.get("n-samples", {})
+    compact = {}
+    for task in tasks:
+        metrics = task_results[task]
+        task_sample_counts = sample_counts.get(task, {})
+        compact[task] = {
+            "value": metrics["acc,none"],
+            "stderr": metrics.get("acc_stderr,none"),
+            "n_samples": task_sample_counts.get("effective", requested_samples),
+        }
+    return compact
 
 
 class LLMModelAdapter(BaseModelAdapter):
@@ -124,7 +155,9 @@ class LLMModelAdapter(BaseModelAdapter):
             raise ValueError("cannot infer the tokenizer: model has no name_or_path")
 
         loaded_tokenizer = AutoTokenizer.from_pretrained(model_name)
-        if not isinstance(loaded_tokenizer, PreTrainedTokenizerBase):
+        if not isinstance(
+            loaded_tokenizer, (PreTrainedTokenizer, PreTrainedTokenizerFast)
+        ):
             raise TypeError(
                 f"unsupported tokenizer type: {type(loaded_tokenizer).__name__}"
             )
@@ -144,6 +177,17 @@ class LLMModelAdapter(BaseModelAdapter):
                 device=input_device,
             )
 
+        self.eval_ppl_dataloader_arr = []
+        if self.config.eval_ppl_dataloader_params is not None:
+            self.eval_ppl_dataloader_arr = [
+                make_llm_padded_dataloader(
+                    task,
+                    self.tokenizer,
+                    device=input_device,
+                )
+                for task in self.config.eval_ppl_dataloader_params
+            ]
+
         super().__init__(
             full_model=model,
             target_model=model,
@@ -157,22 +201,45 @@ class LLMModelAdapter(BaseModelAdapter):
         )
 
     def evaluate(self) -> dict[str, Any] | None:
-        if not self.config.eval_dataloader_params and not self.config.accuracy_tasks:
+        if (
+            not self.config.eval_ppl_dataloader_params
+            and not self.config.accuracy_tasks
+        ):
             return None
+        ppl_results = {}
+        for task, dataloader in zip(
+            self.config.eval_ppl_dataloader_params, self.eval_ppl_dataloader_arr
+        ):
+            task_name = task.path
+            ppl_results[task_name] = perplexity(self.full_model, dataloader)
+        mean_ppl = sum(ppl_results.values()) / len(ppl_results) if ppl_results else None
+        log.info(f"============= mean_ppl: {mean_ppl}")
 
-        sample_counts = [
-            dataset.n_samples
-            for dataset in self.config.eval_dataloader_params
-            if dataset.n_samples is not None
-        ]
-        n_samples = min(sample_counts) if sample_counts else None
-        return eval_ppl_and_acc(
-            self.full_model,
-            self.tokenizer,
-            n_samples,
-            list(self.config.accuracy_tasks),
-            list(self.config.eval_dataloader_params),
-        )
+        acc_results_short: dict[str, dict[str, Any]] = {}
+        if self.config.accuracy_tasks:
+            log.info(f"evaluating accuracy tasks: {self.config.accuracy_tasks}")
+            acc_results = eval_tasks_cached(
+                self.full_model,
+                tokenizer=self.tokenizer,
+                tasks=self.config.accuracy_tasks,
+                limit=self.config.accuracy_samples,
+                log_samples=False,
+            )
+            if acc_results is None:
+                raise RuntimeError("accuracy evaluation returned no results")
+            acc_results_short = compact_accuracy_results(
+                acc_results,
+                self.config.accuracy_tasks,
+                self.config.accuracy_samples,
+            )
+            mean_acc = sum(
+                task_result["value"] for task_result in acc_results_short.values()
+            ) / len(acc_results_short)
+            log.info(f"============= mean_acc: {mean_acc}")
+        return {
+            "ppl": ppl_results,
+            "acc": acc_results_short,
+        }
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | object) -> "LLMModelAdapter":
