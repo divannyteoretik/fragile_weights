@@ -16,7 +16,9 @@ No gradients are recomputed. Both modes emit ``FragileWeightsLaunchResult``.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 from transformers import set_seed
 
@@ -34,6 +36,70 @@ from fragile_weights.grad_based.results import (
     FragileWeightsIterationResult,
     FragileWeightsLaunchResult,
 )
+from fragile_weights.grad_based.run_simple_fragile_weights import (
+    FragileWeightsConfig,
+    run_fragile_weight_iterations,
+)
+
+
+def replay_fragile_weights_iteration(
+    adapter: ModelAdapter,
+    iteration: int,
+    experiment_config: FragileWeightsConfig,
+    already_removed: dict[str, set[int]],
+    *,
+    result_path: Path | None,
+    launch_result: FragileWeightsLaunchResult,
+    mode: Literal["sparse", "dense"],
+    randomize: bool,
+    x_factor: int,
+    seed: int,
+) -> FragileWeightsIterationResult:
+    """Apply one recorded iteration, exactly or with randomized removals."""
+    del experiment_config, result_path
+    source_iteration_result = launch_result.history[iteration]
+
+    sparse_removals: list[WeightInfo] | None = None
+    dense_removals = None
+    if mode == "dense":
+        reference = source_iteration_result.dense_removed_params
+        assert reference is not None and reference.directory is not None
+        artifact = MaskArtifact.load(reference.directory)
+        if randomize:
+            removal_stats = artifact.randomized_apply(
+                adapter.target_model,
+                x_factor=x_factor,
+                seed=seed + iteration - 1,
+            )
+        else:
+            removal_stats = artifact.apply(adapter.target_model)
+            dense_removals = reference
+    else:
+        source_removals = source_iteration_result.sparse_removed_params or []
+        if randomize:
+            sparse_removals = []
+            apply_sparse_removals_randomized(
+                adapter.target_model,
+                source_removals,
+                already_removed,
+                x_factor,
+                removed_weights=sparse_removals,
+            )
+        else:
+            sparse_removals = source_removals
+            apply_sparse_removals(
+                adapter.target_model, sparse_removals, already_removed
+            )
+        removal_stats = get_sparse_param_removal_info(sparse_removals)
+
+    return FragileWeightsIterationResult(
+        iteration=iteration,
+        sparse_removed_params=sparse_removals,
+        dense_removed_params=dense_removals,
+        rm_param_stats=removal_stats,
+        eval_result=adapter.evaluate(),
+        act_collector=adapter.collect_topk_act(),
+    )
 
 
 def replay_result(
@@ -66,68 +132,26 @@ def replay_result(
         else:
             config["sparse_k_per_iter"] = config.get("sparse_k_per_iter", 0) * x_factor
 
-    result = FragileWeightsLaunchResult(
-        config=config,
-        selected_parameter_names=source.selected_parameter_names,
-        history=[],
+    config["iterations"] = len(source.history) - 1
+    if mode == "dense":
+        config["sparse_k_per_iter"] = 0
+    experiment_config = replace(
+        FragileWeightsConfig.from_config(config),
+        seed=seed,
+        iterations=len(source.history) - 1,
     )
-    set_seed(seed)
-    already_removed: dict[str, set[int]] = {}
 
-    for step in source.history:
-        sparse_removals: list[WeightInfo] | None = None
-        dense_removals = None
-        # Preserve the parameter catalog stored in iteration zero.
-        removal_stats = step.rm_param_stats if step.iteration == 0 else None
-
-        if step.iteration > 0:
-            if mode == "dense":
-                reference = step.dense_removed_params
-                assert reference is not None and reference.directory is not None
-                artifact = MaskArtifact.load(reference.directory)
-                if randomize:
-                    removal_stats = artifact.randomized_apply(
-                        adapter.target_model,
-                        x_factor=x_factor,
-                        seed=seed + step.iteration - 1,
-                    )
-                else:
-                    removal_stats = artifact.apply(adapter.target_model)
-                    dense_removals = reference
-            else:
-                source_removals = step.sparse_removed_params or []
-                if randomize:
-                    sparse_removals = []
-                    apply_sparse_removals_randomized(
-                        adapter.target_model,
-                        source_removals,
-                        already_removed,
-                        x_factor,
-                        removed_weights=sparse_removals,
-                    )
-                else:
-                    sparse_removals = source_removals
-                    apply_sparse_removals(
-                        adapter.target_model, sparse_removals, already_removed
-                    )
-                removal_stats = get_sparse_param_removal_info(sparse_removals)
-
-        iteration_result = FragileWeightsIterationResult(
-            iteration=step.iteration,
-            sparse_removed_params=sparse_removals,
-            dense_removed_params=dense_removals,
-            rm_param_stats=removal_stats,
-            eval_result=adapter.evaluate(),
-            act_collector=adapter.collect_topk_act(),
-        )
-        result.history.append(iteration_result)
-        util.log.info(
-            "replayed iteration=%d randomize=%s %s",
-            step.iteration,
-            randomize,
-            iteration_result.short_summary(),
-        )
-    return result
+    return run_fragile_weight_iterations(
+        adapter,
+        experiment_config,
+        replay_fragile_weights_iteration,
+        launch_config=config,
+        launch_result=source,
+        mode=mode,
+        randomize=randomize,
+        x_factor=x_factor,
+        seed=seed,
+    )
 
 
 def main() -> None:

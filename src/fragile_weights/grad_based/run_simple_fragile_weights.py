@@ -13,9 +13,10 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
+from transformers import set_seed
 
 from fragile_weights import RESULTS_DIR
 from fragile_weights.common import util
@@ -120,38 +121,114 @@ def make_default_res_fname(config: dict[str, Any]) -> str:
     return res_name
 
 
-def run_simple_fragile_weights(
+IterationFn = Callable[..., FragileWeightsIterationResult]
+
+
+def new_fragile_weights_iteration(
+    adapter: ModelAdapter,
+    iteration: int,
+    experiment_config: FragileWeightsConfig,
+    already_removed: dict[str, set[int]],
+    **kwargs: Any,
+) -> FragileWeightsIterationResult:
+    target_model = adapter.target_model
+    parameter_names = adapter.parameter_names
+    parameters = dict(target_model.named_parameters())
+    n_kept_elements = sum(parameters[name].numel() for name in parameter_names)
+    n_total_elements = sum(parameter.numel() for parameter in parameters.values())
+    result_path = kwargs.get("result_path")
+    sparse_removed_params = None
+    dense_removed_params = None
+
+    adapter.collect_grads()
+
+    target_model = adapter.target_model
+
+    if experiment_config.dense_fraction_per_iter > 0:
+        k_dense = round(experiment_config.dense_fraction_per_iter * n_kept_elements)
+        if experiment_config.dense_relative_to_target_model:
+            k_dense = round(
+                experiment_config.dense_fraction_per_iter * n_total_elements
+            )
+        if k_dense < 1:
+            raise ValueError("dense_fraction_per_iter selects zero target parameters")
+        mask_iterator = make_dense_global_topk_mask_generator(
+            target_model,
+            parameter_names=parameter_names,
+            score_fn=GRAD_SCORE_FN[experiment_config.score],
+            k=k_dense,
+            select="remove",
+            chunk_size=experiment_config.score_chunk_size,
+        )
+
+        save_dir = None
+        if experiment_config.save_mask_artifact:
+            if not isinstance(result_path, Path):
+                raise ValueError("result_path is required to save mask artifacts")
+            save_dir = result_path.parent / f"{result_path.stem}__mask_{iteration:04d}"
+
+        mask_result = apply_global_topk_masks(
+            target_model,
+            mask_iterator,
+            mask_artifact_save_dir=save_dir,
+        )
+        rm_param_stats = mask_result.parameter_removal_info
+        dense_removed_params = (
+            mask_result.mask_artifact if save_dir is not None else None
+        )
+    else:
+        sparse_removed_params = select_sparse_global_topk(
+            target_model,
+            parameter_names,
+            GRAD_SCORE_FN[experiment_config.score],
+            k=experiment_config.sparse_k_per_iter,
+            already_removed=already_removed,
+            chunk_size=experiment_config.score_chunk_size,
+        )
+        apply_sparse_removals(target_model, sparse_removed_params, already_removed)
+        rm_param_stats = get_sparse_param_removal_info(sparse_removed_params)
+
+    target_model.zero_grad(set_to_none=True)
+    nth_iter = FragileWeightsIterationResult(
+        iteration=iteration,
+        sparse_removed_params=sparse_removed_params,
+        dense_removed_params=dense_removed_params,
+        rm_param_stats=rm_param_stats,
+        act_collector=adapter.collect_topk_act(),
+        eval_result=adapter.evaluate(),
+    )
+    return nth_iter
+
+
+def run_fragile_weight_iterations(
     adapter: ModelAdapter,
     experiment_config: FragileWeightsConfig,
+    iteration_fn: IterationFn,
     *,
-    result_path: Path,
-    additional_meta: Mapping[str, Any] | None = None,
-) -> Path:
-    """Run the modality-independent fragile-weight search."""
-
-    log.info(f"experiment_config: {experiment_config}")
-    log.info(f"adapter: {adapter}")
-    log.info(f"additional_meta: {additional_meta}")
-
-    torch.manual_seed(experiment_config.seed)
+    launch_config: Mapping[str, Any],
+    result_path: Path | None = None,
+    **iteration_kwargs: Any,
+) -> FragileWeightsLaunchResult:
+    """Run baseline and per-iteration evaluation around a removal callback."""
+    set_seed(experiment_config.seed)
     if experiment_config.is_deterministic:
         torch.use_deterministic_algorithms(True)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(experiment_config.seed)
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
-
             torch.backends.cuda.enable_flash_sdp(False)
             torch.backends.cuda.enable_mem_efficient_sdp(False)
             torch.backends.cuda.enable_math_sdp(True)
 
-    result_path.parent.mkdir(parents=True, exist_ok=True)
+    if result_path is not None:
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+
     target_model = adapter.target_model
     parameter_names = adapter.parameter_names
     parameters = dict(target_model.named_parameters())
     n_kept_elements = sum(parameters[name].numel() for name in parameter_names)
     n_total_elements = sum(parameter.numel() for parameter in parameters.values())
-
     log.info("=" * 100)
     log.info(
         "scope: tensors=%d elements=%d total_elements=%d fraction=%.4f",
@@ -162,20 +239,14 @@ def run_simple_fragile_weights(
     )
     log.info("=" * 100)
 
-    launch_config = dict(additional_meta or {})
-    launch_config.update(asdict(experiment_config))
-    launch_result = FragileWeightsLaunchResult(
-        config=launch_config,
+    result = FragileWeightsLaunchResult(
+        config=dict(launch_config),
         selected_parameter_names=list(parameter_names),
         history=[],
     )
     zeroth_eval = adapter.evaluate()
-
-    # Keep a complete parameter catalog in iteration zero so result analysis
-    # can calculate both selected-scope and target-model-wide fractions without
-    # loading the model again.
     parameter_infos = get_parameter_infos(target_model)
-    rm_param_stats = ParameterRemovalInfo(
+    zeroth_rm_stats = ParameterRemovalInfo(
         rm_info={
             name: SingleParameterRemovalInfo(
                 parameter_info=parameter_info,
@@ -185,88 +256,61 @@ def run_simple_fragile_weights(
         }
     )
     log.info("baseline eval: %s", zeroth_eval)
-    launch_result.history.append(
+    result.history.append(
         FragileWeightsIterationResult(
             iteration=0,
             sparse_removed_params=None,
             dense_removed_params=None,
-            rm_param_stats=rm_param_stats,
+            rm_param_stats=zeroth_rm_stats,
             act_collector=adapter.collect_topk_act(),
             eval_result=zeroth_eval,
         )
     )
-    util.write_json(launch_result.model_dump(mode="json"), result_path)
+    if result_path is not None:
+        util.write_json(result.model_dump(mode="json"), result_path)
 
     already_removed: dict[str, set[int]] = {}
     for iteration in range(1, experiment_config.iterations + 1):
-        sparse_removed_params = None
-        dense_removed_params = None
-
-        adapter.collect_grads()
-
-        if experiment_config.dense_fraction_per_iter > 0:
-            k_dense = round(experiment_config.dense_fraction_per_iter * n_kept_elements)
-            if experiment_config.dense_relative_to_target_model:
-                k_dense = round(
-                    experiment_config.dense_fraction_per_iter * n_total_elements
-                )
-            if k_dense < 1:
-                raise ValueError(
-                    "dense_fraction_per_iter selects zero target parameters"
-                )
-            mask_iterator = make_dense_global_topk_mask_generator(
-                target_model,
-                parameter_names=parameter_names,
-                score_fn=GRAD_SCORE_FN[experiment_config.score],
-                k=k_dense,
-                select="remove",
-                chunk_size=experiment_config.score_chunk_size,
-            )
-
-            save_dir = None
-            if experiment_config.save_mask_artifact:
-                save_dir = (
-                    result_path.parent / f"{result_path.stem}__mask_{iteration:04d}"
-                )
-
-            mask_result = apply_global_topk_masks(
-                target_model,
-                mask_iterator,
-                mask_artifact_save_dir=save_dir,
-            )
-            rm_param_stats = mask_result.parameter_removal_info
-            dense_removed_params = (
-                mask_result.mask_artifact if save_dir is not None else None
-            )
-        else:
-            sparse_removed_params = select_sparse_global_topk(
-                target_model,
-                parameter_names,
-                GRAD_SCORE_FN[experiment_config.score],
-                k=experiment_config.sparse_k_per_iter,
-                already_removed=already_removed,
-                chunk_size=experiment_config.score_chunk_size,
-            )
-            apply_sparse_removals(target_model, sparse_removed_params, already_removed)
-            rm_param_stats = get_sparse_param_removal_info(sparse_removed_params)
-
-        target_model.zero_grad(set_to_none=True)
-        nth_iter = FragileWeightsIterationResult(
-            iteration=iteration,
-            sparse_removed_params=sparse_removed_params,
-            dense_removed_params=dense_removed_params,
-            rm_param_stats=rm_param_stats,
-            act_collector=adapter.collect_topk_act(),
-            eval_result=adapter.evaluate(),
+        nth_iter = iteration_fn(
+            adapter,
+            iteration,
+            experiment_config,
+            already_removed,
+            result_path=result_path,
+            **iteration_kwargs,
         )
-
         log.info("=" * 100)
         log.info("iteration %d results:", iteration)
-        log.info("simple result=%s", nth_iter.short_summary())
+        log.info("result=%s", nth_iter.short_summary())
         log.info("=" * 100)
-        launch_result.history.append(nth_iter)
-        util.write_json(launch_result.model_dump(mode="json"), result_path)
+        result.history.append(nth_iter)
+        if result_path is not None:
+            util.write_json(result.model_dump(mode="json"), result_path)
 
+    return result
+
+
+def run_simple_fragile_weights(
+    adapter: ModelAdapter,
+    experiment_config: FragileWeightsConfig,
+    *,
+    result_path: Path,
+    additional_meta: Mapping[str, Any] | None = None,
+) -> Path:
+    """Run the modality-independent fragile-weight search."""
+    log.info("experiment_config: %s", experiment_config)
+    log.info("adapter: %s", adapter)
+    log.info("additional_meta: %s", additional_meta)
+
+    launch_config = dict(additional_meta or {})
+    launch_config.update(asdict(experiment_config))
+    run_fragile_weight_iterations(
+        adapter,
+        experiment_config,
+        new_fragile_weights_iteration,
+        launch_config=launch_config,
+        result_path=result_path,
+    )
     return result_path
 
 
