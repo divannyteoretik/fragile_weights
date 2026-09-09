@@ -77,6 +77,24 @@ def test_named_filter_can_be_inverted_from_config():
     assert param_filter.resolve(model) == ("0.weight", "0.bias")
 
 
+def test_exclude_regex_is_applied_after_named_filter_and_inverse():
+    model = nn.Sequential(nn.Conv2d(3, 8, kernel_size=3), nn.BatchNorm2d(8))
+
+    norms = ParamFilter.from_config(
+        {"filter": "all_norms", "exclude_regex": r"\.bias$"}
+    )
+    inverse = ParamFilter.from_config(
+        {
+            "filter": "all_norms",
+            "filter_inverse": True,
+            "exclude_regex": r"\.bias$",
+        }
+    )
+
+    assert norms.resolve(model) == ("1.weight",)
+    assert inverse.resolve(model) == ("0.weight",)
+
+
 def test_tied_linear_filter_returns_the_canonical_parameter_name():
     model = TiedLM()
     canonical = dict(model.named_parameters())
@@ -88,6 +106,9 @@ def test_tied_linear_filter_returns_the_canonical_parameter_name():
     assert "embed.weight" in canonical
     assert "lm_head.weight" not in canonical
     assert head_filter.resolve(model) == ("embed.weight",)
+    assert ParamFilter("all", exclude_regex=r"lm_head").resolve(model) == (
+        "proj.weight",
+    )
 
     info = get_parameter_infos(model)["embed.weight"]
     assert info.physical_role is PhysicalRole.EMBEDDING

@@ -348,6 +348,11 @@ def main() -> None:
     parser.add_argument("--eval-bs", type=int, default=1)
 
     parser.add_argument("--filter", default="all")
+    parser.add_argument(
+        "--exclude-regex",
+        default=None,
+        help="Exclude matching parameter names after applying all other filters",
+    )
 
     # custom filter; set if you want to control the filter manually
     parser.add_argument("--filter-inverse", action="store_true")

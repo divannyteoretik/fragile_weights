@@ -8,7 +8,8 @@ Shared, architecture-neutral parameter classification and filtering.
 
 A filter first selects from the universe of supported floating-point
 parameters. With `inverse=True` its result is complemented relative to that
-same universe, never relative to every object in `state_dict`.
+same universe, never relative to every object in `state_dict`. An
+`exclude_regex`, when provided, is applied last to the resulting selection.
 """
 
 from __future__ import annotations
@@ -296,11 +297,12 @@ class ParamFilter:
     block_only: bool = False
     include_bias: bool = True
     inverse: bool = False
+    exclude_regex: str | None = None
 
     def resolve(self, model: nn.Module) -> tuple[str, ...]:
         canonical = dict(model.named_parameters())
         canonical_by_id = {id(parameter): name for name, parameter in canonical.items()}
-        base, selected = set(), set()
+        base, selected, excluded = set(), set(), set()
         for module_name, module in model.named_modules():
             in_block = is_in_transformer_block(module_name)
             for leaf, parameter in module.named_parameters(recurse=False):
@@ -309,6 +311,8 @@ class ParamFilter:
 
                 if canonical_name is None or not parameter.is_floating_point():
                     continue
+                if self.exclude_regex and re.search(self.exclude_regex, full_name):
+                    excluded.add(canonical_name)
                 if not self.include_bias and _is_bias_leaf(leaf):
                     continue
 
@@ -324,6 +328,7 @@ class ParamFilter:
                 selected.add(canonical_name)
 
         result = (base - selected) if self.inverse else selected
+        result -= excluded
         return tuple(name for name in canonical if name in result)
 
     @classmethod
@@ -346,7 +351,9 @@ class ParamFilter:
             except KeyError as error:
                 raise ValueError(f"unknown parameter filter: {filter_name}") from error
             return replace(
-                param_filter, inverse=bool(values.get("filter_inverse", False))
+                param_filter,
+                inverse=bool(values.get("filter_inverse", False)),
+                exclude_regex=values.get("exclude_regex"),
             )
 
         roles_value = values.get("filter_roles", "")
@@ -360,6 +367,7 @@ class ParamFilter:
             param_regex=values.get("filter_regex"),
             roles=roles,
             inverse=bool(values.get("filter_inverse", False)),
+            exclude_regex=values.get("exclude_regex"),
         )
 
 
