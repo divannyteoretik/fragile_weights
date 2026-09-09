@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "accelerate>=1.7.0",
     "datasets>=3.6.0",
+    "diffusers>=0.40.0",
     "dotenv>=0.9.9",
     "evaluate>=0.4.4",
     "lm-eval>=0.4.9",
@@ -23,7 +24,6 @@ dependencies = [
     "torch>=2.7.0",
     "torchmetrics>=1.7.4",
     "torchvision>=0.28.0",
-
     # (relevant at least for gpt2)
     # If you have exploding grads on mac
     # or the script silently exist
@@ -32,9 +32,7 @@ dependencies = [
     # Alternatively, pass --dtype float32 as a fix for silent exist/hangs
     # and add --cpu as a fix for exploding grads
     # "transformers==5.6.0",
-
     "transformers>=5.16.0",
-
     "triton>=3.4.0; sys_platform =='linux'",
 ]
 
