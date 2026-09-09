@@ -37,6 +37,15 @@ class ImageClassificationDataloaderParams(DataloaderParams):
 
 
 @dataclass(frozen=True, kw_only=True)
+class TextToImageDataloaderParams(DataloaderParams):
+    """Dataset coordinates for image-caption diffusion batches."""
+
+    name: str | None = None
+    image_column: str = "image"
+    caption_column: str = "text"
+
+
+@dataclass(frozen=True, kw_only=True)
 class LLMDataloaderParams(DataloaderParams):
     name: str | None = None
     column: str = "text"

@@ -18,7 +18,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from transformers import set_seed
 
@@ -38,6 +38,7 @@ from fragile_weights.grad_based.results import (
 )
 from fragile_weights.grad_based.run_simple_fragile_weights import (
     FragileWeightsConfig,
+    IterationFn,
     run_fragile_weight_iterations,
 )
 
@@ -109,6 +110,8 @@ def replay_result(
     randomize: bool = False,
     x_factor: int = 1,
     seed: int = 0,
+    iteration_fn: IterationFn = replay_fragile_weights_iteration,
+    **iteration_kwargs: Any,
 ) -> FragileWeightsLaunchResult:
     """Replay a launch on a fresh adapter, optionally randomizing removals."""
     if x_factor < 1:
@@ -144,13 +147,14 @@ def replay_result(
     return run_fragile_weight_iterations(
         adapter,
         experiment_config,
-        replay_fragile_weights_iteration,
+        iteration_fn,
         launch_config=config,
         launch_result=source,
         mode=mode,
         randomize=randomize,
         x_factor=x_factor,
         seed=seed,
+        **iteration_kwargs,
     )
 
 
