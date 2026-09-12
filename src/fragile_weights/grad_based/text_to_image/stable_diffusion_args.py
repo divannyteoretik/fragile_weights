@@ -4,9 +4,7 @@ import argparse
 
 
 def add_stable_diffusion_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--dataset", default="reach-vb/pokemon-blip-captions"
-    )
+    parser.add_argument("--dataset", default="reach-vb/pokemon-blip-captions")
     parser.add_argument("--dataset-name", default=None)
     parser.add_argument("--dataset-split", default="train")
     parser.add_argument("--image-column", default="image")

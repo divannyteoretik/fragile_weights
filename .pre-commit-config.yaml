@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: ty
         name: ty
-        entry: ty check
+        entry: uv run --frozen ty check
         language: system
         files: ^src/fragile_weights/(grad_based|common|config)/
         types: [python]
@@ -15,7 +15,7 @@ repos:
 
       - id: ruff-check
         name: ruff check --fix
-        entry: ruff check --fix
+        entry: uv run --frozen ruff check --fix
         language: system
         files: ^src/fragile_weights/(grad_based|common|config)/
         types: [python]
@@ -27,7 +27,7 @@ repos:
 
       - id: ruff-format
         name: ruff format
-        entry: ruff format
+        entry: uv run --frozen ruff format
         language: system
         files: ^src/fragile_weights/(grad_based|common|config)/
         types: [python]
@@ -39,7 +39,7 @@ repos:
 
       - id: pytest
         name: pytest
-        entry: pytest
+        entry: uv run --frozen pytest
         language: system
         files: ^(src/fragile_weights/(grad_based|common|config)/|tests/)
         types: [python]

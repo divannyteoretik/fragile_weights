@@ -139,8 +139,7 @@ def main() -> None:
     adapter_type = load_config.get("mode", load_config.get("type"))
     if adapter_type != "stable-diffusion":
         parser.error(
-            "source result must use mode/type 'stable-diffusion', "
-            f"got {adapter_type!r}"
+            f"source result must use mode/type 'stable-diffusion', got {adapter_type!r}"
         )
     for key in ("device_map", "dtype"):
         value = getattr(args, key)
@@ -159,9 +158,7 @@ def main() -> None:
 
     # This visual demo only applies recorded removals and runs inference. It
     # intentionally avoids loading the calibration/evaluation dataset.
-    adapter = StableDiffusionModelAdapter.from_config(
-        load_config, load_dataset=False
-    )
+    adapter = StableDiffusionModelAdapter.from_config(load_config, load_dataset=False)
 
     generate_and_save(
         adapter,

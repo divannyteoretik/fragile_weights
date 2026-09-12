@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Self, TypedDict
+from typing import Any, Self, TypedDict, cast
 
 import torch
 import torch.nn as nn
-from diffusers import DDPMScheduler, StableDiffusionPipeline
+from diffusers import StableDiffusionPipeline
+from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
 from PIL import Image
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
 
@@ -62,9 +63,7 @@ class StableDiffusionAdapterConfig:
     ) -> StableDiffusionAdapterConfig:
         values = util.config_to_dict(config)
         result = cls(
-            dataset=str(
-                values.get("dataset", "reach-vb/pokemon-blip-captions")
-            ),
+            dataset=str(values.get("dataset", "reach-vb/pokemon-blip-captions")),
             dataset_name=values.get("dataset_name"),
             dataset_split=str(values.get("dataset_split", "train")),
             image_column=str(values.get("image_column", "image")),
@@ -73,9 +72,7 @@ class StableDiffusionAdapterConfig:
             streaming_cache_dir=Path(
                 values.get("streaming_cache_dir", ".dataset_cache")
             ),
-            streaming_cache_rounding=int(
-                values.get("streaming_cache_rounding", 1000)
-            ),
+            streaming_cache_rounding=int(values.get("streaming_cache_rounding", 1000)),
             prompt=str(values.get("prompt", "a photograph of an astronaut")),
             negative_prompt=values.get("negative_prompt"),
             height=int(values.get("height", 512)),
@@ -87,9 +84,7 @@ class StableDiffusionAdapterConfig:
             eval_samples=int(values["eval_samples"]),
             eval_bs=int(values["eval_bs"]),
             act_topk_k=values["act_topk_k"],
-            all_grads_on_collection=bool(
-                values.get("all_grads_on_collection", False)
-            ),
+            all_grads_on_collection=bool(values.get("all_grads_on_collection", False)),
             seed=int(values.get("seed", 0)),
             guidance_scale=float(values.get("guidance_scale", 7.5)),
             inference_steps=int(values.get("inference_steps", 20)),
@@ -181,9 +176,7 @@ def stable_diffusion_forward(
     return sample
 
 
-def stable_diffusion_loss(
-    pipeline: StableDiffusionPipeline, batch: StableDiffusionBatch
-) -> torch.Tensor:
+def stable_diffusion_loss(pipeline: Any, batch: StableDiffusionBatch) -> torch.Tensor:
     prediction = stable_diffusion_forward(pipeline.unet, batch)
     target = batch["target"].to(device=prediction.device, dtype=prediction.dtype)
     return nn.functional.mse_loss(prediction.float(), target.float())
@@ -204,11 +197,14 @@ def evaluate_denoising_loss(
                     device=prediction.device, dtype=prediction.dtype
                 )
                 batch_size = prediction.shape[0]
-                total_loss += float(
-                    nn.functional.mse_loss(
-                        prediction.float(), target.float(), reduction="mean"
+                total_loss += (
+                    float(
+                        nn.functional.mse_loss(
+                            prediction.float(), target.float(), reduction="mean"
+                        )
                     )
-                ) * batch_size
+                    * batch_size
+                )
                 total_samples += batch_size
     finally:
         unet.train(was_training)
@@ -220,7 +216,10 @@ def evaluate_denoising_loss(
 def _make_dataloader(
     samples: list[StableDiffusionBatch], batch_size: int
 ) -> DataLoader:
-    return DataLoader(samples, batch_size=batch_size)
+    # DataLoader supports indexable sequences at runtime, but its annotation
+    # requires the nominal Dataset type.
+    dataset = cast(Dataset[StableDiffusionBatch], samples)
+    return DataLoader(dataset, batch_size=batch_size)
 
 
 class StableDiffusionModelAdapter(BaseModelAdapter):
@@ -234,7 +233,9 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
         *,
         load_dataset: bool = True,
     ) -> None:
-        self.pipeline = pipeline
+        # Diffusers exposes the pipeline through a conditional dummy/real-class
+        # union whose dummy variant omits its dynamically registered components.
+        self.pipeline: Any = pipeline
         self.config = config
         self.image_transform = transforms.Compose(
             [
@@ -275,12 +276,10 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
                         batch_size=config.eval_bs,
                     )
                 )
-                self.eval_dataloader = _make_dataloader(
-                    eval_samples, config.eval_bs
-                )
+                self.eval_dataloader = _make_dataloader(eval_samples, config.eval_bs)
         super().__init__(
-            full_model=pipeline,
-            target_model=pipeline.unet,
+            full_model=self.pipeline,
+            target_model=self.pipeline.unet,
             param_filter=param_filter,
             grad_dataloader=grad_dataloader,
             grad_loss_fn=stable_diffusion_loss,
@@ -301,7 +300,7 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
         values = util.config_to_dict(config)
         adapter_config = StableDiffusionAdapterConfig.from_config(values)
         dtype = util.torch_dtype(values.get("dtype", "float32"))
-        pipeline = StableDiffusionPipeline.from_pretrained(
+        pipeline: Any = StableDiffusionPipeline.from_pretrained(
             str(values.get("model", "stable-diffusion-v1-5/stable-diffusion-v1-5")),
             dtype=dtype,
             safety_checker=None,
@@ -346,13 +345,14 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
     def _make_samples(
         self, params: TextToImageDataloaderParams
     ) -> list[StableDiffusionBatch]:
-        input_dataloader = make_text_to_image_dataloader(
-            params, self.image_transform
-        )
+        input_dataloader = make_text_to_image_dataloader(params, self.image_transform)
         generator = torch.Generator(device="cpu").manual_seed(
             self.config.seed + (params.offset or 0)
         )
-        scheduler = DDPMScheduler.from_config(self.pipeline.scheduler.config)
+        scheduler = cast(
+            DDPMScheduler,
+            DDPMScheduler.from_config(self.pipeline.scheduler.config),
+        )
         vae_device, vae_dtype = _unet_device_and_dtype(self.pipeline.vae)
         scaling_factor = float(self.pipeline.vae.config.scaling_factor)
         samples: list[StableDiffusionBatch] = []
@@ -362,22 +362,29 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
                 # Posterior mode avoids consuming global RNG state and keeps the
                 # calibration examples identical across replayed model states.
                 clean_latents = (
-                    self.pipeline.vae.encode(images).latent_dist.mode()
-                    * scaling_factor
-                ).cpu().float()
+                    (
+                        self.pipeline.vae.encode(images).latent_dist.mode()
+                        * scaling_factor
+                    )
+                    .cpu()
+                    .float()
+                )
             hidden_states = self._encode_prompts(input_batch["captions"])
             noise = torch.randn(
                 clean_latents.shape, generator=generator, dtype=clean_latents.dtype
             )
-            timesteps = torch.randint(
-                0,
-                scheduler.config.num_train_timesteps,
-                (clean_latents.shape[0],),
-                generator=generator,
-                dtype=torch.long,
+            timesteps = cast(
+                torch.IntTensor,
+                torch.randint(
+                    0,
+                    scheduler.config["num_train_timesteps"],
+                    (clean_latents.shape[0],),
+                    generator=generator,
+                    dtype=torch.long,
+                ),
             )
             noisy_latents = scheduler.add_noise(clean_latents, noise, timesteps)
-            prediction_type = scheduler.config.prediction_type
+            prediction_type = scheduler.config["prediction_type"]
             if prediction_type == "epsilon":
                 target = noise
             elif prediction_type == "v_prediction":
