@@ -107,13 +107,14 @@ def replay_result(
     adapter: ModelAdapter,
     source: FragileWeightsLaunchResult,
     *,
+    result_path: Path | None = None,
     randomize: bool = False,
     x_factor: int = 1,
     seed: int = 0,
     iteration_fn: IterationFn = replay_fragile_weights_iteration,
     **iteration_kwargs: Any,
 ) -> FragileWeightsLaunchResult:
-    """Replay a launch on a fresh adapter, optionally randomizing removals."""
+    """Replay a launch, incrementally saving it when a result path is given."""
     if x_factor < 1:
         raise ValueError("x_factor must be at least 1")
     if not randomize and x_factor != 1:
@@ -149,6 +150,7 @@ def replay_result(
         experiment_config,
         iteration_fn,
         launch_config=config,
+        result_path=result_path,
         launch_result=source,
         mode=mode,
         randomize=randomize,
@@ -203,6 +205,7 @@ def main() -> None:
     result = replay_result(
         adapter,
         source.model_copy(update={"config": load_config}),
+        result_path=output_path,
         randomize=args.randomize,
         x_factor=args.randomize_x_factor,
         seed=args.seed,

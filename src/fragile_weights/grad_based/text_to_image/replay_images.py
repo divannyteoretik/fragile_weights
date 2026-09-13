@@ -171,6 +171,7 @@ def main() -> None:
     result = replay_result(
         adapter,
         source.model_copy(update={"config": load_config}),
+        result_path=result_path,
         randomize=args.randomize,
         x_factor=args.randomize_x_factor,
         seed=args.seed,

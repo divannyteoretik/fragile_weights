@@ -21,7 +21,13 @@ from fragile_weights.common import util
 from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
 from fragile_weights.grad_based.base.grad_helpers import MaskArtifact
-from fragile_weights.grad_based.base.model_adapter import ModelAdapter
+from fragile_weights.grad_based.experiments.experiments_common import (
+    COMMON_ADAPTER_CONFIG,
+    GRAD_SCORE_FNS,
+    IMAGE_ADAPTER_CONFIG,
+    LLM_ADAPTER_CONFIG,
+    N_RANDOM_LAUNCHES,
+)
 from fragile_weights.grad_based.image_classification.mnist_experiments import (
     train_from_grid,
 )
@@ -33,18 +39,15 @@ from fragile_weights.grad_based.run_simple_fragile_weights import (
     run_simple_fragile_weights,
 )
 
-N_RANDOM_LAUNCHES = 5
-
 LLM_MODELS = [
     "gpt2",
-    # "google/gemma3-1b-it",
+    "google/gemma3-1b-it",
     # "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
-GRAD_SCORE_FNS = ["neg_grad_x_w", "abs_grad_x_w"]
 DENSE_FRACTIONS = [0.001, 0.01]
 MNIST_DENSE_FRACTIONS = [*DENSE_FRACTIONS, 0.05]
 SCHEDULES = {"single": {"iterations": 1}}
@@ -60,36 +63,6 @@ MNIST_TRAIN_GRID = {
     "seed": list(range(5)),
 }
 MNIST_CHECKPOINT_ACCURACIES = (0.70, 0.80)
-
-COMMON_ADAPTER_CONFIG: dict[str, Any] = {
-    "filter": "all",
-    "device_map": "auto",
-    "streaming": False,
-    "calib_samples": 8,
-    "calib_bs": 1,
-    "act_samples": 10,
-    "act_bs": 1,
-    "act_topk_k": 10,
-    "eval_samples": 0,
-    "eval_bs": 1,
-    "all_grads_on_collection": False,
-}
-
-IMAGE_ADAPTER_CONFIG: dict[str, Any] = {
-    "streaming": True,
-    "dataset": "ILSVRC/imagenet-1k",
-    "dataset_split": "validation",
-    "image_column": "image",
-    "label_column": "label",
-}
-
-LLM_ADAPTER_CONFIG: dict[str, Any] = {
-    "use_cache": False,
-    "calib_max_length": 256,
-    "act_max_length": 256,
-    "eval_max_length": 256,
-    "accuracy_tasks": (),
-}
 
 
 def get_mnist_configs() -> dict[str, dict[str, Any]]:
@@ -120,51 +93,46 @@ def get_mnist_configs() -> dict[str, dict[str, Any]]:
     return configs
 
 
-def get_llm_configs() -> dict[str, dict[str, Any]]:
-    return {
-        f"llm__{model_path}": {
-            **COMMON_ADAPTER_CONFIG,
-            **LLM_ADAPTER_CONFIG,
-            "type": "llm",
-            "model": model_path,
-        }
-        for model_path in LLM_MODELS
+LLM_CONFIGS = {
+    f"llm__{model_path}": {
+        **COMMON_ADAPTER_CONFIG,
+        **LLM_ADAPTER_CONFIG,
+        "type": "llm",
+        "model": model_path,
     }
+    for model_path in LLM_MODELS
+}
 
 
-def get_vit_configs() -> dict[str, dict[str, Any]]:
-    return {
-        f"vit__{model_path}": {
-            **COMMON_ADAPTER_CONFIG,
-            **IMAGE_ADAPTER_CONFIG,
-            "type": "vit",
-            "model": model_path,
-        }
-        for model_path in VIT_MODELS
+VIT_CONFIGS = {
+    f"vit__{model_path}": {
+        **COMMON_ADAPTER_CONFIG,
+        **IMAGE_ADAPTER_CONFIG,
+        "type": "vit",
+        "model": model_path,
     }
+    for model_path in VIT_MODELS
+}
 
 
-def get_resnet_configs() -> dict[str, dict[str, Any]]:
-    return {
-        f"resnet__{model_path}": {
-            **COMMON_ADAPTER_CONFIG,
-            **IMAGE_ADAPTER_CONFIG,
-            "type": "resnet",
-            "model": model_path,
-        }
-        for model_path in RESNET_MODELS
+RESNET_CONFIGS = {
+    f"resnet__{model_path}": {
+        **COMMON_ADAPTER_CONFIG,
+        **IMAGE_ADAPTER_CONFIG,
+        "type": "resnet",
+        "model": model_path,
     }
+    for model_path in RESNET_MODELS
+}
 
 
 def get_adapter_configs(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
     """Build the named values used by the adapter-config grid dimension."""
-    configs: dict[str, dict[str, Any]] = {}
-    for get_configs in (
-        get_llm_configs,
-        get_vit_configs,
-        get_resnet_configs,
-    ):
-        configs.update(get_configs())
+    configs: dict[str, dict[str, Any]] = {
+        **LLM_CONFIGS,
+        **VIT_CONFIGS,
+        **RESNET_CONFIGS,
+    }
 
     if args.add_mnist:
         configs.update(get_mnist_configs())
@@ -183,16 +151,6 @@ def make_params_grid(
         "schedule": SCHEDULES,
         "dense_fraction_per_iter": MNIST_DENSE_FRACTIONS,
     }
-
-
-def make_adapter(config: Mapping[str, Any]) -> ModelAdapter:
-    adapter_type = str(config["type"])
-    log.info(f"making adapter for {adapter_type} with {config}")
-    try:
-        adapter_class = MODEL_ADAPTER_DICT[adapter_type]
-    except KeyError as error:
-        raise ValueError(f"unknown model adapter type: {adapter_type!r}") from error
-    return adapter_class.from_config(config)
 
 
 def dense_experiment(
@@ -225,7 +183,8 @@ def dense_experiment(
     else:
         if result_path.exists():
             log.info("restarting incomplete dense-mask experiment: %s", result_path)
-        adapter = make_adapter(adapter_config)
+        adapter_type = adapter_config["type"]
+        adapter = MODEL_ADAPTER_DICT[adapter_type].from_config(adapter_config)
         run_simple_fragile_weights(
             adapter,
             experiment_config,
@@ -257,7 +216,9 @@ def dense_experiment(
         log.info("applying %s mask", suffix)
         if random_seed is not None:
             torch.manual_seed(random_seed)
-        control_adapter = make_adapter(adapter_config)
+
+        adapter_type = adapter_config["type"]
+        control_adapter = MODEL_ADAPTER_DICT[adapter_type].from_config(adapter_config)
         if random_seed is None:
             param_stats = mask_artifact.apply(
                 control_adapter.target_model, inverse=inverse

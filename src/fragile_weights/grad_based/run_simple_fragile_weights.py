@@ -206,7 +206,7 @@ def run_fragile_weight_iterations(
     iteration_fn: IterationFn,
     *,
     launch_config: Mapping[str, Any],
-    result_path: Path | None = None,
+    result_path: Path | None = None,  # None is used only in tests
     **iteration_kwargs: Any,
 ) -> FragileWeightsLaunchResult:
     """Run baseline and per-iteration evaluation around a removal callback."""
@@ -221,6 +221,9 @@ def run_fragile_weight_iterations(
             torch.backends.cuda.enable_mem_efficient_sdp(False)
             torch.backends.cuda.enable_math_sdp(True)
 
+    util.log.info("=" * 100)
+    util.log.info("results path: %s", result_path)
+    util.log.info("=" * 100)
     if result_path is not None:
         result_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -410,9 +413,6 @@ def main() -> None:
         return
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    log.info("=" * 100)
-    log.info("results path: %s", res_path)
-    log.info("=" * 100)
 
     log.info("creating model")
     adapter = MODEL_ADAPTER_DICT[args.mode].from_config(args)
