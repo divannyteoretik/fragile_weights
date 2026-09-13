@@ -122,6 +122,7 @@ def replay_result(
 
     mode = source.validate_for_replay()
     config = dict(source.config)
+    config["seed"] = seed
     config["replay"] = {
         "randomize": randomize,
         "x_factor": x_factor,

@@ -43,7 +43,7 @@ MASSIVE_WEIGHTS_MODELS_INTERESTING = [
 
 MODELS_ARR = MASSIVE_WEIGHTS_MODELS_BROKEN + MASSIVE_WEIGHTS_MODELS_INTERESTING
 MODELS_ARR += [
-    "gpt2",
+    "gpt2",  # mostly for ppl
     "openai/gpt-oss-20b",
     "meta-models/Muse-Glimmer-30B",
     "Qwen/Qwen3.8-27B",
@@ -73,6 +73,7 @@ def sparse_experiment(experiment_info: dict[str, Any]) -> None:
         **COMMON_ADAPTER_CONFIG,
         **LLM_ADAPTER_CONFIG,
         "model": model_path,
+        "type": "llm",
         "filter": filter,
     }
     experiment_config = FragileWeightsConfig(

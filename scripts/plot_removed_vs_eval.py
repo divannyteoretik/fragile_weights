@@ -89,9 +89,13 @@ def load_rows(paths: list[Path], llm_metric: str, task: str | None) -> pd.DataFr
     if not values:
         raise ValueError("the launch files contain no usable evaluation results")
 
-    iterations["launch"] = iterations.apply(
-        lambda row: f"{Path(row['model']).name}, {row['score']}", axis=1
-    )
+    def launch_label(row: pd.Series) -> str:
+        label = f"{Path(row['model']).name}, {row['score']}"
+        if row["replay_randomize"]:
+            label += f", random x{row['replay_x_factor']}"
+        return label
+
+    iterations["launch"] = iterations.apply(launch_label, axis=1)
     iterations["value"] = values
     return iterations.rename(columns={"cumulative_removed": "removed_weights"})
 
@@ -110,6 +114,11 @@ def parse_args() -> argparse.Namespace:
         help="specific LLM accuracy task; omit to average across tasks",
     )
     parser.add_argument(
+        "--group-by-seed",
+        action="store_true",
+        help="plot the mean across seeds with a min/max band",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("results/grad_based/plots/removed_weights_vs_eval.png"),
@@ -125,17 +134,56 @@ def main() -> None:
     data = load_rows(args.launch_files, args.llm_metric, args.task)
     sns.set_theme(style="whitegrid")
     figure, axis = plt.subplots(figsize=(10, 6))
-    sns.lineplot(
-        data=data,
-        x="removed_weights",
-        y="value",
-        hue="launch",
-        style="launch",
-        markers=True,
-        dashes=False,
-        sort=False,
-        ax=axis,
-    )
+    if args.group_by_seed:
+        if data["seed"].isna().any():
+            missing = sorted(
+                str(path)
+                for path in data.loc[data["seed"].isna(), "path"].unique()
+            )
+            raise ValueError(f"launch files have no seed: {missing}")
+        # Collapse accidental duplicate observations within each seed first, so
+        # every seed contributes equally to the cross-seed summary.
+        per_seed = (
+            data.groupby(
+                ["launch", "seed", "removed_weights"],
+                as_index=False,
+                dropna=False,
+            )["value"]
+            .mean()
+        )
+        summary = (
+            per_seed.groupby(["launch", "removed_weights"], as_index=False)[
+                "value"
+            ]
+            .agg(mean="mean", minimum="min", maximum="max")
+        )
+        for launch, launch_data in summary.groupby("launch", sort=False):
+            launch_data = launch_data.sort_values("removed_weights")
+            (line,) = axis.plot(
+                launch_data["removed_weights"],
+                launch_data["mean"],
+                marker="o",
+                label=launch,
+            )
+            axis.fill_between(
+                launch_data["removed_weights"],
+                launch_data["minimum"],
+                launch_data["maximum"],
+                color=line.get_color(),
+                alpha=0.2,
+            )
+    else:
+        sns.lineplot(
+            data=data,
+            x="removed_weights",
+            y="value",
+            hue="launch",
+            style="launch",
+            markers=True,
+            dashes=False,
+            sort=False,
+            ax=axis,
+        )
     metric_label = (
         "Perplexity"
         if args.llm_metric == "perplexity"

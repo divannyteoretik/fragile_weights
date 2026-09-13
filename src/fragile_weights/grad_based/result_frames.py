@@ -29,6 +29,12 @@ def load_result_frames(
     for path in paths:
         result = FragileWeightsLaunchResult.load(path)
         config = result.config
+        replay_config = config.get("replay")
+        seed = (
+            replay_config.get("seed", config.get("seed"))
+            if isinstance(replay_config, dict)
+            else config.get("seed")
+        )
         common = {
             "path": path,
             "launch": path.stem,
@@ -36,7 +42,17 @@ def load_result_frames(
             "model_type": str(config.get("mode", "")),
             "score": str(config.get("score", "")),
             "variant": str(config.get("mask_variant", "usual")),
-            "seed": config.get("seed"),
+            "seed": seed,
+            "replay_randomize": (
+                bool(replay_config.get("randomize", False))
+                if isinstance(replay_config, dict)
+                else False
+            ),
+            "replay_x_factor": (
+                replay_config.get("x_factor")
+                if isinstance(replay_config, dict)
+                else None
+            ),
             "dense_fraction": config.get("dense_fraction_per_iter"),
         }
         selected = set(result.selected_parameter_names)
