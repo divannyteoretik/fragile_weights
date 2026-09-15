@@ -5,43 +5,36 @@ repos:
         name: ty
         entry: uv run --frozen ty check
         language: system
-        files: ^src/fragile_weights/(grad_based|common|config)/
+        files: ^src/
         types: [python]
         pass_filenames: false
         args:
-          - src/fragile_weights/grad_based
-          - src/fragile_weights/common
-          - src/fragile_weights/config
-
+          - src
       - id: ruff-check
         name: ruff check --fix
         entry: uv run --frozen ruff check --fix
         language: system
-        files: ^src/fragile_weights/(grad_based|common|config)/
+        files: ^(src/|tests/)
         types: [python]
         pass_filenames: false
         args:
-          - src/fragile_weights/grad_based
-          - src/fragile_weights/common
-          - src/fragile_weights/config
-
+          - src
+          - tests
       - id: ruff-format
         name: ruff format
         entry: uv run --frozen ruff format
         language: system
-        files: ^src/fragile_weights/(grad_based|common|config)/
+        files: ^(src/|tests/)
         types: [python]
         pass_filenames: false
         args:
-          - src/fragile_weights/grad_based
-          - src/fragile_weights/common
-          - src/fragile_weights/config
-
+          - src
+          - tests
       - id: pytest
         name: pytest
         entry: uv run --frozen pytest
         language: system
-        files: ^(src/fragile_weights/(grad_based|common|config)/|tests/)
+        files: ^(src/|tests/)
         types: [python]
         pass_filenames: false
         args:
