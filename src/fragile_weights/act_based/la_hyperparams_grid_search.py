@@ -4,7 +4,6 @@ import torch
 
 from fragile_weights.act_based.core import LALayerType
 from fragile_weights.act_based.input_tokens_type import InputTokensType
-from fragile_weights.act_based.la_dynamics import compute_and_save_la_dynamics
 from fragile_weights.act_based.la_selection_algorithms import (
     get_topk_activations,
     get_topk_activations_first_large_layer,
@@ -18,7 +17,6 @@ from fragile_weights.act_based.w_selection_algorithms import (
     get_topk_maxinput_weights_global,
     get_zeroing_weights,
 )
-from fragile_weights.common import util
 from fragile_weights.common.util import log
 
 LAYER_TYPE_NORMS_ONLY = (
@@ -195,8 +193,6 @@ def get_maxtokenonly_arr(config: dict | None = None):
     return maxtoken_only_arr
 
 
-# try to remove minimal amount of weight so they become zeroed,
-# based on topk large activations
 def get_gridsearch_dict(config: dict | None = None):
     if config is None:
         config = {}
@@ -259,9 +255,3 @@ def get_gridsearch_dict(config: dict | None = None):
     }
     log.info(f"grid_search_dict: {grid_search_dict}")
     return grid_search_dict
-
-
-if __name__ == "__main__":
-    grid_search_dict = get_gridsearch_dict()
-    util.grid_search_named(grid_search_dict, util.nothing)
-    util.grid_search_named(grid_search_dict, compute_and_save_la_dynamics)

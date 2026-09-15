@@ -1,8 +1,11 @@
-import dotenv
 from pathlib import Path
 from typing import Final
 
-dotenv.load_dotenv()
+import dotenv
 
-ASSETS_DIR: Final = Path("assets")
-RESULTS_DIR: Final = Path("results")
+PROJECT_DIR: Final = Path(__file__).resolve().parents[2]
+
+dotenv.load_dotenv(PROJECT_DIR / ".env")
+
+ASSETS_DIR: Final = PROJECT_DIR / "assets"
+RESULTS_DIR: Final = PROJECT_DIR / "results"

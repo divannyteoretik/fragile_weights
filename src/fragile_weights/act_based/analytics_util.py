@@ -8,9 +8,15 @@ def get_correlation(arr1, arr2):
     return pearsonr(arr1, arr2)[0]
 
 
+def _as_array(value):
+    """Normalize legacy lists and current packed-array records to NumPy."""
+    if isinstance(value, dict) and {"shape", "dtype", "data"} <= value.keys():
+        return util.unpack_array(value)
+    return np.asarray(value)
+
+
 def get_maxabs_with_sign(arr):
-    if not isinstance(arr, np.ndarray):
-        arr = np.array(arr)
+    arr = _as_array(arr)
     argmax_idx = util.argmax_multidim(arr)
     return arr[argmax_idx]
 
@@ -21,7 +27,7 @@ def get_max_per_block_all_manual(activation_layers):
     def get_layers_max(block_layers):
         cur_max = 0
         for layer_type_or_name, layer_data in block_layers.items():
-            layer_data = np.array(layer_data)
+            layer_data = _as_array(layer_data)
             l_argmax = get_maxabs_with_sign(layer_data)
             if np.abs(l_argmax) > np.abs(cur_max):
                 cur_max = l_argmax
@@ -47,7 +53,7 @@ def per_block_mapreduce(
     block_results_arr = np.zeros((n_blocks,))
 
     def apply_map_fn(arr):
-        return map_fn(np.array(arr).flatten())
+        return map_fn(_as_array(arr).flatten())
 
     for block_idx, block in enumerate(activation_layers):
         block_layers = block["layers"]

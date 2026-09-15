@@ -4,15 +4,15 @@ from dataclasses import dataclass
 
 import torch
 
-from fragile_weights.act_based.core import SingleLargeActivationInfo, LALayerType
+from fragile_weights.act_based.core import LALayerType, SingleLargeActivationInfo
 from fragile_weights.act_based.layer_selection import LayerSelection
 from fragile_weights.act_based.model_wrapper import ModelWrapper
+from fragile_weights.common import util
+from fragile_weights.common.util import log
 from fragile_weights.config.global_config import (
     LOG_MAX_ACTIVATION_INFO,
     SaveActivationMode,
 )
-from fragile_weights.common import util
-from fragile_weights.common.util import log
 
 
 def create_offsets(activation_shape, n_sublayers, dim=-1):
@@ -31,7 +31,7 @@ def create_offsets(activation_shape, n_sublayers, dim=-1):
 @dataclass
 class LayerIdx:
     block_idx: int
-    layer_type: LALayerType
+    layer_type: LALayerType | str
     expert_block_idx: int | None = None
 
 
@@ -47,7 +47,7 @@ class ModelTensor:
     # tensor (so we can find and modify element by index without using
     # this class)
     data: torch.Tensor
-    idx_offset: int
+    idx_offset: tuple[int, ...]
 
 
 @dataclass
@@ -57,7 +57,8 @@ class LALayerData:
 
     layer_idx: LayerIdx
 
-    # "weight"/"bias"/"activation" -> ModelTensor
+    # "weights"/"biases"/"activations"/"inputs" -> ModelTensor.
+    # The "biases" entry is omitted for bias-free layers.
     tensors: dict[str, ModelTensor]
 
     is_w_transposed: bool = False
@@ -82,7 +83,7 @@ class LALayerData:
 
 @dataclass
 class ModelBlockLAData:
-    layers: dict[LALayerType, list[LALayerData]]
+    layers: dict[LALayerType | str, LALayerData]
     # for now, only one sub-block is supported (expert layers)
     expert_blocks: list[ModelBlockLAData] | None = None
 
@@ -104,6 +105,10 @@ class ModelActivationData:
         if experts_info:
             expert_prefix = experts_info["prefix"]
             n_experts = experts_info["n_experts"]
+            if not isinstance(expert_prefix, str) or not isinstance(n_experts, int):
+                raise TypeError(
+                    "Expert metadata requires a string prefix and integer count"
+                )
 
         for block_idx, la_hook_info in enumerate(la_hook_info_arr):
             expert_blocks = None
@@ -148,7 +153,7 @@ class ModelActivationData:
                 inputs_val_arr = [
                     la_hook_info["inputs"][name] for _ in range(n_sublayers)
                 ]
-                inputs_offset_arr = [0 for _ in range(n_sublayers)]
+                inputs_offset_arr = [(0,) * inputs.ndim for inputs in inputs_val_arr]
 
                 if la_hook_info["biases"][name] is not None:
                     full_biases = la_hook_info["biases"][name]
@@ -156,7 +161,7 @@ class ModelActivationData:
                     bias_offset_arr = create_offsets(full_biases.shape, n_sublayers, -1)
                 else:
                     bias_val_arr = [None] * n_sublayers
-                    bias_offset_arr = [None] * n_sublayers
+                    bias_offset_arr = [(0,)] * n_sublayers
 
                 token_dim = model_wrapper.get_tokendim(len(activation_val_arr[0].shape))
 
@@ -167,8 +172,11 @@ class ModelActivationData:
                     activation_argmax_tokenidx = None
                     if LOG_MAX_ACTIVATION_INFO:
                         activations_argmax = util.argmax_multidim(activations_val)
-                        activations_maxabs = abs(activations_val[activations_argmax])
-                        activation_argmax_tokenidx = activations_argmax[token_dim]
+                        activations_maxabs = float(
+                            abs(activations_val[activations_argmax])
+                        )
+                        if token_dim is not None:
+                            activation_argmax_tokenidx = activations_argmax[token_dim]
 
                     weights_val = w_val_arr[i]
                     bias_val = bias_val_arr[i]
@@ -189,9 +197,6 @@ class ModelActivationData:
                             "weights": ModelTensor(
                                 data=weights_val, idx_offset=weights_offset
                             ),
-                            "biases": ModelTensor(
-                                data=bias_val, idx_offset=bias_offset
-                            ),
                             "inputs": ModelTensor(
                                 data=inputs_val, idx_offset=inputs_offset
                             ),
@@ -202,6 +207,10 @@ class ModelActivationData:
                         activation_maxabs=activations_maxabs,
                         layer_idx=layer_idx,
                     )
+                    if bias_val is not None:
+                        layer_data.tensors["biases"] = ModelTensor(
+                            data=bias_val, idx_offset=bias_offset
+                        )
                     if experts_info and name.startswith(expert_prefix):
                         # log.info(f"name: {name}, expert_prefix: {expert_prefix}")
                         expert_suffix = name[len(expert_prefix) + 1 :]
@@ -237,8 +246,18 @@ class ModelActivationData:
 
         for la in activation_arr:
             token_dim = la.token_dim
-            idx_no_token = tuple(la.idx[:token_dim] + la.idx[token_dim + 1 :])
-            activation_descr = (la.layer_type, la.block_idx, idx_no_token)
+            if token_dim is None:
+                idx_no_token = tuple(la.idx)
+            else:
+                token_dim %= len(la.idx)
+                idx_no_token = tuple(la.idx[:token_dim] + la.idx[token_dim + 1 :])
+            activation_descr = (
+                la.layer_name,
+                la.layer_type,
+                la.block_idx,
+                la.expert_block_idx,
+                idx_no_token,
+            )
             log.debug(f"activation_descr: {activation_descr}, full idx: {la.idx}")
             if activation_descr in added_idxs:
                 log.debug(
@@ -306,7 +325,7 @@ class ModelActivationData:
         for block_idx, block in enumerate(self.blocks):
             for layer_type, layer_data in block.layers.items():
                 assert layer_data.activation_maxabs is not None
-                cur_max_abs = float(layer_data.activation_maxabs.detach().cpu())
+                cur_max_abs = layer_data.activation_maxabs
 
                 log.debug(f"{block_idx}_{layer_type} {layer_data.activation_maxabs=}")
 
@@ -334,7 +353,7 @@ class ModelActivationData:
                 blocks_str += f"{layer_data.is_w_transposed}\n"
                 blocks_str += f"inp:   {layer_data.tensors['inputs'].data.shape}, "
                 blocks_str += f"{layer_data.tensors['inputs'].idx_offset}\n"
-                if layer_data.tensors["biases"].data is not None:
+                if "biases" in layer_data.tensors:
                     blocks_str += f"biases: {layer_data.tensors['biases'].data.shape}, "
                     blocks_str += f"{layer_data.tensors['biases'].idx_offset}\n"
                 blocks_str += "\n"
@@ -343,7 +362,11 @@ class ModelActivationData:
     def __repr__(self):
         return self.__str__()
 
-    def get_la_from_layer(self, layer_data: LALayerData, la_idxs: list[int]):
+    def get_la_from_layer(
+        self,
+        layer_data: LALayerData,
+        la_idxs: torch.Tensor | list[tuple[int, ...]] | list[list[int]],
+    ):
         large_activations = []
 
         layer_type = layer_data.layer_idx.layer_type
@@ -354,7 +377,8 @@ class ModelActivationData:
         activations = layer_data.tensors["activations"].data
         inputs = layer_data.tensors["inputs"].data
         weights = layer_data.tensors["weights"].data
-        biases = layer_data.tensors["biases"].data
+        bias_tensor = layer_data.tensors.get("biases")
+        biases = bias_tensor.data if bias_tensor is not None else None
         layer_name = layer_data.layer_name
 
         log.info(
@@ -416,7 +440,7 @@ class ModelActivationData:
                 weights=la_weights,
                 bias=la_bias,
                 inputs=la_inputs,
-                value=la_value,
+                value=float(la_value),
                 weights_transposed=weights_transposed,
                 offset=activation_offset[-1],
                 is_one_dimensional_weight=is_one_dimensional_weight,
@@ -512,6 +536,8 @@ class ModelActivationData:
         block = self.blocks[layer_idx.block_idx]
         expert_idx = layer_idx.expert_block_idx
         if expert_idx is not None:
+            if block.expert_blocks is None:
+                raise ValueError(f"Block {layer_idx.block_idx} has no expert layers")
             return block.expert_blocks[expert_idx].layers[layer_idx.layer_type]
         else:
             return block.layers[layer_idx.layer_type]

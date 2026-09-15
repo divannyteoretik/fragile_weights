@@ -1,7 +1,11 @@
 import copy
+from typing import Any
 
 import torch
-from fragile_weights.common import util
+
+from fragile_weights import RESULTS_DIR
+from fragile_weights.act_based import EXPERIMENT_FAMILY
+from fragile_weights.act_based.core import LALayerType
 from fragile_weights.act_based.la_dynamics import compute_and_save_la_dynamics
 from fragile_weights.act_based.la_hyperparams_grid_search import (
     LAYER_TYPE_NORMS_ONLY,
@@ -13,8 +17,6 @@ from fragile_weights.act_based.la_selection_algorithms import (
     get_topk_activations_first_large_layer,
     get_topk_activations_first_layer,
 )
-from fragile_weights.act_based.core import LALayerType
-from fragile_weights.common.util import log
 from fragile_weights.act_based.w_selection_algorithms import (
     get_massive_weights,
     get_topk_influential_weights,
@@ -23,6 +25,8 @@ from fragile_weights.act_based.w_selection_algorithms import (
     get_topk_maxinput_weights_global,
     get_zeroing_weights,
 )
+from fragile_weights.common import util
+from fragile_weights.common.util import log
 
 DEBUG_MODE = True
 
@@ -80,7 +84,7 @@ if __name__ == "__main__":
             "mlpdownonly": LALayerType.MLP_DOWN,
         }
 
-    linear_layer_config_topkw = {
+    linear_layer_config_topkw: dict[str, Any] = {
         # we always select 100 large activations
         # and then choose 10 or 100 weights from based on those activations
         # We might have different results with different number of
@@ -160,7 +164,7 @@ if __name__ == "__main__":
         "input_tokens_type": input_tokens_type_dict,
     }
 
-    res_dir = "exp_02_grid_search"
+    res_dir = RESULTS_DIR / EXPERIMENT_FAMILY / "exp_02_grid_search"
 
     def exp_fn(params):
         return compute_and_save_la_dynamics(params, results_dir=res_dir)

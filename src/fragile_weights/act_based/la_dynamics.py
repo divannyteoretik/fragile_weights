@@ -133,7 +133,7 @@ def get_activations_info(
     la_arr = []
     if get_activations_fn:
         la_arr = model_activation_data.get_large_activations(get_activations_fn)
-        la_arr = sorted(la_arr, key=lambda x: torch.abs(x.value), reverse=True)
+        la_arr = sorted(la_arr, key=lambda x: abs(x.value), reverse=True)
 
     # if process_layer_activations_fn:
     #     la_arr = process_layer_activations_fn(la_arr)
@@ -249,7 +249,7 @@ def compute_la_dynamics(
 
         transform_weights_fn(new_weights_to_remove)
 
-        eval_results = None
+        eval_results = {}
         if eval_fn is not None:
             eval_results = eval_fn(model_wrapper._model_original)
 
@@ -285,7 +285,7 @@ def compute_la_dynamics(
 
 def compute_and_save_la_dynamics(
     experiment_info: dict,
-    results_dir: str = "results",
+    results_dir: str | os.PathLike[str] = "results",
     skip_repeated_experiments: bool = True,
 ):
     if not os.path.exists(results_dir):
@@ -311,9 +311,9 @@ def compute_and_save_la_dynamics(
     log.info(f"n_iterations: {n_iterations}")
     result_fname = f"{results_dir}/{fname_base}.msgpack.lz4"
 
-    if os.path.exists(result_fname):
-        log.info(f"Skipping experiment because {result_fname} already exists")
-        return
+    if os.path.exists(result_fname) and skip_repeated_experiments:
+        log.info(f"reusing experiment: {result_fname} already exists")
+        return result_fname
 
     process_maxtoken_only = experiment_params["get_activations_fn_params"].get(
         "maxtoken_only", False
@@ -323,9 +323,6 @@ def compute_and_save_la_dynamics(
 
     eval_batch_size = experiment_params.get("eval_batch_size", 1)
 
-    # TODO? handle bos_or_0 == bos_or_eos_or_0, and skip repeated experiments in such
-    # cases.
-    # For now, we just don't include BOS_OR_EOS_OR_0 in the grid search
     if single_token and not process_maxtoken_only and skip_repeated_experiments:
         # if we perform full grid search, we will have the same experiment
         # with process_maxtoken_only=True and process_maxtoken_only=False
@@ -412,3 +409,4 @@ def compute_and_save_la_dynamics(
 
     log.info(f"Saving results to {result_fname}")
     util.save_lz4_msgpack_obj(experiment_res, result_fname)
+    return result_fname

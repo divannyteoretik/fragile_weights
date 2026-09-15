@@ -5,7 +5,8 @@ import pandas as pd
 import torch
 import tqdm
 
-from fragile_weights.act_based import analytics_util
+from fragile_weights import RESULTS_DIR
+from fragile_weights.act_based import EXPERIMENT_FAMILY, analytics_util
 from fragile_weights.act_based.input_tokens_type import InputTokensType
 from fragile_weights.act_based.la_dynamics import compute_and_save_la_dynamics
 from fragile_weights.act_based.la_hyperparams_grid_search import (
@@ -27,7 +28,7 @@ def compare_n_samples(df, n_samples_first, n_samples_second):
         "block_selection",
         "la_layer_type",
         "n_samples",
-        "algorithm_params",
+        "get_weights_fn",
         "iteration",
     ]
     n_samples_first = str(n_samples_first)
@@ -103,7 +104,7 @@ if __name__ == "__main__":
         "block_selection": la_blocks_selection_arr,
     }
 
-    res_dir = "exp_01_choose_sample_size"
+    res_dir = RESULTS_DIR / EXPERIMENT_FAMILY / "exp_01_choose_sample_size"
 
     def exp_fn(params):
         return compute_and_save_la_dynamics(params, results_dir=res_dir)
@@ -114,11 +115,11 @@ if __name__ == "__main__":
 
     experiment_stats_arr = []
     for fname in tqdm.tqdm(glob.glob(f"{res_dir}/*lz4")):
-        experiment_data = util.load_experiment_data(fname)
+        experiment_data = util.load_lz4_msgpack_obj(fname)
         experiment_stats = analytics_util.get_experiment_stats(experiment_data)
         experiment_stats_arr.extend(experiment_stats)
 
-    df = pd.DataFrame.from_dict(experiment_stats_arr, orient="columns")
+    df = pd.DataFrame(experiment_stats_arr)
     df = df.convert_dtypes()
 
     n_samples_pairs = [(i, 1000) for i in (10, 25, 50, 100)]

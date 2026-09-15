@@ -295,6 +295,8 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
     for k, v in named_params.items():
         if k in short_params_dict:
             k = short_params_dict[k]
+        if isinstance(v, bool):
+            v = int(v)
         short_named_params[k] = v
 
     if "model" in short_named_params:

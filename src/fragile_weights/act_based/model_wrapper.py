@@ -239,7 +239,7 @@ class ModelWrapper:
                 device = "cuda"
             if torch.backends.mps.is_available():
                 device = "mps"
-            model.to(device)
+            model.to(device)  # ty: ignore[invalid-argument-type]
         return model
 
     # WARNING: it kind of works since we care only about topk selection

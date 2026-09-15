@@ -62,9 +62,6 @@ class LALayerType(enum.Flag):
     EMBED = enum.auto()
     LM_HEAD = enum.auto()
 
-    GENERIC_LINEAR = enum.auto()
-    GENERIC_NORM = enum.auto()
-
 
 @dataclass
 class SingleLargeActivationInfo:
@@ -76,7 +73,7 @@ class SingleLargeActivationInfo:
     # one (e.g., kqv_proj)
     # Also might be used for accessing activations on serialized experiment data
     # (i.e., for plots)
-    layer_type: LALayerType
+    layer_type: LALayerType | str
     block_idx: int
 
     # index in the LALayerData (e.g.,
@@ -84,7 +81,7 @@ class SingleLargeActivationInfo:
     # WARNING: it can't be used for accessing activations in the original model tensor
     # (e.g., '0.mlp.down_proj'). We have to add offset to get the index in the
     # original model tensor.
-    idx: list[int]
+    idx: tuple[int, ...]
 
     value: float
 
@@ -109,6 +106,9 @@ class SingleLargeActivationInfo:
     # For example, if we saved max activation and its index is [0, 19, 1023] and
     # token_dim is `1`, then we have max activation on the 20th token (idx = 19)
     token_dim: int | None = None
+
+    def __post_init__(self):
+        self.idx = tuple(self.idx)
 
     def __str__(self):
         return (
@@ -155,7 +155,10 @@ class SingleLargeActivationInfo:
         inputs = self.inputs
         weights = self.weights
         bias = self.bias if self.bias is not None else 0
-        assert inputs is not None and weights is not None
+        if inputs is None or weights is None:
+            raise ValueError(
+                f"{self.layer_name}: captured inputs and weights are required"
+            )
         assert inputs.shape == weights.shape, (
             f"inputs.shape: {inputs.shape}, weights.shape: {weights.shape}"
         )
@@ -175,7 +178,7 @@ class SingleLargeActivationInfo:
                     type="weight",
                     idx=self.get_full_weight_index(self.idx[-1]),
                     activation_value=float(self.value),
-                    weight_value=self.weights[self.idx[-1]].detach().cpu(),
+                    weight_value=weights[self.idx[-1]].detach().cpu(),
                     influence=float(self.value),
                     activation_idx=self.idx,
                 )
@@ -244,13 +247,13 @@ class SingleLargeActivationInfo:
                 type="weight",
                 idx=idx,
                 activation_value=float(self.value),
-                weight_value=self.weights[k].detach().cpu(),
+                weight_value=weights[k].detach().cpu(),
                 influence=float(influence),
                 activation_idx=self.idx,
             )
             res.append(weight_info)
 
-        if get_biases and self.bias and bias_has_same_sign_as_output:
+        if get_biases and self.bias is not None and bias_has_same_sign_as_output:
             if self.bias.numel() > 1:
                 log.info(
                     f"bias shape: {self.bias.shape}, "
@@ -270,7 +273,10 @@ class SingleLargeActivationInfo:
             )
             res.append(bias_info)
 
-        res.sort(key=lambda x: x.influence, reverse=True)
+        res.sort(
+            key=lambda x: x.influence if x.influence is not None else 0.0,
+            reverse=True,
+        )
         return res
 
 
@@ -299,7 +305,7 @@ class ActivationInfo:
 @dataclass
 class WeightInfo:
     layer_name: str  # e.g., "0.mlp.down_proj"
-    activation_idx: tuple  # to count number of affected (e.g., removed) activations
+    activation_idx: tuple[int, ...]  # to count affected activations
     type: str  # 'weight' or 'bias'
     idx: tuple[int, int] | int
     activation_value: torch.Tensor | float
@@ -308,6 +314,9 @@ class WeightInfo:
     is_nonblock_weight: bool = (
         False  # if True, the weight is outside of transfomer blocks
     )
+
+    def __post_init__(self):
+        self.activation_idx = tuple(self.activation_idx)
 
 
 # We get an aray of InferenceInfo as a result of one experiment

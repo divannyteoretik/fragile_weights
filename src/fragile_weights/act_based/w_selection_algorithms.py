@@ -79,6 +79,10 @@ def get_topk_maxinput_weights(
         # for each large activation, we go over weight row/column and find
         # the first non-zero weight because we might already removed weight
         # with the maximum input
+        if la.inputs is None or la.weights is None:
+            raise ValueError(
+                f"{la.layer_name}: captured inputs and weights are required"
+            )
         _idx_j = int(la.idx[-1])
         idx_k_arr = torch.argsort(torch.abs(la.inputs), descending=True)
         for idx_k in idx_k_arr:
@@ -112,6 +116,10 @@ def get_topk_maxinput_weights_global(
     # general weight transformation (e.g., negation)
     n_topk_inputs_to_take = max(2 * n_topk_weights, 20)
     for la_idx, la in enumerate(large_activations):
+        if la.inputs is None or la.weights is None:
+            raise ValueError(
+                f"{la.layer_name}: captured inputs and weights are required"
+            )
         la_topk_inputs = torch.argsort(torch.abs(la.inputs), descending=True)[
             :n_topk_inputs_to_take
         ]
@@ -126,6 +134,8 @@ def get_topk_maxinput_weights_global(
             break
 
         la = large_activations[la_idx]
+        if la.weights is None:
+            raise ValueError(f"{la.layer_name}: captured weights are required")
         idx_k = int(inp_idx)
         idx = la.get_full_weight_index(idx_k)
         weight_val = la.weights[idx_k].detach().cpu()
@@ -153,6 +163,8 @@ def get_massive_weights(large_activations: list[SingleLargeActivationInfo]):
     # WARNING: we don't remove biases since they were not mentioned in the
     # "House of Cards..." paper
     for la in large_activations:
+        if la.weights is None:
+            raise ValueError(f"{la.layer_name}: captured weights are required")
         weights = []
         # log.info(f"la.weights.shape: {la.weights.shape}")
         for idx_k in range(int(la.weights.shape[0])):
@@ -293,3 +305,12 @@ def get_massive_weights(large_activations: list[SingleLargeActivationInfo]):
 #         key=lambda e: e.influence if e.influence is not None else 0.0, reverse=True
 #     )
 #     return edits
+
+
+WEIGHT_FN_DICT = {
+    "zeroing": get_zeroing_weights,
+    "topk_influential": get_topk_influential_weights,
+    "topk_maxinput": get_topk_maxinput_weights,
+    "topk_maxinput_global": get_topk_maxinput_weights_global,
+    "massive": get_massive_weights,
+}

@@ -3,7 +3,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
-
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -14,7 +13,6 @@ if TYPE_CHECKING:
 
 
 import numpy as np
-
 
 from fragile_weights.act_based.model_wrapper import LALayerType
 from fragile_weights.common.util import log
@@ -58,7 +56,10 @@ class SimpleLayerSelection(LayerSelection):
                     f"{n_hooked_blocks}th block"
                 )
                 continue
-            if layer_idx.layer_type not in self.layer_type:
+            if (
+                not isinstance(layer_idx.layer_type, LALayerType)
+                or layer_idx.layer_type not in self.layer_type
+            ):
                 log.debug(
                     f"skipping layer {layer_idx} since it's not of type "
                     f"{self.layer_type}"

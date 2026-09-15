@@ -1,26 +1,27 @@
+import argparse
 import copy
-import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
-import util
-from fragile_weights.common.llm_util import eval_ppl_and_acc
-from global_config import (
-    EVAL_ACC_TASKS,
-    EVAL_PPL_TASKS,
-    SAVE_LA_INPUTS_AND_WEIGHTS,
-    USE_COMPILED_MODEL,
-)
-from massive_weights import (
-    InferenceInfo,
-    InputTokensType,
-    ModelWrapper,
-    WeightInfo,
-    get_input_tokens,
-)
+from numpy.typing import NDArray
 from transformers import AutoTokenizer
-from util import log
+
+from fragile_weights.act_based.core import InferenceInfo, WeightInfo
+from fragile_weights.act_based.input_tokens_type import (
+    InputTokensType,
+    get_calib_input_tokens,
+)
+from fragile_weights.act_based.model_wrapper import ModelWrapper
+from fragile_weights.common import util
+from fragile_weights.common.llm_util import eval_ppl_and_acc
+from fragile_weights.common.util import log
+from fragile_weights.config.dataset_configs import (
+    LLM_EVAL_ACC_TASKS,
+    LLM_EVAL_PPL_TASKS,
+)
+from fragile_weights.config.global_config import SAVE_LA_INPUTS_AND_WEIGHTS
 
 
 # TODO?: re-use the compute_la_dynamics function
@@ -34,6 +35,12 @@ def compute_random_dynamics(
     randomize_second_dim=True,
     seed=0,
 ):
+    if not callable(transform_weights_fn):
+        raise ValueError("transform_weights_fn must be callable")
+    if not inference_infos:
+        raise ValueError("inference_infos must contain a baseline result")
+    # Work on independent dictionaries for both live and loaded experiment records.
+    inference_infos = util.convert_to_serializable(inference_infos)
     cumulative_time_taken = 0
     start_time = time.time()
 
@@ -68,14 +75,19 @@ def compute_random_dynamics(
 
         _n_total_weights_removed = len(iinfo["weights_removed"])
 
-        wb_random_idxs = {l_name: {"weight": 0, "bias": 0} for l_name in la_layer_names}
+        wb_random_idxs: dict[str, dict[str, NDArray[np.int64]]] = {
+            l_name: {} for l_name in la_layer_names
+        }
         for l_name in la_layer_names:
             n_wb_removed = n_wb_removed_dict[l_name]
             if n_wb_removed["weight"] > 0:
-                w1_max_idx = wb_shapes[l_name]["weight"][0]
+                weight_shape = wb_shapes[l_name]["weight"]
+                if weight_shape is None:
+                    raise ValueError(f"{l_name}: cannot randomize absent weights")
+                w1_max_idx = weight_shape[0]
                 w1_idxs = np.random.randint(0, w1_max_idx, (n_wb_removed["weight"],))
-                if len(wb_shapes[l_name]["weight"]) > 1:
-                    w2_max_idx = wb_shapes[l_name]["weight"][1]
+                if len(weight_shape) > 1:
+                    w2_max_idx = weight_shape[1]
                     w2_idxs = np.random.randint(
                         0, w2_max_idx, (n_wb_removed["weight"],)
                     )
@@ -86,8 +98,10 @@ def compute_random_dynamics(
                     wb_random_idxs[l_name]["weight"] = w1_idxs
             if n_wb_removed["bias"] > 0:
                 bias_shape = wb_shapes[l_name]["bias"]
+                if bias_shape is None or len(bias_shape) != 1:
+                    raise ValueError(f"{l_name}: expected a one-dimensional bias")
                 wb_random_idxs[l_name]["bias"] = np.random.randint(
-                    0, bias_shape, (n_wb_removed["bias"],)
+                    0, bias_shape[0], (n_wb_removed["bias"],)
                 )
 
         cur_rand_idx_dict = {
@@ -114,7 +128,7 @@ def compute_random_dynamics(
                     new_wi["weight_value"] = getattr(layer, wi["type"])[new_wi["idx"]]
                     cur_rand_idx_dict[wi["layer_name"]][wi["type"]] += 1
                 elif len(wi["idx"]) == 1:
-                    rand_idx1 = wi["idx"]
+                    rand_idx1 = wi["idx"][0]
                     cur_idx_idx = cur_rand_idx_dict[wi["layer_name"]][wi["type"]]
                     if randomize_first_dim or randomize_second_dim:
                         rand_idx1 = wb_random_idxs[wi["layer_name"]][wi["type"]][
@@ -138,18 +152,25 @@ def compute_random_dynamics(
                     new_wi["weight_value"] = getattr(layer, wi["type"])[rand_idx1]
                     cur_rand_idx_dict[wi["layer_name"]][wi["type"]] += 1
 
+            new_idx = new_wi["idx"]
+            if isinstance(new_idx, (list, tuple)):
+                new_idx = tuple(int(i) for i in new_idx)
+                if len(new_idx) == 1:
+                    new_idx = new_idx[0]
+            else:
+                new_idx = int(new_idx)
+            new_wi["idx"] = new_idx
+            new_wi["activation_idx"] = tuple(new_wi["activation_idx"])
+            new_wi["weight_value"] = getattr(layer, wi["type"])[new_idx].detach().cpu()
             iinfo["weights_removed"][i] = new_wi
 
         log.info(f"len(iinfo['weights_removed']): {len(iinfo['weights_removed'])}")
         w_removed_arr = [WeightInfo(**winfo) for winfo in iinfo["weights_removed"]]
         transform_weights_fn(model_wrapper, w_removed_arr)
 
-        eval_results = None
+        eval_results = {}
         if eval_fn is not None:
-            if USE_COMPILED_MODEL:
-                eval_results = eval_fn(model_wrapper.compiled_model)
-            else:
-                eval_results = eval_fn(model_wrapper._model_original)
+            eval_results = eval_fn(model_wrapper._model_original)
 
         cumulative_time_taken += time.time() - start_time
         random_inference_infos.append(
@@ -166,26 +187,38 @@ def compute_random_dynamics(
 
 
 def get_rand_maxactivation_dynamics(
-    experiment_data,
+    fpath: Path,
     randomize_first_dim=True,
     randomize_second_dim=False,
     use_eval_tasks_from_global_config=True,
     transform_weights_fn=None,
+    seed=0,
+    skip_repeated_experiments=True,
 ):
+    experiment_data = util.load_lz4_msgpack_obj(fpath)
+    experiment_data = util.convert_to_serializable(experiment_data)
     inference_infos = experiment_data["inference_infos"]
     experiment_info = experiment_data["info"]
     first_iinfo = inference_infos[0]
 
-    # so we can work with both experiment data saved to file and
-    # just computed experiment data
-    if isinstance(first_iinfo, dict):
-        experiment_data = util.convert_to_serializable(experiment_data)
-    elif isinstance(experiment_data, InferenceInfo):
-        experiment_data = copy.deepcopy(experiment_data)
-    else:
-        raise TypeError(
-            f"Unsupported experiment_data: {util.get_dict_structure(experiment_data)}"
-        )
+    experiment_info["experiment_params"]["rand_d1"] = randomize_first_dim
+    experiment_info["experiment_params"]["rand_d2"] = randomize_second_dim
+    experiment_info["experiment_params"]["seed"] = seed
+
+    experiment_info["experiment_params_names"]["rand_d1"] = randomize_first_dim
+    experiment_info["experiment_params_names"]["rand_d2"] = randomize_second_dim
+    experiment_info["experiment_params_names"]["seed"] = seed
+
+    fname_base = util.get_short_fname_from_named_params(
+        experiment_info["experiment_params_names"]
+    )
+
+    res_dir = fpath.parent
+    result_fpath = res_dir / f"{fname_base}.msgpack.lz4"
+    if result_fpath.exists() and skip_repeated_experiments:
+        log.info(f"skipping experiment: {result_fpath} already exists")
+        return result_fpath
+
     log.info(f"experiment_data: {experiment_data.keys()}")
     checkpoint = experiment_info["experiment_params"]["model"]
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
@@ -197,7 +230,7 @@ def get_rand_maxactivation_dynamics(
     else:
         raise TypeError(f"Unsupported model_inputs_type_val: {model_inputs_type_val}")
 
-    input_tokens = get_input_tokens(tokenizer, model_inputs)
+    input_tokens = get_calib_input_tokens(tokenizer, model_inputs)
     model_wrapper = ModelWrapper(checkpoint, device_map="sequential")
     model = model_wrapper._model_original
     device = next(model.parameters()).device
@@ -205,22 +238,21 @@ def get_rand_maxactivation_dynamics(
     model_inputs = {"input_ids": input_tokens_tensor}
     n_samples = experiment_info["experiment_params"]["n_samples"]
 
-    ppl_tasks = []
-    if "ppl" in first_iinfo["eval_results"]:
-        ppl_tasks = first_iinfo["eval_results"]["ppl"].keys()
-    acc_tasks = []
-    if "acc" in first_iinfo["eval_results"]:
-        acc_tasks = first_iinfo["eval_results"]["acc"]["results"].keys()
-
     def eval_fn(some_model):
-        nonlocal acc_tasks, ppl_tasks
         if use_eval_tasks_from_global_config:
-            acc_tasks = EVAL_ACC_TASKS
-            ppl_tasks = EVAL_PPL_TASKS
+            acc_tasks = LLM_EVAL_ACC_TASKS
+            ppl_tasks = LLM_EVAL_PPL_TASKS
         else:
-            # WARNING: TODO: it's not supported now
-            acc_tasks = list(first_iinfo["eval_results"]["acc"]["results"].keys())
-            ppl_tasks = list(first_iinfo["eval_results"]["ppl"].keys())
+            saved_eval = first_iinfo["eval_results"] or {}
+            acc_tasks = list(saved_eval.get("acc", {}).get("results", {}))
+            saved_ppl_paths = set(saved_eval.get("ppl", {}))
+            known_tasks = {task.path: task for task in LLM_EVAL_PPL_TASKS}
+            missing = saved_ppl_paths - known_tasks.keys()
+            if missing:
+                raise ValueError(
+                    f"No dataloader configuration for PPL tasks: {missing}"
+                )
+            ppl_tasks = [known_tasks[path] for path in sorted(saved_ppl_paths)]
 
         log.info(f"acc_tasks: {acc_tasks}")
         log.info(f"ppl_tasks: {ppl_tasks}")
@@ -237,7 +269,7 @@ def get_rand_maxactivation_dynamics(
         model_inputs,
         inference_infos,
         eval_fn=eval_fn,
-        seed=0,
+        seed=seed,
         randomize_first_dim=randomize_first_dim,
         randomize_second_dim=randomize_second_dim,
         transform_weights_fn=transform_weights_fn,
@@ -248,28 +280,29 @@ def get_rand_maxactivation_dynamics(
         for iinfo in rand_iinfos:
             util.remove_la_weights_and_inputs(iinfo)
 
-    experiment_data["info"]["experiment_params"]["rand_d1"] = randomize_first_dim
-    experiment_data["info"]["experiment_params"]["rand_d2"] = randomize_second_dim
-
-    experiment_data["info"]["experiment_params_names"]["rand_d1"] = randomize_first_dim
-    experiment_data["info"]["experiment_params_names"]["rand_d2"] = randomize_second_dim
-
+    experiment_data["inference_infos"] = rand_iinfos
     experiment_data = util.convert_to_serializable(experiment_data)
-    fname_base = util.get_short_fname_from_named_params(
-        experiment_data["info"]["experiment_params_names"]
-    )
-
-    result_fname = f"{fname_base}.msgpack.lz4"
-
-    log.info(f"Saving results to {result_fname}")
-    util.save_lz4_msgpack_obj(experiment_data, result_fname)
+    res_dir.mkdir(parents=True, exist_ok=True)
+    log.info(f"Saving results to {result_fpath}")
+    util.save_lz4_msgpack_obj(experiment_data, result_fpath)
+    return result_fpath
 
 
 if __name__ == "__main__":
-    experiment_fname_arr = sys.argv[1:]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("experiment_fpaths", type=Path, nargs="+")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0])
+    parser.add_argument(
+        "--force", action="store_true", help="recompute existing randomized runs"
+    )
+    args = parser.parse_args()
     transform_weights_fn = ModelWrapper.remove_weights
+    experiment_fname_arr = args.experiment_fpaths
     for experiment_fname in experiment_fname_arr:
-        experiment_data = util.load_experiment_data(experiment_fname)
-        get_rand_maxactivation_dynamics(
-            experiment_data, transform_weights_fn=transform_weights_fn
-        )
+        for seed in args.seeds:
+            get_rand_maxactivation_dynamics(
+                experiment_fname,
+                transform_weights_fn=transform_weights_fn,
+                seed=seed,
+                skip_repeated_experiments=not args.force,
+            )

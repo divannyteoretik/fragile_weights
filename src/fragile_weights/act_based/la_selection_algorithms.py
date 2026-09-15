@@ -1,15 +1,12 @@
-import copy
-
 import torch
+
 from fragile_weights.act_based.layer_selection import LayerSelection
-
 from fragile_weights.act_based.model_activation_data import (
-    ModelActivationData,
     LayerIdx,
+    ModelActivationData,
 )
-
-from fragile_weights.common.util import log
 from fragile_weights.common import util
+from fragile_weights.common.util import log
 
 
 # this function is just for logging purpose, we can use get_maxtoken_data directly
@@ -24,14 +21,13 @@ def get_activations_over_threshold(
     model_activation_data: ModelActivationData,
     maxtoken_only: bool,
     threshold: float,
-    layer_selection: LayerSelection = None,
+    layer_selection: LayerSelection | None = None,
 ):
     # activations = layer_data.tensors["activations"].data
     # WARNING: do we have to use contiguous() here?
     tmp_la_arr = []
 
-    for layer_idx in model_activation_data.traverse_layer_selection(layer_selection):
-        layer_data = model_activation_data.get_layer(layer_idx)
+    for layer_data in model_activation_data.traverse_layer_selection(layer_selection):
         activations = layer_data.tensors["activations"].data.contiguous()
 
         if maxtoken_only:
@@ -52,7 +48,7 @@ def get_topk_activations(
     model_activation_data: ModelActivationData,
     maxtoken_only: bool,
     n_topk: int,
-    layer_selection: LayerSelection = None,
+    layer_selection: LayerSelection | None = None,
 ):
     tmp_la_arr = []
     # log.info(f"model_activation_data: {model_activation_data}")
@@ -99,7 +95,7 @@ def get_topk_activations_first_layer(
     model_activation_data: ModelActivationData,
     maxtoken_only: bool,
     n_topk: int,
-    layer_selection: LayerSelection = None,
+    layer_selection: LayerSelection | None = None,
 ):
     tmp_la_arr = []
     for layer_data in model_activation_data.traverse_layer_selection(layer_selection):
@@ -142,8 +138,11 @@ def get_topk_activations_first_layer(
 
     res = []
     for la in topk_activations:
-        tmp_layer_idx = copy.deepcopy(layer_data.layer_idx)
-        tmp_layer_idx.block_idx = 0
+        tmp_layer_idx = LayerIdx(
+            block_idx=0,
+            layer_type=la.layer_type,
+            expert_block_idx=la.expert_block_idx,
+        )
         tmp_layer_data = model_activation_data.get_layer(tmp_layer_idx)
         la_from_layer = model_activation_data.get_la_from_layer(
             tmp_layer_data, [la.idx]
@@ -156,13 +155,17 @@ def get_topk_activations_first_large_layer(
     model_activation_data: ModelActivationData,
     maxtoken_only: bool,
     n_topk: int,
-    layer_selection: LayerSelection = None,
+    layer_selection: LayerSelection | None = None,
 ):
     tmp_la_arr = []
-    topk_by_blocks = {layer_type: {} for layer_type in layer_selection.layer_type}
-    for block_layer_idxs in layer_selection.get_layers_idxs_by_blocks(
-        model_activation_data
-    ):
+    topk_by_blocks = {}
+    selected_by_block = {}
+    for layer in model_activation_data.traverse_layer_selection(layer_selection):
+        selected_by_block.setdefault(layer.layer_idx.block_idx, []).append(
+            layer.layer_idx
+        )
+    for block_idx in sorted(selected_by_block):
+        block_layer_idxs = selected_by_block[block_idx]
         for layer_idx in block_layer_idxs:
             layer_data = model_activation_data.get_layer(layer_idx)
             # activations = layer_data.tensors["activations"].data
@@ -196,7 +199,8 @@ def get_topk_activations_first_large_layer(
             )
 
             block_idx = layer_idx.block_idx
-            topk_by_blocks[layer_idx.layer_type][block_idx] = top_K_la_idxs
+            key = (layer_idx.layer_type, layer_idx.expert_block_idx)
+            topk_by_blocks.setdefault(key, {})[block_idx] = top_K_la_idxs
 
             top_K_la_arr = model_activation_data.get_la_from_layer(
                 layer_data, top_K_la_idxs
@@ -214,7 +218,8 @@ def get_topk_activations_first_large_layer(
         # choose the first block that have activation in its topk values
         # if we work with n_topk activations (not weights!) K=1, we go over maximums:
         # find the first block that has activation with this index as a maximum
-        for block_idx, block_topk_indexes in topk_by_blocks[la.layer_type].items():
+        key = (la.layer_type, la.expert_block_idx)
+        for block_idx, block_topk_indexes in topk_by_blocks[key].items():
             log.debug(
                 f"la.idx: {la.idx}, layer_type: {la.layer_type}, "
                 f"block_topk_indexes: {block_topk_indexes.tolist()}"
@@ -236,3 +241,10 @@ def get_topk_activations_first_large_layer(
                 res.extend(la_from_layer)
                 break
     return res
+
+
+LA_SELECTION_FN_DICT = {
+    "topk": get_topk_activations,
+    "topk_first_layer": get_topk_activations_first_layer,
+    "topk_first_large_layer": get_topk_activations_first_large_layer,
+}
