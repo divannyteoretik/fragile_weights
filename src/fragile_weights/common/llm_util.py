@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import Any, Mapping, cast
+from typing import Any, Mapping
 
 import numpy as np
 import torch
-from datasets import load_dataset
+from datasets import Dataset, load_dataset
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -81,11 +81,12 @@ def get_llm_dataset(
         return LLM_DATASET_CACHE[dlp]
 
     raw_key = (dlp.path, dlp.name, dlp.column, dlp.split)
+    dataset: Dataset
     if cache and raw_key in LLM_RAW_DATASET_CACHE:
         dataset = LLM_RAW_DATASET_CACHE[raw_key]
     else:
         log.info(f"loading dataset: {dlp=}")
-        dataset = load_dataset(path=dlp.path, name=dlp.name)[dlp.split]
+        dataset = load_dataset(path=dlp.path, name=dlp.name)[dlp.split]  # ty: ignore[not-subscriptable, invalid-assignment]
         log.info(f"dataset: {dataset}")
         if cache:
             LLM_RAW_DATASET_CACHE[raw_key] = dataset
@@ -169,9 +170,7 @@ def make_llm_padded_dataloader(
             samples.append(
                 {"input_ids": input_ids, "attention_mask": [1] * len(input_ids)}
             )
-        # DataLoader accepts indexable sequences at runtime, but its annotation
-        # requires the nominal Dataset type.
-        ds = cast(Dataset[dict[str, list[int]]], samples)
+        ds = samples
     else:
         ds = dataset.map(tokenize, batched=True, remove_columns=dataset.column_names)
     collator = DataCollatorWithPadding(tokenizer=tokenizer, return_tensors="pt")
@@ -184,7 +183,7 @@ def make_llm_padded_dataloader(
             else {name: value.to(device) for name, value in batch.items()}
         )
 
-    return DataLoader(ds, batch_size=dlp.batch_size, collate_fn=collate)
+    return DataLoader(ds, batch_size=dlp.batch_size, collate_fn=collate)  # ty: ignore[invalid-argument-type]
 
 
 def llm_loss_and_tokens(

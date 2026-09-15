@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, TypedDict, cast
+from typing import Any, TypedDict
 
 import torch
 from datasets import Dataset, IterableDataset, load_dataset
 from torch.utils.data import DataLoader
-from torch.utils.data import Dataset as TorchDataset
 
 from fragile_weights.common.dataloader_params import (
     ImageClassificationDataloaderParams,
@@ -81,7 +80,7 @@ def make_image_classification_dataloader(
             streaming=params.streaming,
         )
         cache_params = rounded_streaming_cache_params(params)
-        dataset = select_samples(loaded, cache_params)
+        dataset = select_samples(loaded, cache_params)  # ty: ignore[no-matching-overload]
         if params.n_samples is not None and isinstance(
             dataset, (Dataset, IterableDataset)
         ):
@@ -97,5 +96,4 @@ def make_image_classification_dataloader(
         label_column=params.label_column,
         device=device,
     )
-    torch_dataset = cast(TorchDataset[dict[str, Any]], dataset)
-    return DataLoader(torch_dataset, batch_size=params.batch_size, collate_fn=collate)
+    return DataLoader(dataset, batch_size=params.batch_size, collate_fn=collate)  # ty: ignore[invalid-argument-type]
