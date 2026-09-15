@@ -107,7 +107,9 @@ def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
     assert result.config["sparse_k_per_iter"] == 3
     history = result.history
     assert [step.eval_result for step in history] == [
-        {"zeros": 0}, {"zeros": 3}, {"zeros": 6}
+        {"zeros": 0},
+        {"zeros": 3},
+        {"zeros": 6},
     ]
     first_removals = history[1].sparse_removed_params
     second_removals = history[2].sparse_removed_params
@@ -203,8 +205,7 @@ def test_exact_dense_replay_uses_recorded_masks(tmp_path):
     ]
     assert result.validate_for_replay() == "dense"
     assert (
-        result.history[1].dense_removed_params
-        == source.history[1].dense_removed_params
+        result.history[1].dense_removed_params == source.history[1].dense_removed_params
     )
 
 
@@ -217,7 +218,9 @@ def test_dense_replay_reuses_masks_scales_counts_and_is_seeded(tmp_path):
     result = FragileWeightsLaunchResult.model_validate_json(result.model_dump_json())
     history = result.history
     assert [step.eval_result for step in history] == [
-        {"zeros": 0}, {"zeros": 2}, {"zeros": 6}
+        {"zeros": 0},
+        {"zeros": 2},
+        {"zeros": 6},
     ]
     assert all(step.sparse_removed_params is None for step in history)
     stats = history[2].rm_param_stats

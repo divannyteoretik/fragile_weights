@@ -25,9 +25,7 @@ def test_evaluate_supports_perplexity_only(monkeypatch):
 
 
 def test_evaluate_supports_accuracy_only_and_compacts_results(monkeypatch):
-    adapter = make_adapter(
-        accuracy_tasks=("arc_easy", "boolq"), accuracy_samples=25
-    )
+    adapter = make_adapter(accuracy_tasks=("arc_easy", "boolq"), accuracy_samples=25)
     raw_results = {
         "results": {
             "arc_easy": {"acc,none": 0.6, "acc_stderr,none": 0.1},

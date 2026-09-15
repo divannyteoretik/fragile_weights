@@ -7,9 +7,7 @@ from fragile_weights.common import util
 def test_packed_activation_arrays_are_supported():
     activation_layers = [
         {
-            "layers": {
-                "mlp": util.pack_array(np.array([1.0, -4.0, 2.0, 3.0]))
-            },
+            "layers": {"mlp": util.pack_array(np.array([1.0, -4.0, 2.0, 3.0]))},
             "experts": [],
         }
     ]

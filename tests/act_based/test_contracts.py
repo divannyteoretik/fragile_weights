@@ -16,7 +16,10 @@ from fragile_weights.act_based.la_selection_algorithms import (
     get_topk_activations_first_large_layer,
 )
 from fragile_weights.act_based.layer_selection import LayerSelection
-from fragile_weights.act_based.model_activation_data import LayerIdx, ModelActivationData
+from fragile_weights.act_based.model_activation_data import (
+    LayerIdx,
+    ModelActivationData,
+)
 from fragile_weights.act_based.randomize_experiments import compute_random_dynamics
 from fragile_weights.act_based.w_selection_algorithms import (
     get_massive_weights,
@@ -83,18 +86,30 @@ def test_selection_uses_layer_data_and_public_selection_api(monkeypatch, selecti
 def test_deduplication_handles_missing_negative_token_dims_and_experts():
     data = ModelActivationData.__new__(ModelActivationData)
     activation = SingleLargeActivationInfo(
-        layer_name="0.proj", layer_type=LALayerType.MLP_UP,
-        block_idx=0, idx=(0, 0, 2), value=3.0, token_dim=-2,
+        layer_name="0.proj",
+        layer_type=LALayerType.MLP_UP,
+        block_idx=0,
+        idx=(0, 0, 2),
+        value=3.0,
+        token_dim=-2,
     )
     other_token = replace(activation, idx=(0, 1, 2))
     other_expert = replace(activation, expert_block_idx=1)
-    assert len(data.filter_repeating_activations(
-        [activation, other_token, other_expert]
-    )) == 2
-    assert len(data.filter_repeating_activations([
-        replace(activation, token_dim=None),
-        replace(other_token, token_dim=None),
-    ])) == 2
+    assert (
+        len(data.filter_repeating_activations([activation, other_token, other_expert]))
+        == 2
+    )
+    assert (
+        len(
+            data.filter_repeating_activations(
+                [
+                    replace(activation, token_dim=None),
+                    replace(other_token, token_dim=None),
+                ]
+            )
+        )
+        == 2
+    )
 
 
 def test_missing_expert_block_has_clear_error(monkeypatch):
@@ -103,16 +118,22 @@ def test_missing_expert_block_has_clear_error(monkeypatch):
         data.get_layer(LayerIdx(0, LALayerType.MLP_UP, expert_block_idx=0))
 
 
-@pytest.mark.parametrize("select", [
-    lambda la: la.get_weights_by_influence(),
-    lambda la: get_massive_weights([la]),
-    lambda la: get_topk_maxinput_weights([la], 1),
-    lambda la: get_topk_maxinput_weights_global([la], 1),
-])
+@pytest.mark.parametrize(
+    "select",
+    [
+        lambda la: la.get_weights_by_influence(),
+        lambda la: get_massive_weights([la]),
+        lambda la: get_topk_maxinput_weights([la], 1),
+        lambda la: get_topk_maxinput_weights_global([la], 1),
+    ],
+)
 def test_weight_selection_requires_captured_tensors(select):
     activation = SingleLargeActivationInfo(
-        layer_name="0.proj", layer_type=LALayerType.MLP_UP,
-        block_idx=0, idx=(0, 0, 0), value=1.0,
+        layer_name="0.proj",
+        layer_type=LALayerType.MLP_UP,
+        block_idx=0,
+        idx=(0, 0, 0),
+        value=1.0,
     )
     with pytest.raises(ValueError, match="captured"):
         select(activation)
@@ -143,20 +164,37 @@ def test_random_dynamics_samples_weight_and_bias_indices_without_mutating_source
     layer = torch.nn.Linear(3, 2)
     wrapper = SimpleNamespace(get_layer_by_name=lambda name: layer)
     weights = [
-        {"layer_name": "0.proj", "type": "weight", "idx": (0, 1),
-         "activation_idx": (0, 0, 0), "activation_value": 1.0,
-         "weight_value": torch.tensor(1.0)},
-        {"layer_name": "0.proj", "type": "bias", "idx": 0,
-         "activation_idx": (0, 0, 0), "activation_value": 1.0,
-         "weight_value": torch.tensor(1.0)},
+        {
+            "layer_name": "0.proj",
+            "type": "weight",
+            "idx": (0, 1),
+            "activation_idx": (0, 0, 0),
+            "activation_value": 1.0,
+            "weight_value": torch.tensor(1.0),
+        },
+        {
+            "layer_name": "0.proj",
+            "type": "bias",
+            "idx": 0,
+            "activation_idx": (0, 0, 0),
+            "activation_value": 1.0,
+            "weight_value": torch.tensor(1.0),
+        },
     ]
-    infos = [{}, {
-        "iteration": 1, "input_tokens": [1], "weights_removed": weights,
-        "activation_info": {"large_activations": [{"layer_name": "0.proj"}]},
-    }]
+    infos = [
+        {},
+        {
+            "iteration": 1,
+            "input_tokens": [1],
+            "weights_removed": weights,
+            "activation_info": {"large_activations": [{"layer_name": "0.proj"}]},
+        },
+    ]
     captured = []
     results = compute_random_dynamics(
-        wrapper, None, infos,
+        wrapper,
+        None,
+        infos,
         transform_weights_fn=lambda model, edits: captured.extend(edits),
     )
     assert len(results) == 2
@@ -171,8 +209,11 @@ def test_random_dynamics_samples_weight_and_bias_indices_without_mutating_source
 def test_get_activations_info_sorts_float_values_by_magnitude(monkeypatch):
     activations = [
         SingleLargeActivationInfo(
-            layer_name="0.proj", layer_type=LALayerType.MLP_UP,
-            block_idx=0, idx=(0, 0, i), value=value,
+            layer_name="0.proj",
+            layer_type=LALayerType.MLP_UP,
+            block_idx=0,
+            idx=(0, 0, i),
+            value=value,
         )
         for i, value in enumerate([2.0, -5.0, 0.0, 3.0])
     ]
@@ -185,7 +226,9 @@ def test_get_activations_info_sorts_float_values_by_magnitude(monkeypatch):
     wrapper = SimpleNamespace(model=model, _model_original=model, blocks=[])
 
     result = la_dynamics.get_activations_info(
-        wrapper, {"input_ids": torch.tensor([[1]])}, lambda data: activations,
+        wrapper,
+        {"input_ids": torch.tensor([[1]])},
+        lambda data: activations,
     )
 
     assert [la.value for la in result.large_activations] == [-5.0, 3.0, 2.0, 0.0]

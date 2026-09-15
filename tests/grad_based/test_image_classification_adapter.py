@@ -62,14 +62,10 @@ class _StreamingRows(_Rows):
         return _StreamingRows(self.rows[:count])
 
 
-@pytest.mark.parametrize(
-    ("field", "value"), [("offset", -1), ("n_samples", -1)]
-)
+@pytest.mark.parametrize(("field", "value"), [("offset", -1), ("n_samples", -1)])
 def test_dataloader_params_reject_negative_ranges(field, value):
     with pytest.raises(ValueError, match=f"{field} cannot be negative"):
-        ImageClassificationDataloaderParams(
-            path="example/images", **{field: value}
-        )
+        ImageClassificationDataloaderParams(path="example/images", **{field: value})
 
 
 def test_dataloader_params_reject_nonpositive_cache_rounding():
@@ -225,9 +221,7 @@ def test_cache_key_distinguishes_streaming_selection(tmp_path):
     assert streaming_cache_path(params) == streaming_cache_path(
         replace(params, batch_size=8)
     )
-    contained_path = streaming_cache_path(
-        replace(params, offset=1, n_samples=2)
-    )
+    contained_path = streaming_cache_path(replace(params, offset=1, n_samples=2))
     assert contained_path != streaming_cache_path(params)
     assert contained_path.parent == streaming_cache_path(params).parent
 
@@ -288,7 +282,8 @@ def test_mnist_transform_is_shared_and_does_not_mutate_input():
 def test_loss_moves_images_to_model_dtype_and_keeps_gradients():
     model = torch.nn.Linear(2, 2).double()
     batch: ImageClassificationBatch = {
-        "images": torch.ones(3, 2), "labels": torch.tensor([0, 1, 0])
+        "images": torch.ones(3, 2),
+        "labels": torch.tensor([0, 1, 0]),
     }
     loss = image_adapter.image_classification_loss(model, batch)
     expected = torch.nn.functional.cross_entropy(
