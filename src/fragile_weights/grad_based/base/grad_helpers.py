@@ -108,37 +108,21 @@ def select_sparse_global_topk(
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     *,
     k: int,
-    already_removed: dict[str, set[int]],
     chunk_size: int = 4_000_000,
 ) -> list[WeightInfo]:
-    """Chunked exact global top-k with O(k × number-of-chunks) candidates."""
+    """Chunked exact global top-k with O(k * number-of-chunks) candidates."""
     parameters = dict(model.named_parameters())
     parameter_infos = get_parameter_infos(model)
     candidates: list[tuple[torch.Tensor, torch.Tensor, str]] = []
     for name, chunk_start, chunk_end, scores, eligible in _iter_eligible_scores(
         model, parameter_names, score_fn, chunk_size
     ):
-        removed = already_removed.get(name, set())
-        if removed:
-            local_removed = [
-                index - chunk_start
-                for index in removed
-                if chunk_start <= index < chunk_end
-            ]
-            if local_removed:
-                local_removed_tensor = torch.tensor(
-                    local_removed, device=eligible.device, dtype=torch.long
-                )
-                eligible[local_removed_tensor] = False
-
         eligible_count = int(eligible.sum())
         if eligible_count == 0:
             continue
 
-        # Ineligible entries are masked before topk so they cannot crowd out
-        # eligible candidates. Limiting local_k to eligible_count guarantees
-        # that topk returns no masked -inf entries.
         masked_scores = scores.masked_fill(~eligible, -torch.inf)
+        # taking min so we don't get non-eligible candidates
         local_k = min(k, eligible_count)
         values, indices = torch.topk(masked_scores, local_k)
         candidates.append(

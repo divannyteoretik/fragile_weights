@@ -182,7 +182,6 @@ def new_fragile_weights_iteration(
             parameter_names,
             GRAD_SCORE_FN[experiment_config.score],
             k=experiment_config.sparse_k_per_iter,
-            already_removed=already_removed,
             chunk_size=experiment_config.score_chunk_size,
         )
         apply_sparse_removals(target_model, sparse_removed_params, already_removed)
