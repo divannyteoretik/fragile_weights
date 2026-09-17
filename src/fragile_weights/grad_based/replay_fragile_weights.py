@@ -47,7 +47,6 @@ def replay_fragile_weights_iteration(
     adapter: ModelAdapter,
     iteration: int,
     experiment_config: FragileWeightsConfig,
-    already_removed: dict[str, set[int]],
     *,
     result_path: Path | None,
     launch_result: FragileWeightsLaunchResult,
@@ -82,14 +81,14 @@ def replay_fragile_weights_iteration(
             apply_sparse_removals_randomized(
                 adapter.target_model,
                 source_removals,
-                already_removed,
                 x_factor,
                 removed_weights=sparse_removals,
             )
         else:
             sparse_removals = source_removals
             apply_sparse_removals(
-                adapter.target_model, sparse_removals, already_removed
+                adapter.target_model,
+                sparse_removals,
             )
         removal_stats = get_sparse_param_removal_info(sparse_removals)
 

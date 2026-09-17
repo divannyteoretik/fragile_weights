@@ -128,7 +128,6 @@ def new_fragile_weights_iteration(
     adapter: ModelAdapter,
     iteration: int,
     experiment_config: FragileWeightsConfig,
-    already_removed: dict[str, set[int]],
     **kwargs: Any,
 ) -> FragileWeightsIterationResult:
     target_model = adapter.target_model
@@ -184,7 +183,7 @@ def new_fragile_weights_iteration(
             k=experiment_config.sparse_k_per_iter,
             chunk_size=experiment_config.score_chunk_size,
         )
-        apply_sparse_removals(target_model, sparse_removed_params, already_removed)
+        apply_sparse_removals(target_model, sparse_removed_params)
         rm_param_stats = get_sparse_param_removal_info(sparse_removed_params)
 
     target_model.zero_grad(set_to_none=True)
@@ -271,13 +270,11 @@ def run_fragile_weight_iterations(
     if result_path is not None:
         util.write_json(result.model_dump(mode="json"), result_path)
 
-    already_removed: dict[str, set[int]] = {}
     for iteration in range(1, experiment_config.iterations + 1):
         nth_iter = iteration_fn(
             adapter,
             iteration,
             experiment_config,
-            already_removed,
             result_path=result_path,
             **iteration_kwargs,
         )

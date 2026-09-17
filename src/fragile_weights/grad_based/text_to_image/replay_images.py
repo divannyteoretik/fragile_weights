@@ -58,7 +58,6 @@ def replay_and_generate_image_iteration(
     adapter: ModelAdapter,
     iteration: int,
     experiment_config: FragileWeightsConfig,
-    already_removed: dict[str, set[int]],
     *,
     prompt: str,
     negative_prompt: str | None,
@@ -73,7 +72,6 @@ def replay_and_generate_image_iteration(
         adapter,
         iteration,
         experiment_config,
-        already_removed,
         **kwargs,
     )
     generate_and_save(

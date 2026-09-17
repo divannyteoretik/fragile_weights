@@ -112,10 +112,10 @@ def main():
 
     device = llm_util.get_llm_input_device(model)
     current_iteration = 0
-    already_removed = {}
+    counts = {}
 
     def get_n_removed():
-        return sum(len(removed) for removed in already_removed.values())
+        return sum(counts.values())
 
     while True:
         cur_iter_info = launch_result.history[current_iteration]
@@ -158,14 +158,16 @@ def main():
                     )
 
                 if args.randomize:
-                    apply_sparse_removals_randomized(
+                    new_counts = apply_sparse_removals_randomized(
                         model,
                         selected_weights,
-                        already_removed,
                         args.randomize_x_factor,
                     )
                 else:
-                    apply_sparse_removals(model, selected_weights, already_removed)
+                    new_counts = apply_sparse_removals(model, selected_weights)
+
+                for k in new_counts:
+                    counts[k] = counts.get(k, 0) + new_counts[k]
             continue
 
         messages = [{"role": "user", "content": inp}]

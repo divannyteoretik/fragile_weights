@@ -179,7 +179,6 @@ def select_sparse_global_topk(
 def apply_sparse_removals_randomized(
     model: nn.Module,
     selected: Sequence[WeightInfo],
-    already_removed: dict[str, set[int]],
     x_factor: int,
     *,
     removed_weights: list[WeightInfo] | None = None,
@@ -188,10 +187,12 @@ def apply_sparse_removals_randomized(
     if x_factor < 1:
         raise ValueError("x_factor must be at least 1")
 
-    selected_by_parameter: dict[str, set[int]] = {}
-    for item in selected:
-        selected_by_parameter.setdefault(item.parameter_name, set()).add(
-            item.flat_index
+    selected_param_names = {w.parameter_name for w in selected}
+    n_zeroed_dict = {}
+    for param_name in selected_param_names:
+        parameter = model.get_parameter(param_name)
+        n_zeroed_dict[param_name] = parameter.numel() - int(
+            torch.count_nonzero(parameter).item()
         )
 
     counts: dict[str, int] = {}
@@ -200,51 +201,51 @@ def apply_sparse_removals_randomized(
             parameter_name = item.parameter_name
             parameter = model.get_parameter(parameter_name)
             param_numel = parameter.numel()
-            removed = already_removed.setdefault(parameter_name, set())
-            excluded = removed | selected_by_parameter[parameter_name]
-            available = param_numel - len(excluded)
+            n_zeroed = n_zeroed_dict[parameter_name]
+            available = param_numel - n_zeroed
             if x_factor > available:
                 raise ValueError(
                     f"cannot randomly remove {x_factor} weights from {parameter_name}: "
                     f"only {available} eligible weights remain"
                 )
 
-            # Rejection sampling avoids materializing every index of large tensors.
-            random_idxs: set[int] = set()
+            flat_parameter = parameter.reshape(-1)
+
+            # it's inefficient since we remove weights one by one
+            # use dense removal if you want to to remove huge amounts of weights
+            random_idxs: list[int] = []
             while len(random_idxs) < x_factor:
                 idx = int(np.random.randint(param_numel))
-                if idx not in excluded and idx not in random_idxs:
-                    random_idxs.add(idx)
 
-            flat_parameter = parameter.reshape(-1)
-            index_tensor = torch.tensor(
-                sorted(random_idxs), device=parameter.device, dtype=torch.long
-            )
+                if flat_parameter[idx] != 0:
+                    # random_idxs.add(idx)
+                    prev_val = float(flat_parameter[idx])
+                    flat_parameter[idx] = 0
+                    n_zeroed_dict[parameter_name] += 1
+                    random_idxs.append(idx)
 
-            # a hack to make random remval results compatible with
-            # usual removal results
-            if removed_weights is not None:
-                values = flat_parameter[index_tensor].detach().cpu().tolist()
-                removed_weights.extend(
-                    WeightInfo(
-                        parameter_info=item.parameter_info,
-                        flat_index=idx,
-                        score=None,
-                        gradient=None,
-                        weight_before=value,
-                    )
-                    for idx, value in zip(sorted(random_idxs), values, strict=True)
-                )
-            flat_parameter[index_tensor] = 0
-            removed.update(random_idxs)
+                    # a hack to make random remval results compatible with
+                    # usual removal results
+                    if removed_weights is not None:
+                        removed_weights.append(
+                            WeightInfo(
+                                parameter_info=item.parameter_info,
+                                flat_index=idx,
+                                score=None,
+                                gradient=None,
+                                weight_before=prev_val,
+                            )
+                        )
+
+            random_idxs.sort()
             counts[parameter_name] = counts.get(parameter_name, 0) + len(random_idxs)
 
             log.info(
-                "randomly removed weights %s from parameter %s (%d removed total "
+                "randomly removed weights %s from parameter %s (%d removed "
                 "out of %d elements)",
                 sorted(random_idxs),
                 parameter_name,
-                len(removed),
+                len(random_idxs),
                 param_numel,
             )
     return counts
@@ -253,7 +254,6 @@ def apply_sparse_removals_randomized(
 def apply_sparse_removals(
     model: nn.Module,
     selected: Sequence[WeightInfo],
-    already_removed: dict[str, set[int]],
 ) -> dict[str, int]:
     log.info(f"removing {selected}")
     parameters = dict(model.named_parameters())
@@ -270,7 +270,6 @@ def apply_sparse_removals(
             log.info(f"removing weight {indices} from parameter {name}")
 
             parameter.reshape(-1)[index_tensor] = 0
-            already_removed.setdefault(name, set()).update(indices)
             counts[name] = len(indices)
     return counts
 
@@ -411,8 +410,8 @@ class MaskTensorRecord(BaseModel):
                 source_drop = ~source_drop
             n_to_remove = int(source_drop.sum() * x_factor)
 
-            already_removed = parameter.detach().reshape(-1).eq(0).cpu().numpy()
-            eligible_indices = np.flatnonzero(~already_removed)
+            already_zero = parameter.detach().reshape(-1).eq(0).cpu().numpy()
+            eligible_indices = np.flatnonzero(~already_zero)
             if n_to_remove > eligible_indices.size:
                 raise ValueError(
                     f"cannot remove {n_to_remove} weights from "

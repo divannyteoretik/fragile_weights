@@ -119,13 +119,11 @@ def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
     second = {item.flat_index for item in second_removals}
     assert len(first) == len(second) == 3
     assert first.isdisjoint(second)
-    assert 0 not in first and 1 not in second
     assert torch.all(adapter.second_layer.weight == 1)
     assert adapter.second_layer.bias is not None
     assert torch.all(adapter.second_layer.bias == 1)
     assert source.model_dump() == original
     replay = ToyAdapter()
-    removed: dict[str, set[int]] = {}
     for step in history[1:]:
         assert step.rm_param_stats is not None
         assert step.rm_param_stats.rm_info["0.weight"].n_removed == 3
@@ -133,7 +131,7 @@ def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
         for item in step.sparse_removed_params:
             assert item.score is None and item.gradient is None
             assert item.weight_before == 1
-        apply_sparse_removals(replay.target_model, step.sparse_removed_params, removed)
+        apply_sparse_removals(replay.target_model, step.sparse_removed_params)
     assert torch.equal(replay.first_layer.weight, adapter.first_layer.weight)
     rerandomized = randomize_result(ToyAdapter(), result, seed=18)
     assert rerandomized.validate_for_replay() == "sparse"
