@@ -1,6 +1,5 @@
+import argparse
 import subprocess
-
-import torch
 
 from fragile_weights import RESULTS_DIR
 from fragile_weights.act_based import EXPERIMENT_FAMILY
@@ -16,6 +15,15 @@ from fragile_weights.act_based.w_selection_algorithms import get_zeroing_weights
 from fragile_weights.common import util
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--device-map", choices=["cuda", "auto", "cpu", "mps"], default="auto"
+    )
+    parser.add_argument(
+        "--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16"
+    )
+    args = parser.parse_args()
+
     model_arr = [
         "gpt2",
         "HuggingFaceTB/SmolLM2-135M",
@@ -48,17 +56,18 @@ if __name__ == "__main__":
 
     config_base = {
         "model": model_arr,
-        "n_iterations": [3],
+        "n_iterations": [10],
         "n_samples": [25],
         "la_layer_type": layer_type_dict_linear_and_norms,
         "block_selection": ["all"],
         "get_activations_fn": {"topk_la": get_topk_activations},
         "get_weights_fn": {"zeroing_la": get_zeroing_weights},
         "input_tokens_type": input_tokens_type_dict,
-        "dtype": {"bf16": torch.bfloat16},
         "maxtoken_only": [True],
-        "topk_k_per_iter": [10],
+        "topk_k_per_iter": [1],
         "get_biases": [False],  # remove the same amount of weights on nets w/wo biases
+        "device_map": [args.device_map],
+        "dtype": [args.dtype],
     }
 
     config_linear = {
@@ -81,18 +90,25 @@ if __name__ == "__main__":
             return
 
         seed_arr = [str(seed) for seed in range(2)]
-        subprocess.run(
-            [
-                "uv",
-                "run",
-                "-m",
-                "fragile_weights.act_based.randomize_experiments",
-                str(result_fname),
-                "--seeds",
-            ]
-            + seed_arr,
-            check=True,
-        )
+        for rand_x in [1, 2]:
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "-m",
+                    "fragile_weights.act_based.randomize_experiments",
+                    str(result_fname),
+                    "--randomize-x-factor",
+                    str(rand_x),
+                    "--device-map",
+                    args.device_map,
+                    "--dtype",
+                    args.dtype,
+                    "--seeds",
+                ]
+                + seed_arr,
+                check=True,
+            )
 
     zeroing_grid_search_dict = get_gridsearch_dict(config_linear_and_norms)
     util.grid_search_named(zeroing_grid_search_dict, util.nothing)

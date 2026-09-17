@@ -1,5 +1,6 @@
 import dataclasses
 import enum
+import hashlib
 import json
 import logging
 import math
@@ -290,6 +291,7 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
         "optimizer": "opt",
         "modify_criteria": "mcrit",
         "modify_params": "mparams",
+        "randomize_x_factor": "rand_x",
     }
     short_named_params = {}
     for k, v in named_params.items():
@@ -305,6 +307,9 @@ def get_short_fname_from_named_params(named_params: dict[str, str]) -> str:
     experiment_str_parts = map(lambda x: f"{x[0]}={x[1]}", short_named_params.items())
 
     res = "__".join(sorted(experiment_str_parts))
+    if len(res) >= 240:
+        hash = hashlib.sha256(res.encode()).hexdigest()
+        res = f"{res[:200]}___hash={hash[:8]}"
     return res
 
 

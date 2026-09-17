@@ -5,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from numpy.typing import NDArray
 from transformers import AutoTokenizer
 
 from fragile_weights.act_based.core import InferenceInfo, WeightInfo
@@ -24,19 +23,21 @@ from fragile_weights.config.dataset_configs import (
 from fragile_weights.config.global_config import SAVE_LA_INPUTS_AND_WEIGHTS
 
 
-# TODO?: re-use the compute_la_dynamics function
+# it will be very slow on thousands of weights, but it's simple
 def compute_random_dynamics(
     model_wrapper: ModelWrapper,
     model_inputs,
     inference_infos: list[InferenceInfo] | list[dict],
     transform_weights_fn=None,
     eval_fn=None,
-    randomize_first_dim=True,
-    randomize_second_dim=True,
     seed=0,
+    randomize_x_factor=1,
+    re_eval_zeroth=False,
 ):
     if not callable(transform_weights_fn):
         raise ValueError("transform_weights_fn must be callable")
+    if randomize_x_factor < 1:
+        raise ValueError("randomize_x_factor must be at least 1")
     if not inference_infos:
         raise ValueError("inference_infos must contain a baseline result")
     # Work on independent dictionaries for both live and loaded experiment records.
@@ -46,127 +47,57 @@ def compute_random_dynamics(
 
     # the first result without removed weights is the same as the original one
     random_inference_infos = [inference_infos[0]]
+    if re_eval_zeroth and eval_fn is None:
+        raise ValueError("eval_fn is required when re_eval_zeroth=True")
+    if re_eval_zeroth and eval_fn is not None:
+        eval_results = eval_fn(model_wrapper._model_original)
+        baseline = random_inference_infos[0]
+        if isinstance(baseline, InferenceInfo):
+            baseline.eval_results = eval_results
+        else:
+            baseline["eval_results"] = eval_results
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    # we generate random indices in batches since generating them one by one
-    # takes too much time when we remove thousands of weights
+
+    used_random_idxs: dict[tuple[str, str], set[int]] = {}
+    available_counts: dict[tuple[str, str], int] = {}
     for iteration, iinfo in enumerate(inference_infos[1:]):
         log.info(f"========== Iteration {iteration} ==========")
+        randomized_weights = []
 
-        la_layer_names = [
-            la["layer_name"] for la in iinfo["activation_info"]["large_activations"]
-        ]
-        wb_shapes = {}
-        for la in iinfo["activation_info"]["large_activations"]:
-            layer = model_wrapper.get_layer_by_name(la["layer_name"])
-            wb_shapes[la["layer_name"]] = {
-                "weight": layer.weight.shape,
-                "bias": layer.bias.shape
-                if hasattr(layer, "bias") and layer.bias is not None
-                else None,
-            }
+        for source_wi in iinfo["weights_removed"]:
+            layer = model_wrapper.get_layer_by_name(source_wi["layer_name"])
+            parameter = getattr(layer, source_wi["type"])
+            key = (source_wi["layer_name"], source_wi["type"])
+            used = used_random_idxs.setdefault(key, set())
+            available_counts.setdefault(key, int(torch.count_nonzero(parameter).item()))
 
-        n_wb_removed_dict = {
-            l_name: {"weight": 0, "bias": 0} for l_name in la_layer_names
-        }
-        for wi in iinfo["weights_removed"]:
-            n_wb_removed_dict[wi["layer_name"]][wi["type"]] += 1
+            for _ in range(randomize_x_factor):
+                if available_counts[key] == 0:
+                    raise ValueError(f"no weights left to remove from {key}")
 
-        _n_total_weights_removed = len(iinfo["weights_removed"])
+                while True:
+                    flat_idx = int(np.random.randint(parameter.numel()))
+                    if flat_idx not in used and parameter.reshape(-1)[flat_idx] != 0:
+                        break
 
-        wb_random_idxs: dict[str, dict[str, NDArray[np.int64]]] = {
-            l_name: {} for l_name in la_layer_names
-        }
-        for l_name in la_layer_names:
-            n_wb_removed = n_wb_removed_dict[l_name]
-            if n_wb_removed["weight"] > 0:
-                weight_shape = wb_shapes[l_name]["weight"]
-                if weight_shape is None:
-                    raise ValueError(f"{l_name}: cannot randomize absent weights")
-                w1_max_idx = weight_shape[0]
-                w1_idxs = np.random.randint(0, w1_max_idx, (n_wb_removed["weight"],))
-                if len(weight_shape) > 1:
-                    w2_max_idx = weight_shape[1]
-                    w2_idxs = np.random.randint(
-                        0, w2_max_idx, (n_wb_removed["weight"],)
-                    )
-                    wb_random_idxs[l_name]["weight"] = np.stack(
-                        (w1_idxs, w2_idxs), axis=1
-                    )
-                else:
-                    wb_random_idxs[l_name]["weight"] = w1_idxs
-            if n_wb_removed["bias"] > 0:
-                bias_shape = wb_shapes[l_name]["bias"]
-                if bias_shape is None or len(bias_shape) != 1:
-                    raise ValueError(f"{l_name}: expected a one-dimensional bias")
-                wb_random_idxs[l_name]["bias"] = np.random.randint(
-                    0, bias_shape[0], (n_wb_removed["bias"],)
+                used.add(flat_idx)
+                available_counts[key] -= 1
+                idx_tuple = tuple(
+                    int(i) for i in np.unravel_index(flat_idx, parameter.shape)
                 )
+                idx = idx_tuple[0] if parameter.ndim == 1 else idx_tuple
 
-        cur_rand_idx_dict = {
-            l_name: {"weight": 0, "bias": 0} for l_name in la_layer_names
-        }
-        for i, wi in enumerate(iinfo["weights_removed"]):
-            layer = model_wrapper.get_layer_by_name(wi["layer_name"])
-            new_wi = copy.deepcopy(wi)
+                new_wi = copy.deepcopy(source_wi)
+                new_wi["idx"] = idx
+                new_wi["activation_idx"] = tuple(new_wi["activation_idx"])
+                new_wi["weight_value"] = parameter[idx].detach().cpu()
+                randomized_weights.append(new_wi)
+                transform_weights_fn(model_wrapper, [WeightInfo(**new_wi)])
 
-            idx = util.convert_to_serializable(wi["idx"])
-            if hasattr(idx, "__len__"):
-                if len(wi["idx"]) == 2:
-                    cur_idx_idx = cur_rand_idx_dict[wi["layer_name"]]["weight"]
-                    rand_idx1, rand_idx2 = wi["idx"]
-                    if randomize_first_dim:
-                        rand_idx1 = wb_random_idxs[wi["layer_name"]][wi["type"]][
-                            cur_idx_idx
-                        ][0]
-                    if randomize_second_dim:
-                        rand_idx2 = wb_random_idxs[wi["layer_name"]][wi["type"]][
-                            cur_idx_idx
-                        ][1]
-                    new_wi["idx"] = (rand_idx1, rand_idx2)
-                    new_wi["weight_value"] = getattr(layer, wi["type"])[new_wi["idx"]]
-                    cur_rand_idx_dict[wi["layer_name"]][wi["type"]] += 1
-                elif len(wi["idx"]) == 1:
-                    rand_idx1 = wi["idx"][0]
-                    cur_idx_idx = cur_rand_idx_dict[wi["layer_name"]][wi["type"]]
-                    if randomize_first_dim or randomize_second_dim:
-                        rand_idx1 = wb_random_idxs[wi["layer_name"]][wi["type"]][
-                            cur_idx_idx
-                        ]
-                    new_wi["idx"] = rand_idx1
-
-                    cur_rand_idx_dict[wi["layer_name"]][wi["type"]] += 1
-                    new_wi["weight_value"] = getattr(layer, wi["type"])[rand_idx1]
-            else:
-                if randomize_first_dim or randomize_second_dim:
-                    cur_idx_idx = cur_rand_idx_dict[wi["layer_name"]][wi["type"]]
-                    rand_idx1 = wb_random_idxs[wi["layer_name"]][wi["type"]][
-                        cur_idx_idx
-                    ]
-                    new_wi["idx"] = rand_idx1
-                    log.info(
-                        f"layer name: {wi['layer_name']}, type: {wi['type']}, "
-                        f"shape: {getattr(layer, wi['type']).shape}, {rand_idx1=}"
-                    )
-                    new_wi["weight_value"] = getattr(layer, wi["type"])[rand_idx1]
-                    cur_rand_idx_dict[wi["layer_name"]][wi["type"]] += 1
-
-            new_idx = new_wi["idx"]
-            if isinstance(new_idx, (list, tuple)):
-                new_idx = tuple(int(i) for i in new_idx)
-                if len(new_idx) == 1:
-                    new_idx = new_idx[0]
-            else:
-                new_idx = int(new_idx)
-            new_wi["idx"] = new_idx
-            new_wi["activation_idx"] = tuple(new_wi["activation_idx"])
-            new_wi["weight_value"] = getattr(layer, wi["type"])[new_idx].detach().cpu()
-            iinfo["weights_removed"][i] = new_wi
-
-        log.info(f"len(iinfo['weights_removed']): {len(iinfo['weights_removed'])}")
-        w_removed_arr = [WeightInfo(**winfo) for winfo in iinfo["weights_removed"]]
-        transform_weights_fn(model_wrapper, w_removed_arr)
+        iinfo["weights_removed"] = randomized_weights
+        log.info(f"len(iinfo['weights_removed']): {len(randomized_weights)}")
 
         eval_results = {}
         if eval_fn is not None:
@@ -188,30 +119,64 @@ def compute_random_dynamics(
 
 def get_rand_maxactivation_dynamics(
     fpath: Path,
-    randomize_first_dim=True,
-    randomize_second_dim=False,
     use_eval_tasks_from_global_config=True,
     transform_weights_fn=None,
     seed=0,
     skip_repeated_experiments=True,
+    randomize_x_factor=1,
+    device_map=None,
+    dtype=None,
 ):
+    if randomize_x_factor < 1:
+        raise ValueError("randomize_x_factor must be at least 1")
+
     experiment_data = util.load_lz4_msgpack_obj(fpath)
     experiment_data = util.convert_to_serializable(experiment_data)
     inference_infos = experiment_data["inference_infos"]
     experiment_info = experiment_data["info"]
     first_iinfo = inference_infos[0]
 
-    experiment_info["experiment_params"]["rand_d1"] = randomize_first_dim
-    experiment_info["experiment_params"]["rand_d2"] = randomize_second_dim
-    experiment_info["experiment_params"]["seed"] = seed
+    eparams = experiment_info["experiment_params"]
+    eparams_names = experiment_info["experiment_params_names"]
 
-    experiment_info["experiment_params_names"]["rand_d1"] = randomize_first_dim
-    experiment_info["experiment_params_names"]["rand_d2"] = randomize_second_dim
-    experiment_info["experiment_params_names"]["seed"] = seed
+    re_eval_zeroth = False
 
-    fname_base = util.get_short_fname_from_named_params(
-        experiment_info["experiment_params_names"]
-    )
+    if device_map is None:
+        device_map = eparams["device_map"]
+    if dtype is None:
+        dtype = eparams["dtype"]
+
+    dmap_orig = eparams["device_map"]
+    if device_map is not None and dmap_orig != device_map:
+        log.warning("=" * 100)
+        log.warning(
+            f"the original experiment was perormed on {dmap_orig}, "
+            f"randomizing on {device_map}; results may be incomparable"
+        )
+        log.warning("=" * 100)
+        re_eval_zeroth = True
+
+    dtype_orig = eparams["dtype"]
+    if dtype is not None and dtype_orig != dtype:
+        log.warning("=" * 100)
+        log.warning(
+            f"the original experiment was perormed on {dtype_orig}, "
+            f"randomizing on {dtype}; results may be incomparable"
+        )
+        log.warning("=" * 100)
+        re_eval_zeroth = True
+
+    eparams["seed"] = seed
+    eparams["randomize_x_factor"] = randomize_x_factor
+    eparams["device_map"] = device_map
+    eparams["dtype"] = dtype
+
+    eparams_names["seed"] = seed
+    eparams_names["randomize_x_factor"] = randomize_x_factor
+    eparams_names["device_map"] = device_map
+    eparams_names["dtype"] = dtype
+
+    fname_base = util.get_short_fname_from_named_params(eparams_names)
 
     res_dir = fpath.parent
     result_fpath = res_dir / f"{fname_base}.msgpack.lz4"
@@ -231,12 +196,12 @@ def get_rand_maxactivation_dynamics(
         raise TypeError(f"Unsupported model_inputs_type_val: {model_inputs_type_val}")
 
     input_tokens = get_calib_input_tokens(tokenizer, model_inputs)
-    model_wrapper = ModelWrapper(checkpoint, device_map="sequential")
+    model_wrapper = ModelWrapper(checkpoint, device_map=device_map, dtype=dtype)
     model = model_wrapper._model_original
     device = next(model.parameters()).device
     input_tokens_tensor = torch.tensor([input_tokens], device=device)
     model_inputs = {"input_ids": input_tokens_tensor}
-    n_samples = experiment_info["experiment_params"]["n_samples"]
+    n_samples = eparams["n_samples"]
 
     def eval_fn(some_model):
         if use_eval_tasks_from_global_config:
@@ -270,10 +235,12 @@ def get_rand_maxactivation_dynamics(
         inference_infos,
         eval_fn=eval_fn,
         seed=seed,
-        randomize_first_dim=randomize_first_dim,
-        randomize_second_dim=randomize_second_dim,
         transform_weights_fn=transform_weights_fn,
+        randomize_x_factor=randomize_x_factor,
+        re_eval_zeroth=re_eval_zeroth,
     )
+
+    del model_wrapper
 
     if not SAVE_LA_INPUTS_AND_WEIGHTS:
         print("removing weights and inputs")
@@ -292,10 +259,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("experiment_fpaths", type=Path, nargs="+")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0])
+    parser.add_argument("--randomize-x-factor", "--x-factor", type=int, default=1)
     parser.add_argument(
         "--force", action="store_true", help="recompute existing randomized runs"
     )
+    parser.add_argument(
+        "--device-map", choices=["cuda", "auto", "cpu", "mps"], default=None
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=["float32", "float16", "bfloat16"],
+        default=None,
+    )
     args = parser.parse_args()
+    if args.randomize_x_factor < 1:
+        parser.error("--randomize-x-factor must be at least 1")
     transform_weights_fn = ModelWrapper.remove_weights
     experiment_fname_arr = args.experiment_fpaths
     for experiment_fname in experiment_fname_arr:
@@ -305,4 +283,7 @@ if __name__ == "__main__":
                 transform_weights_fn=transform_weights_fn,
                 seed=seed,
                 skip_repeated_experiments=not args.force,
+                randomize_x_factor=args.randomize_x_factor,
+                device_map=args.device_map,
+                dtype=args.dtype,
             )

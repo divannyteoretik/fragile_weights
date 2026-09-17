@@ -166,6 +166,8 @@ def get_base_grid_search_dict(config: dict | None = None):
         "input_tokens_type": input_tokens_type_dict,
         "dtype": dtype_dict,
     }
+    if "device_map" in config:
+        base_grid_search_dict["device_map"] = config["device_map"]
     return base_grid_search_dict
 
 

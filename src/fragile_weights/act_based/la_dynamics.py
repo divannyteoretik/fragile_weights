@@ -122,7 +122,12 @@ def get_activations_info(
             f"model_wrapper.model.device: {model_wrapper.model.device}; "
             f"inputs device: {model_inputs['input_ids'].device}"
         )
-        _ = model_wrapper._model_original(**model_inputs)
+        # Activation selection only needs transformer-block outputs. Calling the
+        # causal-LM wrapper also computes the vocabulary projection, which is
+        # unnecessary here and can trigger Accelerate/SGEMV crashes for
+        # single-token float32 CPU inputs on Apple Silicon.
+        activation_model = model_wrapper._model_original.base_model
+        _ = activation_model(**model_inputs)
 
     model_activation_data = ModelActivationData(
         model_wrapper,
@@ -336,7 +341,13 @@ def compute_and_save_la_dynamics(
 
     input_tokens = get_calib_input_tokens(tokenizer, input_tokens_type)
 
-    model_wrapper = ModelWrapper(checkpoint, device_map="sequential")
+    device_map = experiment_params.get("device_map", "sequential")
+    dtype = experiment_params.get("dtype", "bfloat16")
+    log.info("=" * 100)
+    log.info(f"device_map: {device_map}")
+    log.info(f"dtype: {dtype}")
+    log.info("=" * 100)
+    model_wrapper = ModelWrapper(checkpoint, device_map=device_map, dtype=dtype)
     model = model_wrapper._model_original
     device = next(model.parameters()).device
 
