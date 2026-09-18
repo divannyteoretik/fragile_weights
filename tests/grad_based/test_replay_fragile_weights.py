@@ -59,7 +59,7 @@ def make_source(model: nn.Module) -> FragileWeightsLaunchResult:
                     else [
                         {
                             "parameter_info": info,
-                            "flat_index": iteration - 1,
+                            "index": [0, iteration - 1],
                             "score": 1.0,
                             "gradient": 1.0,
                             "weight_before": 1.0,
@@ -91,10 +91,10 @@ def test_exact_sparse_replay_uses_recorded_removals():
         {"zeros": 2},
     ]
     assert [
-        step.sparse_removed_params[0].flat_index
+        step.sparse_removed_params[0].index
         for step in result.history[1:]
         if step.sparse_removed_params
-    ] == [0, 1]
+    ] == [(0, 0), (0, 1)]
 
 
 def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
@@ -115,8 +115,8 @@ def test_randomization_scales_counts_stays_in_tensor_and_does_not_repeat():
     second_removals = history[2].sparse_removed_params
     assert first_removals is not None
     assert second_removals is not None
-    first = {item.flat_index for item in first_removals}
-    second = {item.flat_index for item in second_removals}
+    first = {item.index for item in first_removals}
+    second = {item.index for item in second_removals}
     assert len(first) == len(second) == 3
     assert first.isdisjoint(second)
     assert torch.all(adapter.second_layer.weight == 1)

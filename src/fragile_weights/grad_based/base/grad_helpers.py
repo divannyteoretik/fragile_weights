@@ -31,7 +31,7 @@ class WeightInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     parameter_info: ParameterInfo
-    flat_index: int
+    index: tuple[int, ...]
     # Random removals have no computed score or gradient.
     score: float | None
     gradient: float | None
@@ -162,7 +162,9 @@ def select_sparse_global_topk(
                 selected.append(
                     WeightInfo(
                         parameter_info=parameter_infos[name],
-                        flat_index=flat_index,
+                        index=tuple(
+                            map(int, np.unravel_index(flat_index, parameter.shape))
+                        ),
                         score=float(score),
                         gradient=float(gradient.reshape(-1)[flat_index]),
                         weight_before=float(parameter.detach().reshape(-1)[flat_index]),
@@ -230,7 +232,9 @@ def apply_sparse_removals_randomized(
                         removed_weights.append(
                             WeightInfo(
                                 parameter_info=item.parameter_info,
-                                flat_index=idx,
+                                index=tuple(
+                                    map(int, np.unravel_index(idx, parameter.shape))
+                                ),
                                 score=None,
                                 gradient=None,
                                 weight_before=prev_val,
@@ -258,18 +262,16 @@ def apply_sparse_removals(
     log.info(f"removing {selected}")
     parameters = dict(model.named_parameters())
     counts: dict[str, int] = {}
-    grouped: dict[str, list[int]] = {}
+    grouped: dict[str, list[tuple[int, ...]]] = {}
     for item in selected:
-        grouped.setdefault(item.parameter_name, []).append(item.flat_index)
+        grouped.setdefault(item.parameter_name, []).append(item.index)
     with torch.no_grad():
         for name, indices in grouped.items():
             parameter = parameters[name]
-            index_tensor = torch.tensor(
-                indices, device=parameter.device, dtype=torch.long
-            )
             log.info(f"removing weight {indices} from parameter {name}")
 
-            parameter.reshape(-1)[index_tensor] = 0
+            for index in indices:
+                parameter[index] = 0
             counts[name] = len(indices)
     return counts
 
