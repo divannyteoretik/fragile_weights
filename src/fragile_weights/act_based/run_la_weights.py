@@ -53,11 +53,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--layer-type", default="norm")
 
-    parser.add_argument(
-        "--acc-tasks",
-        default=None,
-        help="Comma-separated evaluation tasks; pass an empty string to disable.",
-    )
+    parser.add_argument("--accuracy-tasks", nargs="*", default=LLM_EVAL_ACC_TASKS)
+
     parser.add_argument("--eval-samples", type=int, default=25)
     parser.add_argument("--eval-batch-size", type=int, default=1)
 
@@ -117,7 +114,7 @@ if __name__ == "__main__":
             some_model,
             tokenizer=tokenizer,
             n_samples=args.eval_samples,
-            acc_tasks=parse_acc_tasks(args.acc_tasks),
+            acc_tasks=args.accuracy_tasks,
             ppl_tasks=eval_tasks,
         )
 
