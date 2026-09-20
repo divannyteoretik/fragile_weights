@@ -1,4 +1,3 @@
-from collections import defaultdict
 from functools import partial
 from typing import Any, Callable
 
@@ -26,40 +25,8 @@ EXCLUDED_NAME_SUBSTRINGS = [
     # "lm_head"
 ]
 
-DEFAULT_TOKENDIM_MAP = defaultdict(lambda: 1)
-DEFAULT_TOKENDIM_MAP["gemma3_text"] = -2
-
 DimReductionFn = Callable[[str, str, torch.Tensor], torch.Tensor]
 ActivationForwardFn = Callable[[nn.Module, Any], Any]
-
-
-def transformer_dim_reduction(
-    model_name: str, module_name: str, activations: torch.Tensor
-) -> torch.Tensor:
-    """Reduce batch/token axes while retaining activation coordinates.
-
-    Transformer activations generally use `[batch, token, feature]`. Four-
-    dimensional q/k activations use `[batch, head, token, feature]` in Gemma
-    3 and `[batch, token, head, feature]` in the other supported families.
-    """
-    if activations.ndim < 2:
-        raise ValueError(
-            f"expected at least 2 dimensions for {module_name}, "
-            f"got shape {tuple(activations.shape)}"
-        )
-    if activations.ndim == 2:
-        reduce_dims = (0,)
-    elif activations.ndim == 3:
-        reduce_dims = (0, 1)
-    elif activations.ndim == 4:
-        token_dim = DEFAULT_TOKENDIM_MAP[model_name] % activations.ndim
-        reduce_dims = (0, token_dim)
-    else:
-        raise ValueError(
-            f"no default activation layout for {module_name} with shape "
-            f"{tuple(activations.shape)}"
-        )
-    return activations.abs().amax(dim=reduce_dims)
 
 
 def batch_reduction_fn(

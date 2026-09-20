@@ -16,8 +16,9 @@ from fragile_weights.act_based.core import (
 )
 from fragile_weights.act_based.input_tokens_type import (
     InputTokensType,
-    get_calib_input_tokens,
+    get_calib_model_inputs,
 )
+from fragile_weights.act_based.la_selection_algorithms import get_topk_activations
 from fragile_weights.act_based.layer_selection import SimpleLayerSelection
 from fragile_weights.act_based.model_activation_data import ModelActivationData
 from fragile_weights.act_based.model_wrapper import ModelWrapper
@@ -25,6 +26,7 @@ from fragile_weights.common import util
 from fragile_weights.common.llm_util import eval_ppl_and_acc
 from fragile_weights.common.util import log
 from fragile_weights.config.dataset_configs import (
+    CALIB_CODEPARROT_PARAMS,
     LLM_EVAL_ACC_TASKS,
     LLM_EVAL_PPL_TASKS,
 )
@@ -207,8 +209,7 @@ def compute_la_dynamics(
         get_activations_fn=get_activations_fn,
     )
 
-    # working with a single batch only is supported
-    input_tokens_as_list = model_inputs["input_ids"][0].tolist()
+    input_tokens_as_list = model_inputs["input_ids"].tolist()
 
     inference_infos.append(
         InferenceInfo(
@@ -339,7 +340,40 @@ def compute_and_save_la_dynamics(
 
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
 
-    input_tokens = get_calib_input_tokens(tokenizer, input_tokens_type)
+    calib_input_params = None
+    if input_tokens_type == InputTokensType.CODEPARROT_DATASET:
+        calib_input_params = replace(
+            CALIB_CODEPARROT_PARAMS,
+            n_samples=int(
+                experiment_params.get(
+                    "calib_samples", CALIB_CODEPARROT_PARAMS.n_samples or 1
+                )
+            ),
+            max_length=int(
+                experiment_params.get(
+                    "calib_max_length", CALIB_CODEPARROT_PARAMS.max_length
+                )
+            ),
+        )
+    model_inputs = get_calib_model_inputs(
+        tokenizer,
+        input_tokens_type,
+        llm_dataloader_params=calib_input_params,
+    )
+    batch_size = int(model_inputs["input_ids"].shape[0])
+    if batch_size > 1:
+        if process_maxtoken_only:
+            raise ValueError("maxtoken_only is not supported with multiple sequences")
+        if experiment_params["get_activations_fn"] is not get_topk_activations:
+            raise ValueError(
+                "multiple sequences are supported only by get_topk_activations"
+            )
+        if not bool(model_inputs["attention_mask"].bool().all().item()):
+            raise ValueError(
+                "batched activation calibration currently requires equal-length, "
+                "unpadded sequences; lower calib_max_length or add mask-aware "
+                "reduction"
+            )
 
     device_map = experiment_params.get("device_map", "sequential")
     dtype = experiment_params.get("dtype", "bfloat16")
@@ -351,8 +385,7 @@ def compute_and_save_la_dynamics(
     model = model_wrapper._model_original
     device = next(model.parameters()).device
 
-    input_tokens_tensor = torch.tensor([input_tokens], device=device)
-    model_inputs = {"input_ids": input_tokens_tensor}
+    model_inputs = {name: tensor.to(device) for name, tensor in model_inputs.items()}
 
     n_samples = experiment_params["n_samples"]
 

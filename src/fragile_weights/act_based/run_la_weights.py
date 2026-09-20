@@ -1,13 +1,12 @@
 import argparse
 from dataclasses import replace
 
-import torch
 from transformers import AutoTokenizer
 
 from fragile_weights.act_based.core import LALayerType
 from fragile_weights.act_based.input_tokens_type import (
     InputTokensType,
-    get_calib_input_tokens,
+    get_calib_model_inputs,
 )
 from fragile_weights.act_based.la_dynamics import compute_la_dynamics
 from fragile_weights.act_based.la_selection_algorithms import LA_SELECTION_FN_DICT
@@ -17,6 +16,7 @@ from fragile_weights.act_based.model_wrapper import ModelWrapper
 from fragile_weights.act_based.w_selection_algorithms import WEIGHT_FN_DICT
 from fragile_weights.common.llm_util import eval_ppl_and_acc, get_llm_input_device
 from fragile_weights.config.dataset_configs import (
+    CALIB_CODEPARROT_PARAMS,
     LLM_EVAL_ACC_TASKS,
     LLM_EVAL_PPL_TASKS,
 )
@@ -52,6 +52,12 @@ if __name__ == "__main__":
         default="BOS_OR_0",
     )
     parser.add_argument("--layer-type", default="norm")
+    parser.add_argument(
+        "--calib-samples",
+        type=int,
+        default=CALIB_CODEPARROT_PARAMS.n_samples,
+    )
+    parser.add_argument("--calib-max-length", type=int, default=256)
 
     parser.add_argument("--accuracy-tasks", nargs="*", default=LLM_EVAL_ACC_TASKS)
 
@@ -67,11 +73,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--maxtoken-only",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Select activations only at the token with the largest magnitude.",
     )
 
     args = parser.parse_args()
+    if args.calib_samples <= 0:
+        parser.error("--calib-samples must be positive")
+    if args.calib_max_length <= 0:
+        parser.error("--calib-max-length must be positive")
 
     try:
         layer_type = LAYERTYPE_DICT[args.layer_type]
@@ -95,14 +105,41 @@ if __name__ == "__main__":
         weight_fn_params["n_topk_weights"] = args.wgt_topk
 
     input_tokens_type = InputTokensType[args.input_type]
+    multiple_sequences = (
+        input_tokens_type == InputTokensType.CODEPARROT_DATASET
+        and args.calib_samples > 1
+    )
+    if multiple_sequences and args.maxtoken_only:
+        parser.error("--maxtoken-only is not supported with multiple sequences")
+    if multiple_sequences and args.act_fn != "topk":
+        parser.error("multiple sequences are supported only with --act-fn topk")
+
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model_wrapper = ModelWrapper(
         args.model, dtype=args.dtype, device_map=args.device_map
     )
-    input_tokens = get_calib_input_tokens(tokenizer, input_tokens_type)
+    calib_input_params = None
+    if input_tokens_type == InputTokensType.CODEPARROT_DATASET:
+        calib_input_params = replace(
+            CALIB_CODEPARROT_PARAMS,
+            n_samples=args.calib_samples,
+            max_length=args.calib_max_length,
+        )
+    model_inputs = get_calib_model_inputs(
+        tokenizer,
+        input_tokens_type,
+        llm_dataloader_params=calib_input_params,
+    )
+    if model_inputs["input_ids"].shape[0] > 1 and not bool(
+        model_inputs["attention_mask"].bool().all().item()
+    ):
+        parser.error(
+            "batched activation calibration requires equal-length, unpadded "
+            "sequences; lower --calib-max-length"
+        )
     input_device = get_llm_input_device(model_wrapper._model_original)
     model_inputs = {
-        "input_ids": torch.tensor([input_tokens], device=input_device),
+        name: tensor.to(input_device) for name, tensor in model_inputs.items()
     }
 
     def eval_fn(some_model):

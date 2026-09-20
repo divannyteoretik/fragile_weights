@@ -326,7 +326,7 @@ class WeightInfo:
 # in previous iterations
 @dataclass
 class InferenceInfo:
-    input_tokens: list[int]
+    input_tokens: list[int] | list[list[int]]
     eval_results: dict
     cumulative_time_taken: float
     weights_removed: list[WeightInfo]

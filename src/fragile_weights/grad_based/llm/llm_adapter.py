@@ -21,6 +21,7 @@ from fragile_weights.common.llm_util import (
     llm_loss,
     make_llm_padded_dataloader,
     perplexity,
+    transformer_dim_reduction,
 )
 from fragile_weights.common.util import log
 from fragile_weights.config.dataset_configs import (
@@ -29,7 +30,6 @@ from fragile_weights.config.dataset_configs import (
     LLM_EVAL_ACC_TASKS,
     LLM_EVAL_PPL_TASKS,
 )
-from fragile_weights.grad_based.base.act_helpers import transformer_dim_reduction
 from fragile_weights.grad_based.base.model_adapter import BaseModelAdapter
 from fragile_weights.grad_based.base.parameter_filters import ParamFilter
 

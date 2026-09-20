@@ -12,7 +12,9 @@ from fragile_weights.act_based import (
 )
 from fragile_weights.act_based.core import LALayerType, SingleLargeActivationInfo
 from fragile_weights.act_based.la_selection_algorithms import (
+    _recover_full_activation_idx,
     get_activations_over_threshold,
+    get_topk_activations,
     get_topk_activations_first_large_layer,
 )
 from fragile_weights.act_based.layer_selection import LayerSelection
@@ -45,7 +47,9 @@ def make_data(monkeypatch, *, with_bias=False):
         "biases": {"proj": bias},
         "inputs": {"proj": inputs},
     }
-    wrapper = SimpleNamespace(experts_info=None, get_tokendim=lambda ndim: 1)
+    wrapper = SimpleNamespace(
+        experts_info=None, model_type="gpt2", get_tokendim=lambda ndim: 1
+    )
     return ModelActivationData(wrapper, [hook])
 
 
@@ -81,6 +85,49 @@ def test_selection_uses_layer_data_and_public_selection_api(monkeypatch, selecti
     first = get_topk_activations_first_large_layer(data, False, 1, selection)
     assert len(first) == 1
     assert first[0].idx == (0, 0, 1)
+
+
+def test_topk_activations_reduces_batch_and_token_dims(monkeypatch):
+    monkeypatch.setattr(model_activation_data, "LOG_MAX_ACTIVATION_INFO", False)
+    inputs = torch.tensor(
+        [
+            [[10.0, 1.0], [9.0, 2.0]],
+            [[8.0, 20.0], [7.0, 3.0]],
+        ]
+    )
+    weights = torch.eye(2)
+    hook = {
+        "activations": {"proj": inputs @ weights.T},
+        "sublayers": {"proj": [LALayerType.MLP_DOWN]},
+        "w_transposed": {"proj": True},
+        "weights": {"proj": weights},
+        "biases": {"proj": None},
+        "inputs": {"proj": inputs},
+    }
+    wrapper = SimpleNamespace(
+        experts_info=None, model_type="gpt2", get_tokendim=lambda ndim: 1
+    )
+    data = ModelActivationData(wrapper, [hook])
+
+    activations = get_topk_activations(data, False, 2)
+
+    assert [activation.idx for activation in activations] == [
+        (1, 0, 1),
+        (0, 0, 0),
+    ]
+    assert torch.equal(activations[0].inputs, torch.tensor([8.0, 20.0]))
+    selected = get_topk_maxinput_weights(activations, 1)
+    assert selected[0].idx == (1, 1)
+
+
+def test_full_index_recovery_supports_four_dimensional_layouts():
+    gemma = torch.zeros(2, 3, 5, 4)
+    gemma[1, 2, 3, 1] = -10
+    assert _recover_full_activation_idx(gemma, (2, 1), (0, 2)) == (1, 2, 3, 1)
+
+    qwen = torch.zeros(2, 5, 3, 4)
+    qwen[1, 4, 2, 1] = -10
+    assert _recover_full_activation_idx(qwen, (2, 1), (0, 1)) == (1, 4, 2, 1)
 
 
 def test_deduplication_handles_missing_negative_token_dims_and_experts():
@@ -153,6 +200,14 @@ def test_dataloader_batch_size_is_part_of_params(monkeypatch):
     assert calls[0][0].batch_size == 3
     assert calls[0][1] == "cpu"
     assert params.batch_size == 1
+
+    model_inputs = input_tokens_type.get_calib_model_inputs(
+        None,
+        input_tokens_type.InputTokensType.CODEPARROT_DATASET,
+        llm_dataloader_params=params,
+    )
+    assert model_inputs["input_ids"].shape == (3, 2)
+    assert model_inputs["attention_mask"].shape == (3, 2)
 
 
 def test_random_dynamics_requires_transform():

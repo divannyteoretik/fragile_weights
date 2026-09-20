@@ -26,34 +26,34 @@ LLM_ADAPTER_CONFIG["accuracy_tasks"] = tuple(LLM_EVAL_ACC_TASKS)
 MASSIVE_WEIGHTS_MODELS_BROKEN = [
     "meta-llama/llama-2-7b-hf",
     "meta-llama/llama-2-13b-hf",
-    "meta-llama/llama-3-8B",
-    "meta-llama/llama-3-70B",
-    "meta-llama/llama-3.1-405B",
-    "Mistral/Mistral-7B-v0.1",
+    "meta-llama/Meta-Llama-3-8B",
+    # "meta-llama/llama-3-70B",
+    # "meta-llama/llama-3.1-405B",
+    "mistralai/Mistral-7B-v0.1",
     "microsoft/phi-3-mini-4k-instruct",
 ]
 
 MASSIVE_WEIGHTS_MODELS_INTERESTING = [
-    "Mistral/Mixtral-8x7B-v0.1",
-    "microsoft/phi-3-medium-16k-instruct",
+    # "mistralai/Mixtral-8x7B-v0.1",
+    "microsoft/phi-3-medium-4k-instruct",
     "google/gemma-2-2b",
     "google/gemma-2-9b",
-    "google/gemma-2-27b",
+    # "google/gemma-2-27b",
 ]
 
 MODELS_ARR = MASSIVE_WEIGHTS_MODELS_BROKEN + MASSIVE_WEIGHTS_MODELS_INTERESTING
 MODELS_ARR += [
     "gpt2",  # mostly for ppl
     "openai/gpt-oss-20b",
-    "meta-models/Muse-Glimmer-30B",
-    "Qwen/Qwen3.8-27B",
+    # "meta-models/Muse-Glimmer-30B",
+    # "Qwen/Qwen3.8-27B",
 ]
 
 FILTER_ARR = ["all"]
 
-N_ITERATIONS = 3
+N_ITERATIONS = 50
 
-N_RANDOM_LAUNCHES = 2
+N_RANDOM_LAUNCHES = 0
 
 SPARSE_GRID = {
     "model": MODELS_ARR,

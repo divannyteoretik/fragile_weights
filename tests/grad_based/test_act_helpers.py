@@ -1,15 +1,17 @@
 import torch
 import torch.nn as nn
 
-from fragile_weights.grad_based.base.act_helpers import (
-    ActivationTopKCollector,
+from fragile_weights.common.llm_util import (
     transformer_dim_reduction,
+    transformer_reduction_dims,
 )
+from fragile_weights.grad_based.base.act_helpers import ActivationTopKCollector
 
 
 def test_transformer_dim_reduction_covers_supported_transformer_layouts():
     two_dimensional = torch.arange(3 * 4).reshape(3, 4).float()
     reduced = transformer_dim_reduction("gpt2", "projection", two_dimensional)
+    assert transformer_reduction_dims("gpt2", "projection", two_dimensional) == (0,)
     assert reduced.shape == (4,)
     assert torch.equal(reduced, two_dimensional.abs().amax(dim=0))
 
@@ -20,11 +22,13 @@ def test_transformer_dim_reduction_covers_supported_transformer_layouts():
 
     gemma = torch.arange(2 * 3 * 5 * 4).reshape(2, 3, 5, 4).float()
     reduced = transformer_dim_reduction("gemma3_text", "q_norm", gemma)
+    assert transformer_reduction_dims("gemma3_text", "q_norm", gemma) == (0, 2)
     assert reduced.shape == (3, 4)
     assert torch.equal(reduced, gemma.abs().amax(dim=(0, 2)))
 
     qwen = torch.arange(2 * 5 * 3 * 4).reshape(2, 5, 3, 4).float()
     reduced = transformer_dim_reduction("qwen3", "q_norm", qwen)
+    assert transformer_reduction_dims("qwen3", "q_norm", qwen) == (0, 1)
     assert reduced.shape == (3, 4)
     assert torch.equal(reduced, qwen.abs().amax(dim=(0, 1)))
 

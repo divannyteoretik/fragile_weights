@@ -1,6 +1,8 @@
 import enum
 from dataclasses import replace
 
+import torch
+
 from fragile_weights.common.dataloader_params import LLMDataloaderParams
 from fragile_weights.common.llm_util import make_llm_padded_dataloader
 from fragile_weights.config.dataset_configs import CALIB_CODEPARROT_PARAMS
@@ -39,15 +41,21 @@ def _first_unpadded_sequence(input_ids, attention_mask) -> list[int]:
     return input_ids[0][attention_mask[0].bool()].tolist()
 
 
-def get_calib_input_tokens(
+def get_calib_model_inputs(
     tokenizer,
     input_tokens_type: InputTokensType,
     llm_dataloader_params: LLMDataloaderParams | None = None,
-):
-
+) -> dict[str, torch.Tensor]:
+    """Return a possibly batched calibration input for activation collection."""
     if llm_dataloader_params is not None:
         input_ids, attention_mask = _build_llm_inputs(tokenizer, llm_dataloader_params)
-        return _first_unpadded_sequence(input_ids, attention_mask)
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    if input_tokens_type == InputTokensType.CODEPARROT_DATASET:
+        input_ids, attention_mask = _build_llm_inputs(
+            tokenizer, CALIB_CODEPARROT_PARAMS
+        )
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
 
     bos_or_0 = tokenizer.bos_token_id or 0
     eos_or_0 = tokenizer.eos_token_id or 0
@@ -55,12 +63,9 @@ def get_calib_input_tokens(
     if input_tokens_type == InputTokensType.BOS_OR_0:
         input_tokens = [bos_or_0]
     elif input_tokens_type == InputTokensType.BOS_OR_0_THEN_RANGE20_THEN_EOS_OR_0:
-        input_tokens = [bos_or_0] + [*range(20)] + [eos_or_0]
-    elif input_tokens_type == InputTokensType.CODEPARROT_DATASET:
-        input_ids, attention_mask = _build_llm_inputs(
-            tokenizer, CALIB_CODEPARROT_PARAMS
-        )
-        input_tokens = _first_unpadded_sequence(input_ids, attention_mask)
+        input_tokens = [bos_or_0, *range(20), eos_or_0]
     else:
         raise ValueError(f"Unsupported input tokens type: {input_tokens_type}")
-    return input_tokens
+
+    input_ids = torch.tensor([input_tokens], dtype=torch.long)
+    return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}

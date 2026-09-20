@@ -8,12 +8,12 @@ from typing import Any, Protocol
 import torch
 import torch.nn as nn
 
+from fragile_weights.common.llm_util import transformer_dim_reduction
 from fragile_weights.common.util import log
 from fragile_weights.grad_based.base.act_helpers import (
     ActivationForwardFn,
     ActivationTopKCollector,
     DimReductionFn,
-    transformer_dim_reduction,
 )
 from fragile_weights.grad_based.base.grad_helpers import collect_loss_gradients
 from fragile_weights.grad_based.base.parameter_filters import ParamFilter

@@ -8,10 +8,6 @@ import torch
 from transformers import AutoTokenizer
 
 from fragile_weights.act_based.core import InferenceInfo, WeightInfo
-from fragile_weights.act_based.input_tokens_type import (
-    InputTokensType,
-    get_calib_input_tokens,
-)
 from fragile_weights.act_based.model_wrapper import ModelWrapper
 from fragile_weights.common import util
 from fragile_weights.common.llm_util import eval_ppl_and_acc
@@ -187,20 +183,20 @@ def get_rand_maxactivation_dynamics(
     log.info(f"experiment_data: {experiment_data.keys()}")
     checkpoint = experiment_info["experiment_params"]["model"]
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-    model_inputs_type_val = experiment_info["experiment_params"]["input_tokens_type"]
-    if isinstance(model_inputs_type_val, int):
-        model_inputs = InputTokensType(model_inputs_type_val)
-    elif isinstance(model_inputs_type_val, InputTokensType):
-        model_inputs = model_inputs_type_val
-    else:
-        raise TypeError(f"Unsupported model_inputs_type_val: {model_inputs_type_val}")
-
-    input_tokens = get_calib_input_tokens(tokenizer, model_inputs)
     model_wrapper = ModelWrapper(checkpoint, device_map=device_map, dtype=dtype)
     model = model_wrapper._model_original
     device = next(model.parameters()).device
-    input_tokens_tensor = torch.tensor([input_tokens], device=device)
-    model_inputs = {"input_ids": input_tokens_tensor}
+
+    saved_input_tokens = first_iinfo["input_tokens"]
+    if not saved_input_tokens:
+        raise ValueError("saved experiment has no calibration input tokens")
+    if isinstance(saved_input_tokens[0], int):
+        saved_input_tokens = [saved_input_tokens]
+    input_ids = torch.tensor(saved_input_tokens, device=device)
+    model_inputs = {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+    }
     n_samples = eparams["n_samples"]
 
     def eval_fn(some_model):

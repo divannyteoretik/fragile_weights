@@ -27,6 +27,43 @@ LLM_RAW_DATASET_CACHE = {}
 
 LLMBatch = dict[str, torch.Tensor]
 
+DEFAULT_TOKENDIM_MAP = {"gemma3_text": -2}
+
+
+def transformer_reduction_dims(
+    model_name: str, module_name: str, activations: torch.Tensor
+) -> tuple[int, ...]:
+    """Return batch/token dimensions for a supported transformer layout."""
+    if activations.ndim < 2:
+        raise ValueError(
+            f"expected at least 2 dimensions for {module_name}, "
+            f"got shape {tuple(activations.shape)}"
+        )
+    if activations.ndim == 2:
+        return (0,)
+    if activations.ndim == 3:
+        return (0, 1)
+    if activations.ndim == 4:
+        token_dim = DEFAULT_TOKENDIM_MAP.get(model_name, 1) % activations.ndim
+        return (0, token_dim)
+    raise ValueError(
+        f"no default activation layout for {module_name} with shape "
+        f"{tuple(activations.shape)}"
+    )
+
+
+def transformer_dim_reduction(
+    model_name: str, module_name: str, activations: torch.Tensor
+) -> torch.Tensor:
+    """Reduce batch/token axes while retaining activation coordinates.
+
+    Transformer activations generally use `[batch, token, feature]`. Four-
+    dimensional q/k activations use `[batch, head, token, feature]` in Gemma
+    3 and `[batch, token, head, feature]` in the other supported families.
+    """
+    reduce_dims = transformer_reduction_dims(model_name, module_name, activations)
+    return activations.abs().amax(dim=reduce_dims)
+
 
 def load_model(config: Mapping[str, Any] | object) -> torch.nn.Module:
     """Load a causal (or multimodal causal) model from CLI-like config."""
