@@ -14,6 +14,7 @@ TOPK_ACTIVATIONS_PER_ITER = 100
 
 # file sizes might be quite large when we save activation layers for all tokens
 class SaveActivationMode(enum.Enum):
+    NONE = "none"
     MAXTOKEN_ONLY = "maxtoken_only"
     MAX_ACROSS_TOKENS = "max_across_tokens"
     ALL_TOKENS = "all_tokens"

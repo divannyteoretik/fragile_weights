@@ -35,6 +35,7 @@ from fragile_weights.config.global_config import (
     LOG_MAX_ACTIVATION_INFO,
     SAVE_ACTIVATION_MODE,
     SAVE_LA_INPUTS_AND_WEIGHTS,
+    SaveActivationMode,
 )
 
 
@@ -42,6 +43,7 @@ def get_activations_info(
     model_wrapper: ModelWrapper,
     model_inputs,
     get_activations_fn,
+    save_activation_mode: SaveActivationMode = SAVE_ACTIVATION_MODE,
     # process_layer_activations_fn,
     # la_layers_selection: LayerSelection,
 ):
@@ -154,15 +156,16 @@ def get_activations_info(
     if LOG_MAX_ACTIVATION_INFO:
         model_activation_data.log_activations_maxabs_info()
 
-    activations_data = model_activation_data.get_all_activations_data(
-        save_activation_mode=SAVE_ACTIVATION_MODE,
-        to_cpu=True,
-    )
+    activations_data = {}
+    absmax_per_channel = None
+    if save_activation_mode != SaveActivationMode.NONE:
+        activations_data = model_activation_data.get_all_activations_data(
+            save_activation_mode=save_activation_mode,
+            to_cpu=True,
+        )
 
-    # Per-sublayer absmax-over-tokens, used by the gradient-vs-LA cross-check
-    # (fragile_grads.py). Cheap (~hidden floats per hooked sublayer) and keeps
-    # the comparison apples-to-apples with the LA pipeline's channel space.
-    absmax_per_channel = model_activation_data.compute_absmax_per_channel()
+        # Per-sublayer absmax-over-tokens, used by the gradient-vs-LA cross-check.
+        absmax_per_channel = model_activation_data.compute_absmax_per_channel()
 
     return ActivationInfo(
         large_activations=la_arr,
@@ -191,6 +194,7 @@ def compute_la_dynamics(
     transform_weights_fn=None,
     eval_fn=None,
     n_iterations=100,
+    save_activation_mode: SaveActivationMode = SAVE_ACTIVATION_MODE,
     # randomize_activations=False,
     # randomize_weights=False,
 ):
@@ -207,6 +211,7 @@ def compute_la_dynamics(
         model_wrapper=model_wrapper,
         model_inputs=model_inputs,
         get_activations_fn=get_activations_fn,
+        save_activation_mode=save_activation_mode,
     )
 
     input_tokens_as_list = model_inputs["input_ids"].tolist()
@@ -232,6 +237,7 @@ def compute_la_dynamics(
             model_wrapper=model_wrapper,
             model_inputs=model_inputs,
             get_activations_fn=get_activations_fn,
+            save_activation_mode=save_activation_mode,
         )
 
         # TODO: we might want to randomize activations and perform the rest of the
@@ -435,6 +441,9 @@ def compute_and_save_la_dynamics(
         get_activations_fn=get_activations_fn,
         get_weights_fn=get_weights_fn,
         n_iterations=n_iterations,
+        save_activation_mode=experiment_params.get(
+            "save_activation_mode", SAVE_ACTIVATION_MODE
+        ),
     )
 
     if not SAVE_LA_INPUTS_AND_WEIGHTS:

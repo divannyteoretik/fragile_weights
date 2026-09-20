@@ -15,6 +15,7 @@ from fragile_weights.act_based.w_selection_algorithms import (
     get_topk_maxinput_weights,
 )
 from fragile_weights.common import util
+from fragile_weights.config.global_config import SaveActivationMode
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -71,6 +72,7 @@ if __name__ == "__main__":
         "calib_samples": [8],
         "calib_max_length": [255],
         "maxtoken_only": [False],
+        "save_activation_mode": {"none": SaveActivationMode.NONE},
         "topk_k_per_iter": [1],
         "device_map": [args.device_map],
         "dtype": [args.dtype],

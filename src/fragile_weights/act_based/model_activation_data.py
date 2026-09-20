@@ -274,6 +274,9 @@ class ModelActivationData:
         save_activation_mode: SaveActivationMode = SaveActivationMode.MAXTOKEN_ONLY,
         to_cpu: bool = False,
     ):
+        if save_activation_mode == SaveActivationMode.NONE:
+            return {}
+
         def get_layer_activations(
             layer_data: LALayerData,
             save_activation_mode: SaveActivationMode = SaveActivationMode.MAXTOKEN_ONLY,

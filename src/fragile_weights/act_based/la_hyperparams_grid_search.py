@@ -166,7 +166,12 @@ def get_base_grid_search_dict(config: dict | None = None):
         "input_tokens_type": input_tokens_type_dict,
         "dtype": dtype_dict,
     }
-    for optional_key in ("device_map", "calib_samples", "calib_max_length"):
+    for optional_key in (
+        "device_map",
+        "calib_samples",
+        "calib_max_length",
+        "save_activation_mode",
+    ):
         if optional_key in config:
             base_grid_search_dict[optional_key] = config[optional_key]
     return base_grid_search_dict

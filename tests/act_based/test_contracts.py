@@ -29,6 +29,7 @@ from fragile_weights.act_based.w_selection_algorithms import (
     get_topk_maxinput_weights_global,
 )
 from fragile_weights.common.dataloader_params import LLMDataloaderParams
+from fragile_weights.config.global_config import SaveActivationMode
 
 
 def make_data(monkeypatch, *, with_bias=False):
@@ -287,6 +288,19 @@ def test_get_activations_info_sorts_float_values_by_magnitude(monkeypatch):
     )
 
     assert [la.value for la in result.large_activations] == [-5.0, 3.0, 2.0, 0.0]
+
+    data.get_all_activations_data.reset_mock()
+    data.compute_absmax_per_channel.reset_mock()
+    result = la_dynamics.get_activations_info(
+        wrapper,
+        {"input_ids": torch.tensor([[1]])},
+        lambda data: activations,
+        save_activation_mode=SaveActivationMode.NONE,
+    )
+    assert result.activation_layers == {}
+    assert result.absmax_per_channel is None
+    data.get_all_activations_data.assert_not_called()
+    data.compute_absmax_per_channel.assert_not_called()
 
 
 def test_legacy_experiment_imports_resolve():
