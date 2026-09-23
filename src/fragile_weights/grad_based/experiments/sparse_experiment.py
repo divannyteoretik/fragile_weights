@@ -43,7 +43,7 @@ MASSIVE_WEIGHTS_MODELS_INTERESTING = [
 
 MODELS_ARR = MASSIVE_WEIGHTS_MODELS_BROKEN + MASSIVE_WEIGHTS_MODELS_INTERESTING
 MODELS_ARR += [
-    "gpt2",  # mostly for ppl
+    # "gpt2",  # mostly for ppl
     "openai/gpt-oss-20b",
     # "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
@@ -53,7 +53,7 @@ FILTER_ARR = ["all"]
 
 N_ITERATIONS = 50
 
-N_RANDOM_LAUNCHES = 0
+N_RANDOM_LAUNCHES = 3
 
 SPARSE_GRID = {
     "model": MODELS_ARR,

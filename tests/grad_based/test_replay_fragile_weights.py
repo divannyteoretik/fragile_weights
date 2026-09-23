@@ -145,6 +145,16 @@ def test_randomization_is_seeded():
     )
 
 
+def test_randomization_changes_with_seed():
+    first, second = ToyAdapter(), ToyAdapter()
+    source = make_source(first.target_model)
+    seed0 = randomize_result(first, source, seed=0)
+    seed1 = randomize_result(second, source, seed=1)
+    assert [step.sparse_removed_params for step in seed0.history] != [
+        step.sparse_removed_params for step in seed1.history
+    ]
+
+
 @pytest.mark.parametrize("factor", [0, -1])
 def test_invalid_factor_is_rejected(factor):
     adapter = ToyAdapter()

@@ -262,6 +262,77 @@ def test_random_dynamics_samples_weight_and_bias_indices_without_mutating_source
     assert infos[1]["weights_removed"][0]["idx"] == (0, 1)
 
 
+def _run_random_dynamics_indices(seed, *, eval_resets_numpy=False):
+    layer = torch.nn.Linear(10, 10, bias=False)
+    with torch.no_grad():
+        layer.weight.fill_(1)
+    wrapper = SimpleNamespace(
+        get_layer_by_name=lambda name: layer,
+        _model_original=layer,
+    )
+    source_weight = {
+        "layer_name": "0.proj",
+        "type": "weight",
+        "idx": (0, 0),
+        "activation_idx": (0, 0, 0),
+        "activation_value": 1.0,
+        "weight_value": torch.tensor(1.0),
+    }
+    infos = [
+        {},
+        {
+            "iteration": 1,
+            "input_tokens": [1],
+            "weights_removed": [source_weight],
+            "activation_info": {},
+        },
+        {
+            "iteration": 2,
+            "input_tokens": [1],
+            "weights_removed": [source_weight],
+            "activation_info": {},
+        },
+    ]
+    captured = []
+
+    def remove_weights(model_wrapper, edits):
+        captured.extend(edits)
+        for edit in edits:
+            parameter = getattr(
+                model_wrapper.get_layer_by_name(edit.layer_name), edit.type
+            )
+            with torch.no_grad():
+                parameter[edit.idx] = 0
+
+    def eval_fn(model):
+        if eval_resets_numpy:
+            import numpy as np
+
+            np.random.seed(12345)
+        return {}
+
+    compute_random_dynamics(
+        wrapper,
+        None,
+        infos,
+        transform_weights_fn=remove_weights,
+        eval_fn=eval_fn if eval_resets_numpy else None,
+        seed=seed,
+    )
+    return [edit.idx for edit in captured]
+
+
+def test_random_dynamics_seed_is_reproducible_and_changes_selection():
+    assert _run_random_dynamics_indices(9) == _run_random_dynamics_indices(9)
+    assert _run_random_dynamics_indices(0) != _run_random_dynamics_indices(1)
+
+
+def test_random_dynamics_rng_is_not_reset_by_evaluation():
+    seed0 = _run_random_dynamics_indices(0, eval_resets_numpy=True)
+    seed1 = _run_random_dynamics_indices(1, eval_resets_numpy=True)
+    assert seed0[1] != seed1[1]
+
+
 def test_get_activations_info_sorts_float_values_by_magnitude(monkeypatch):
     activations = [
         SingleLargeActivationInfo(

@@ -83,6 +83,7 @@ def replay_fragile_weights_iteration(
                 source_removals,
                 x_factor,
                 removed_weights=sparse_removals,
+                seed=seed + iteration - 1,
             )
         else:
             sparse_removals = source_removals

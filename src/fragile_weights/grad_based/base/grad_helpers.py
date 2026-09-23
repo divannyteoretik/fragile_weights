@@ -184,10 +184,16 @@ def apply_sparse_removals_randomized(
     x_factor: int,
     *,
     removed_weights: list[WeightInfo] | None = None,
+    seed: int | None = None,
+    rng: np.random.Generator | None = None,
 ) -> dict[str, int]:
     """Replace selected removals with random ones; optionally record their values."""
     if x_factor < 1:
         raise ValueError("x_factor must be at least 1")
+    if seed is not None and rng is not None:
+        raise ValueError("seed and rng cannot both be provided")
+    if rng is None and seed is not None:
+        rng = np.random.default_rng(seed)
 
     selected_param_names = {w.parameter_name for w in selected}
     n_zeroed_dict = {}
@@ -217,7 +223,11 @@ def apply_sparse_removals_randomized(
             # use dense removal if you want to to remove huge amounts of weights
             random_idxs: list[int] = []
             while len(random_idxs) < x_factor:
-                idx = int(np.random.randint(param_numel))
+                idx = int(
+                    rng.integers(param_numel)
+                    if rng is not None
+                    else np.random.randint(param_numel)
+                )
 
                 if flat_parameter[idx] != 0:
                     # random_idxs.add(idx)

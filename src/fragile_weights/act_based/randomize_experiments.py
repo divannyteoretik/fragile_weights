@@ -54,7 +54,7 @@ def compute_random_dynamics(
             baseline["eval_results"] = eval_results
 
     torch.manual_seed(seed)
-    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
 
     used_random_idxs: dict[tuple[str, str], set[int]] = {}
     available_counts: dict[tuple[str, str], int] = {}
@@ -74,7 +74,7 @@ def compute_random_dynamics(
                     raise ValueError(f"no weights left to remove from {key}")
 
                 while True:
-                    flat_idx = int(np.random.randint(parameter.numel()))
+                    flat_idx = int(rng.integers(parameter.numel()))
                     if flat_idx not in used and parameter.reshape(-1)[flat_idx] != 0:
                         break
 
