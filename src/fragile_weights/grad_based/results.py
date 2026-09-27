@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any, Literal, Self
 
+import orjson
 from pydantic import BaseModel, Field
 
 from fragile_weights.common.util import log
@@ -46,7 +47,15 @@ class FragileWeightsLaunchResult(BaseModel):
     @classmethod
     def load(cls, path: Path) -> Self:
         """Load and validate a serialized launch result."""
-        return cls.model_validate_json(path.read_text())
+        return cls.model_validate(orjson.loads(path.read_bytes()))
+
+    @staticmethod
+    def load_config(path: Path) -> dict[str, Any]:
+        """Load only a result's config without validating its large history."""
+        config = orjson.loads(path.read_bytes()).get("config")
+        if not isinstance(config, dict):
+            raise ValueError(f"launch result has no config object: {path}")
+        return config
 
     def validate_for_replay(
         self, *, iterations: int | None = None
