@@ -180,3 +180,36 @@ def test_randomized_apply_seed_is_reproducible(tmp_path):
         artifact.randomized_apply(nn.Sequential(linear), seed=987)
 
     assert torch.equal(layers[0].weight, layers[1].weight)
+
+
+def test_randomized_apply_inverts_after_scaling_base_mask(tmp_path):
+    source_model = nn.Sequential(nn.Linear(5, 2, bias=False))
+    parameter_info = get_parameter_infos(source_model)["0.weight"]
+    keep_mask = np.ones(parameter_info.shape, dtype=bool)
+    keep_mask.reshape(-1)[:2] = False
+    artifact = MaskArtifact(
+        directory=tmp_path,
+        record_dict={
+            parameter_info.parameter_name: MaskTensorRecord(
+                parameter_info=parameter_info,
+                mask=keep_mask,
+            )
+        },
+    )
+
+    layers = [nn.Linear(5, 2, bias=False) for _ in range(2)]
+    for linear in layers:
+        with torch.no_grad():
+            linear.weight.fill_(1)
+    normal_info = artifact.randomized_apply(
+        nn.Sequential(layers[0]), x_factor=2, seed=987
+    )
+    inverse_info = artifact.randomized_apply(
+        nn.Sequential(layers[1]), inverse=True, x_factor=2, seed=987
+    )
+
+    normal_zero = layers[0].weight.eq(0)
+    inverse_zero = layers[1].weight.eq(0)
+    assert torch.equal(normal_zero, ~inverse_zero)
+    assert normal_info.rm_info["0.weight"].n_removed == 4
+    assert inverse_info.rm_info["0.weight"].n_removed == 6

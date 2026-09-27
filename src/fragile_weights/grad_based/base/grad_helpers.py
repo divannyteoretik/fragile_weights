@@ -397,10 +397,13 @@ class MaskTensorRecord(BaseModel):
         seed: int | None = None,
         rng: np.random.Generator | None = None,
     ) -> ParameterRemovalInfo:
-        """Apply random removals and return removal statistics.
+        """Randomize the base mask, optionally invert it, and apply it.
 
+        ``x_factor`` scales the base mask's removal count before inversion.
         Pass ``seed`` for a reproducible standalone application. ``rng`` lets a
         mask artifact share one random stream across all of its tensor records.
+        Matching seeds with opposite ``inverse`` values produce complementary
+        masks.
         """
         if seed is not None and rng is not None:
             raise ValueError("seed and rng cannot both be provided")
@@ -417,9 +420,10 @@ class MaskTensorRecord(BaseModel):
             source_keep = self.get_mask(directory).reshape(-1)
             if source_keep.dtype != np.bool_:
                 raise TypeError(f"mask {self.parameter_name!r} must have boolean dtype")
+            # Randomize the base mask first. Inversion is deliberately applied
+            # only after x_factor has scaled the base removal count, so matching
+            # normal/inverse runs are exact complements.
             source_drop = ~source_keep
-            if inverse:
-                source_drop = ~source_drop
             n_to_remove = int(source_drop.sum() * x_factor)
 
             already_zero = parameter.detach().reshape(-1).eq(0).cpu().numpy()
@@ -440,7 +444,7 @@ class MaskTensorRecord(BaseModel):
                 parameter_info=self.parameter_info,
                 mask=random_keep.reshape(self.shape),
             )
-            return random_record.apply(model)
+            return random_record.apply(model, inverse=inverse)
 
 
 class MaskArtifact(BaseModel):

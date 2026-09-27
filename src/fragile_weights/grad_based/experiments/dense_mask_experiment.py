@@ -193,7 +193,7 @@ def dense_experiment(
         )
         del adapter
 
-    result = FragileWeightsLaunchResult.model_validate_json(result_path.read_text())
+    result = FragileWeightsLaunchResult.load(result_path)
     mask_artifact_ref = result.history[-1].dense_removed_params
     if mask_artifact_ref is None:
         raise ValueError("no mask artifact found in the dense experiment result")
@@ -209,9 +209,12 @@ def dense_experiment(
     for variant, inverse, random_seed in controls:
         suffix = variant if random_seed is None else f"{variant}_{random_seed}"
         path = result_path.with_name(f"{result_path.stem}__{suffix}.json")
-        if path.exists():
+        completed_control = FragileWeightsLaunchResult.load_completed(path, iterations)
+        if completed_control is not None:
             log.info("skipping completed mask control: %s", path)
             continue
+        if path.exists():
+            log.info("restarting incomplete mask control: %s", path)
 
         log.info("applying %s mask", suffix)
         if random_seed is not None:
