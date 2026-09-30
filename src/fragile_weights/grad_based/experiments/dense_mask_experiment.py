@@ -41,7 +41,9 @@ from fragile_weights.grad_based.run_simple_fragile_weights import (
 
 LLM_MODELS = [
     "gpt2",
-    "google/gemma3-1b-it",
+    # "google/gemma-2b",
+    # "meta-llama/llama-2-7b-hf",
+    # "google/gemma3-1b-it",
     # "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
@@ -216,12 +218,18 @@ def dense_experiment(
         if path.exists():
             log.info("restarting incomplete mask control: %s", path)
 
+        log.info("=" * 100)
         log.info("applying %s mask", suffix)
+        log.info("=" * 100)
+
         if random_seed is not None:
             torch.manual_seed(random_seed)
 
         adapter_type = adapter_config["type"]
         control_adapter = MODEL_ADAPTER_DICT[adapter_type].from_config(adapter_config)
+        params_total = sum(
+            parameter.numel() for parameter in control_adapter.target_model.parameters()
+        )
         if random_seed is None:
             param_stats = mask_artifact.apply(
                 control_adapter.target_model, inverse=inverse
@@ -231,15 +239,30 @@ def dense_experiment(
                 control_adapter.target_model, inverse=inverse, seed=random_seed
             )
 
+        n_removed_total = sum(
+            param_stat.n_removed for param_stat in param_stats.rm_info.values()
+        )
+        log.info("=" * 100)
+        log.info(
+            "removed %d elements, %.6f percent of total elements",
+            n_removed_total,
+            100 * n_removed_total / params_total,
+        )
+
         control_result = copy.deepcopy(result)
         control_result.config["seed"] = seed if random_seed is None else random_seed
         control_result.config["mask_variant"] = variant
         last_iteration = control_result.history[-1]
+        log.info("=" * 100)
+        log.info("collecting topk act")
         last_iteration.act_collector = control_adapter.collect_topk_act()
         last_iteration.rm_param_stats = param_stats
+        log.info("=" * 100)
+        log.info("evaluating")
         last_iteration.eval_result = control_adapter.evaluate()
         util.write_json(control_result.model_dump(mode="json"), path)
         del control_adapter
+        log.info("=" * 100)
 
     return result_path
 

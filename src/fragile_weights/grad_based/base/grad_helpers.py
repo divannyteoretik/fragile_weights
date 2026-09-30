@@ -3,7 +3,7 @@ import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Generator
+from typing import Any, Callable, Generator, Literal
 
 import numpy as np
 import torch
@@ -293,8 +293,16 @@ class MaskTensorRecord(BaseModel):
 
     parameter_info: ParameterInfo
 
-    # Boolean keep-mask: True keeps an element and False removes it. These two
-    # runtime representations are excluded from the JSON manifest. Neither is
+    # we remove only a small part of the weights (0.001 to 0.01) and we
+    # do it via
+    # weight[mask] = 0
+    # We set mask to 1 on elements we want to remove ("remove" semantics)
+    # to avoid unnecessary "flip" operation, i.e., computing ~mask.
+    # Previous version used "keep" semantics, and we set mask_semantics
+    # to "keep" for backward compatibility
+    mask_semantics: Literal["keep", "remove"] = "keep"
+
+    # Runtime representations are excluded from the JSON manifest. Neither is
     # present on a disk-backed record; both may never be present together.
     mask: np.ndarray | None = Field(default=None, exclude=True)
     compressed_mask: bytes | None = Field(default=None, exclude=True)
@@ -340,6 +348,7 @@ class MaskTensorRecord(BaseModel):
             return self
         return MaskTensorRecord(
             parameter_info=self.parameter_info,
+            mask_semantics=self.mask_semantics,
             compressed_mask=util.pack_array_compressed(self.get_mask(directory)),
         )
 
@@ -374,7 +383,7 @@ class MaskTensorRecord(BaseModel):
                     f"{tuple(parameter.shape)}, mask expects {self.shape}"
                 )
             mask = mask.to(device=parameter.device).reshape(parameter.shape).bool()
-            drop = ~mask
+            drop = mask if self.mask_semantics == "remove" else ~mask
             if inverse:
                 drop = ~drop
             parameter.data[drop] = 0
@@ -417,32 +426,51 @@ class MaskTensorRecord(BaseModel):
                     f"shape mismatch for {self.parameter_name}: model has "
                     f"{tuple(parameter.shape)}, mask expects {self.shape}"
                 )
-            source_keep = self.get_mask(directory).reshape(-1)
-            if source_keep.dtype != np.bool_:
+            source_mask = self.get_mask(directory).reshape(-1)
+            if source_mask.dtype != np.bool_:
                 raise TypeError(f"mask {self.parameter_name!r} must have boolean dtype")
             # Randomize the base mask first. Inversion is deliberately applied
             # only after x_factor has scaled the base removal count, so matching
             # normal/inverse runs are exact complements.
-            source_drop = ~source_keep
-            n_to_remove = int(source_drop.sum() * x_factor)
+            n_set = int(source_mask.sum())
+            source_removal_count = (
+                n_set if self.mask_semantics == "remove" else self.numel - n_set
+            )
+            n_to_remove = int(source_removal_count * x_factor)
 
-            already_zero = parameter.detach().reshape(-1).eq(0).cpu().numpy()
-            eligible_indices = np.flatnonzero(~already_zero)
-            if n_to_remove > eligible_indices.size:
+            flat_parameter = parameter.detach().reshape(-1)
+            already_zero_device = flat_parameter.eq(0)
+            has_zeros = bool(already_zero_device.any().item())
+            if has_zeros:
+                already_zero = already_zero_device.cpu().numpy()
+                del already_zero_device
+                population: int | np.ndarray = np.flatnonzero(~already_zero)
+                n_eligible = int(population.size)
+            else:
+                del already_zero_device
+                # Avoid transferring a numel-sized boolean array and creating
+                # a nearly numel-sized int64 array when all weights are nonzero.
+                population = self.numel
+                n_eligible = self.numel
+            if n_to_remove > n_eligible:
                 raise ValueError(
                     f"cannot remove {n_to_remove} weights from "
-                    f"{self.parameter_name}: only {eligible_indices.size} "
+                    f"{self.parameter_name}: only {n_eligible} "
                     "nonzero weights remain"
                 )
 
-            random_keep = np.ones(self.numel, dtype=bool)
+            random_drop = np.zeros(self.numel, dtype=bool)
             random_indices = rng.choice(
-                eligible_indices, size=n_to_remove, replace=False
+                population,
+                size=n_to_remove,
+                replace=False,
+                shuffle=False,
             )
-            random_keep[random_indices] = False
+            random_drop[random_indices] = True
             random_record = MaskTensorRecord(
                 parameter_info=self.parameter_info,
-                mask=random_keep.reshape(self.shape),
+                mask_semantics="remove",
+                mask=random_drop.reshape(self.shape),
             )
             return random_record.apply(model, inverse=inverse)
 
@@ -499,6 +527,11 @@ class MaskArtifact(BaseModel):
         directory = Path(self.directory)
         directory.mkdir(parents=True, exist_ok=True)
 
+        semantics = {record.mask_semantics for record in self.record_dict.values()}
+        if len(semantics) > 1:
+            raise ValueError("all masks in an artifact must use the same semantics")
+        mask_semantics = next(iter(semantics), "remove")
+
         for record in self.record_dict.values():
             mask_path = directory / record.mask_filename
             if record.mask is not None or record.compressed_mask is not None:
@@ -507,12 +540,15 @@ class MaskArtifact(BaseModel):
                 raise FileNotFoundError(f"disk-backed mask does not exist: {mask_path}")
 
         # Runtime mask fields are excluded; parameter_info and the computed
-        # mask_filename are included automatically.
+        # mask_filename are included automatically. Version 1 had no format or
+        # semantics fields and always stored keep masks.
         manifest = {
+            "format_version": 2,
+            "mask_semantics": mask_semantics,
             "record_dict": {
                 name: record.model_dump(mode="json")
                 for name, record in self.record_dict.items()
-            }
+            },
         }
         util.write_json(manifest, directory / "manifest")
 
@@ -538,7 +574,10 @@ class MaskArtifact(BaseModel):
             if keep_in_memory:
                 stored_record = record.to_compressed() if compressed else record
             else:
-                stored_record = MaskTensorRecord(parameter_info=record.parameter_info)
+                stored_record = MaskTensorRecord(
+                    parameter_info=record.parameter_info,
+                    mask_semantics=record.mask_semantics,
+                )
             record_dict[record.parameter_name] = stored_record
 
         artifact = cls(directory=directory, record_dict=record_dict)
@@ -558,12 +597,31 @@ class MaskArtifact(BaseModel):
 
         directory = Path(directory)
         manifest = util.load_json(directory / "manifest")
+        format_version = manifest.get("format_version", 1)
+        if format_version == 1:
+            # Legacy manifests did not declare their polarity.
+            mask_semantics = "keep"
+        elif format_version == 2:
+            mask_semantics = manifest.get("mask_semantics")
+            if mask_semantics not in ("keep", "remove"):
+                raise ValueError(
+                    "version 2 mask manifest must declare valid mask_semantics"
+                )
+        else:
+            raise ValueError(f"unsupported mask manifest version: {format_version}")
+
         records: dict[str, MaskTensorRecord] = {}
         for name, record_data in manifest["record_dict"].items():
+            record_semantics = record_data.get("mask_semantics", mask_semantics)
+            if record_semantics != mask_semantics:
+                raise ValueError(
+                    f"mask semantics for {name!r} disagree with the manifest"
+                )
             record = MaskTensorRecord(
                 parameter_info=ParameterInfo.from_serializable(
                     record_data["parameter_info"]
-                )
+                ),
+                mask_semantics=record_semantics,
             )
             stored_filename = record_data.get("mask_filename")
             if stored_filename != record.mask_filename:
@@ -578,6 +636,7 @@ class MaskArtifact(BaseModel):
                     if compressed
                     else MaskTensorRecord(
                         parameter_info=record.parameter_info,
+                        mask_semantics=record.mask_semantics,
                         mask=record.get_mask(directory),
                     )
                 )
@@ -646,7 +705,7 @@ def get_global_topk_threshold(
     n_bins: int = 1 << 16,
     max_rounds: int = 64,
 ) -> float:
-    """Exact k-th largest score via bounded-memory histogram refinement (no bit tricks).
+    """Exact k-th largest score via bounded-memory histogram refinement.
 
     A single parameter fits in memory but the whole model does not, so we never hold
     all scores at once. Each round rescans the (recomputed) scores, bins the values that
@@ -654,8 +713,9 @@ def get_global_topk_threshold(
     narrows the bracket to the bin (plus one neighbour each side, for edge safety) that
     contains the k-th largest value. A final pass resolves the exact attained value.
 
-    Integer `bucketize` + `bincount` are used instead of `torch.histc` because the
-    latter returns floats and loses precision once a bin exceeds ~16M entries.
+    Integer bin indices + `bincount` are used instead of `torch.histc` because the
+    latter returns floats and loses precision once a bin exceeds ~16M entries. Since
+    bins are equally spaced, indices are computed arithmetically in constant time.
     """
 
     def scan():
@@ -681,9 +741,7 @@ def get_global_topk_threshold(
         if hi <= lo:
             break
         width = (hi - lo) / n_bins
-        boundaries = torch.linspace(
-            lo + width, hi - width, n_bins - 1, dtype=torch.float64
-        )
+        scale = n_bins / (hi - lo)
         counts = torch.zeros(n_bins, dtype=torch.int64)
         n_above = 0
         for _, _, _, scores, valid in scan():
@@ -693,9 +751,11 @@ def get_global_topk_threshold(
             n_above += int((s > hi).sum())
             inside = s[(s >= lo) & (s <= hi)].float().cpu()
             if inside.numel():
-                counts += torch.bincount(
-                    torch.bucketize(inside, boundaries), minlength=n_bins
-                )
+                # bins are equally spaced, so compute their indices directly
+                bin_indices = ((inside - lo) * scale).to(torch.int64)
+                # clamp is for edge values and for potential float errors
+                bin_indices.clamp_(0, n_bins - 1)
+                counts += torch.bincount(bin_indices, minlength=n_bins)
         target = k - n_above  # 1-indexed rank of tau within [lo, hi]
         cum = 0
         chosen = None
@@ -808,10 +868,11 @@ def make_dense_global_topk_mask_generator(
             selected[start:end] = chosen.cpu().numpy()
 
         selected_total += int(selected.sum())
-        keep = selected if select == "keep" else ~selected
+        drop = ~selected if select == "keep" else selected
         record = MaskTensorRecord(
             parameter_info=parameter_infos[name],
-            mask=keep.reshape(tuple(parameter.shape)),
+            mask_semantics="remove",
+            mask=drop.reshape(tuple(parameter.shape)),
         )
         yield record
 
@@ -832,7 +893,7 @@ class GlobalTopKMaskApplicationResult:
 # there are three options for storing the masks:
 # 1. keep mask in memory as is, usable only for small models
 # 2. compress masks and keep them in memory. Should work for large models
-#    when mask has only a tiny fraction of zero elements
+#    when the mask has a highly skewed boolean distribution
 # 3. compress masks and save them to disk. Should work for large models
 #    with only restriction that a single parameter must fit in memory
 # setting keep_in_memory=False and mask_artifact_save_dir=None (default)
@@ -881,7 +942,10 @@ def apply_global_topk_masks(
         record_dict[name] = (
             record
             if keep_in_memory
-            else MaskTensorRecord(parameter_info=record.parameter_info)
+            else MaskTensorRecord(
+                parameter_info=record.parameter_info,
+                mask_semantics=record.mask_semantics,
+            )
         )
 
         if show_lz4_stats:

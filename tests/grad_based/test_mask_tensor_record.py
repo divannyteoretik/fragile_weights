@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 import torch
@@ -7,6 +9,7 @@ from fragile_weights.grad_based.base.grad_helpers import (
     MaskArtifact,
     MaskTensorRecord,
     apply_global_topk_masks,
+    get_global_topk_threshold,
     make_dense_global_topk_mask_generator,
 )
 from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
@@ -20,7 +23,12 @@ def test_mask_record_uses_parameter_info_and_round_trips(tmp_path):
     record = MaskTensorRecord(parameter_info=parameter_info, mask=mask)
 
     serialized = record.model_dump(mode="json")
-    assert set(serialized) == {"parameter_info", "mask_filename"}
+    assert set(serialized) == {
+        "parameter_info",
+        "mask_semantics",
+        "mask_filename",
+    }
+    assert serialized["mask_semantics"] == "keep"
     assert record.parameter_name == "0.weight"
     assert record.shape == (2, 3)
     assert record.numel == 6
@@ -52,14 +60,78 @@ def test_mask_artifact_json_contains_metadata_references(tmp_path):
     )
     artifact.save()
 
+    manifest = json.loads((tmp_path / "manifest").read_text())
+    assert manifest["format_version"] == 2
+    assert manifest["mask_semantics"] == "keep"
+
     serialized = artifact.model_dump(mode="json")
 
     serialized_record = serialized["record_dict"][parameter_info.parameter_name]
     assert serialized["directory"] == str(tmp_path)
     assert serialized_record["parameter_info"]["parameter_name"] == "0.weight"
+    assert serialized_record["mask_semantics"] == "keep"
     assert serialized_record["mask_filename"] == record.mask_filename
     assert "mask" not in serialized_record
     assert "compressed_mask" not in serialized_record
+
+
+def test_remove_mask_artifact_round_trips_without_changing_polarity(tmp_path):
+    model = nn.Sequential(nn.Linear(3, 2, bias=False))
+    with torch.no_grad():
+        model[0].weight.fill_(1)
+    parameter_info = get_parameter_infos(model)["0.weight"]
+    remove_mask = np.zeros(parameter_info.shape, dtype=bool)
+    remove_mask[0, 1] = True
+    artifact = MaskArtifact(
+        directory=tmp_path,
+        record_dict={
+            parameter_info.parameter_name: MaskTensorRecord(
+                parameter_info=parameter_info,
+                mask_semantics="remove",
+                mask=remove_mask,
+            )
+        },
+    )
+    artifact.save()
+
+    manifest = json.loads((tmp_path / "manifest").read_text())
+    assert manifest["format_version"] == 2
+    assert manifest["mask_semantics"] == "remove"
+    loaded = MaskArtifact.load(tmp_path, keep_in_memory=True)
+    assert loaded.record_dict["0.weight"].mask_semantics == "remove"
+    assert np.array_equal(loaded.record_dict["0.weight"].get_mask(), remove_mask)
+
+    removal_info = loaded.apply(model)
+    assert removal_info.rm_info["0.weight"].n_removed == 1
+    assert model[0].weight[0, 1] == 0
+    assert int(model[0].weight.eq(0).sum()) == 1
+
+
+def test_legacy_manifest_without_semantics_loads_as_keep_mask(tmp_path):
+    model = nn.Sequential(nn.Linear(3, 2, bias=False))
+    with torch.no_grad():
+        model[0].weight.fill_(1)
+    parameter_info = get_parameter_infos(model)["0.weight"]
+    keep_mask = np.ones(parameter_info.shape, dtype=bool)
+    keep_mask[1, 2] = False
+    record = MaskTensorRecord(parameter_info=parameter_info, mask=keep_mask)
+    record.save_mask(tmp_path)
+    (tmp_path / "manifest").write_text(
+        json.dumps(
+            {
+                "record_dict": {
+                    parameter_info.parameter_name: record.model_dump(mode="json")
+                }
+            }
+        )
+    )
+
+    loaded = MaskArtifact.load(tmp_path)
+    assert loaded.record_dict["0.weight"].mask_semantics == "keep"
+    removal_info = loaded.apply(model)
+    assert removal_info.rm_info["0.weight"].n_removed == 1
+    assert model[0].weight[1, 2] == 0
+    assert int(model[0].weight.eq(0).sum()) == 1
 
 
 def test_unsaved_mask_artifact_serializes_metadata():
@@ -69,6 +141,26 @@ def test_unsaved_mask_artifact_serializes_metadata():
         "directory": None,
         "record_dict": {},
     }
+
+
+@pytest.mark.parametrize("k", [1, 3, 5, 8])
+def test_global_topk_threshold_with_arithmetic_bins(k):
+    model = nn.Sequential(nn.Linear(8, 1, bias=False))
+    values = torch.tensor([-4, -2, 1, 2, 2, 4, 6, 8], dtype=torch.float32)
+    with torch.no_grad():
+        model[0].weight.copy_(values.reshape(1, -1))
+    model[0].weight.grad = torch.ones_like(model[0].weight)
+
+    threshold = get_global_topk_threshold(
+        model,
+        parameter_names=("0.weight",),
+        score_fn=lambda _grad, weight: weight,
+        k=k,
+        chunk_size=3,
+        n_bins=4,
+    )
+
+    assert threshold == torch.topk(values, k).values[-1].item()
 
 
 @pytest.mark.parametrize(
