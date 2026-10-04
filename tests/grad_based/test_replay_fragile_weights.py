@@ -185,13 +185,18 @@ def test_insufficient_capacity_is_reported():
 def make_dense_source(model: nn.Module, tmp_path: Path) -> FragileWeightsLaunchResult:
     source = make_source(model)
     source.config["dense_fraction_per_iter"] = 0.1
-    info = get_parameter_infos(model)["0.weight"]
+    parameter_infos = get_parameter_infos(model)
+    source.selected_parameter_names = list(parameter_infos)
     for step in source.history[1:]:
-        mask = np.ones(info.shape, dtype=bool)
-        mask.reshape(-1)[: step.iteration] = False
+        records = {}
+        for name, info in parameter_infos.items():
+            mask = np.ones(info.shape, dtype=bool)
+            if name == "0.weight":
+                mask.reshape(-1)[: step.iteration] = False
+            records[name] = MaskTensorRecord(parameter_info=info, mask=mask)
         artifact = MaskArtifact(
             directory=tmp_path / f"mask_{step.iteration}",
-            record_dict={"0.weight": MaskTensorRecord(parameter_info=info, mask=mask)},
+            record_dict=records,
         )
         artifact.save()
         step.sparse_removed_params = None

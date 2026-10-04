@@ -1,5 +1,6 @@
 import dataclasses
 import enum
+import gc
 import hashlib
 import json
 import logging
@@ -35,6 +36,33 @@ def torch_dtype(name: str) -> torch.dtype:
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
     }[name]
+
+
+def free_accelerator_memory() -> None:
+    """Collect model cycles and release unused accelerator allocator caches."""
+    collected = gc.collect()
+    released: list[str] = []
+    for name in ("cuda", "npu", "mps"):
+        backend = getattr(torch, name, None)
+        empty_cache = getattr(backend, "empty_cache", None)
+        if empty_cache is None:
+            continue
+
+        if name == "mps":
+            availability_backend = getattr(torch.backends, "mps", None)
+        else:
+            availability_backend = backend
+        is_available = getattr(availability_backend, "is_available", None)
+        if is_available is None or not is_available():
+            continue
+
+        empty_cache()
+        released.append(name)
+    log.info(
+        "released model memory: collected %d objects; cleared %s caches",
+        collected,
+        ", ".join(released) if released else "no accelerator",
+    )
 
 
 class CountingWriter:

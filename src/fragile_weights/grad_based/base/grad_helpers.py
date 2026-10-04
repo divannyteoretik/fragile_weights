@@ -372,9 +372,20 @@ class MaskTensorRecord(BaseModel):
         inverse: bool = False,
         *,
         directory: str | Path | None = None,
+        chunk_size: int = 64_000_000,
     ) -> ParameterRemovalInfo:
-        """Apply the mask and return removal statistics."""
-        mask = torch.from_numpy(np.ascontiguousarray(self.get_mask(directory)))
+        """Apply the mask in bounded-size device chunks and return statistics."""
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
+        mask = np.ascontiguousarray(self.get_mask(directory)).reshape(-1)
+        if mask.dtype != np.bool_:
+            raise TypeError(f"mask {self.parameter_name!r} must have boolean dtype")
+        if mask.size != self.numel:
+            raise ValueError(
+                f"mask {self.parameter_name!r} has {mask.size} elements; "
+                f"expected {self.numel}"
+            )
+
         with torch.no_grad():
             parameter = model.get_parameter(self.parameter_name)
             if tuple(parameter.shape) != self.shape:
@@ -382,16 +393,35 @@ class MaskTensorRecord(BaseModel):
                     f"shape mismatch for {self.parameter_name}: model has "
                     f"{tuple(parameter.shape)}, mask expects {self.shape}"
                 )
-            mask = mask.to(device=parameter.device).reshape(parameter.shape).bool()
-            drop = mask if self.mask_semantics == "remove" else ~mask
+            drop_set_bits = self.mask_semantics == "remove"
             if inverse:
-                drop = ~drop
-            parameter.data[drop] = 0
+                drop_set_bits = not drop_set_bits
+            n_set = int(np.count_nonzero(mask))
+            n_removed = n_set if drop_set_bits else self.numel - n_set
+
+            if parameter.is_contiguous():
+                flat_parameter = parameter.view(-1)
+                for start in range(0, self.numel, chunk_size):
+                    end = min(start + chunk_size, self.numel)
+                    drop = torch.from_numpy(mask[start:end])
+                    if not drop_set_bits:
+                        drop = torch.logical_not(drop)
+                    drop = drop.to(device=parameter.device)
+                    flat_parameter[start:end].masked_fill_(drop, 0)
+            else:
+                # Flattening would require a full parameter copy. Instead, retain
+                # support for unusual strides by transferring the full mask.
+                drop = torch.from_numpy(mask.reshape(self.shape))
+                if not drop_set_bits:
+                    drop = torch.logical_not(drop)
+                drop = drop.to(device=parameter.device)
+                parameter.masked_fill_(drop, 0)
+
             return ParameterRemovalInfo(
                 rm_info={
                     self.parameter_name: SingleParameterRemovalInfo(
                         parameter_info=self.parameter_info,
-                        n_removed=int(drop.sum()),
+                        n_removed=n_removed,
                     )
                 }
             )
@@ -837,6 +867,8 @@ def make_dense_global_topk_mask_generator(
     remaining_ties = k - greater
     if remaining_ties < 0:
         raise RuntimeError("threshold produced more than k strictly-greater scores")
+    else:
+        log.info(f"can remove {k} weights, proceeding")
 
     parameters = dict(model.named_parameters())
     parameter_infos = get_parameter_infos(model)
@@ -844,28 +876,32 @@ def make_dense_global_topk_mask_generator(
 
     for name in parameter_names:
         parameter = parameters[name]
-        if parameter.grad is None:
-            continue
         numel = parameter.numel()
-        weight = parameter.detach().reshape(-1)
-        grad = parameter.grad.detach().reshape(-1)
-        # A parameter's boolean mask uses 1 byte/element, less than the parameter.
+        # WARNING: we emit a record even when this calibration pass produced
+        # no gradient to get true inverse over the selected parameter scope.
         selected = np.zeros(numel, dtype=bool)
-        for start in range(0, numel, chunk_size):
-            end = min(start + chunk_size, numel)
-            scores = score_fn(grad[start:end], weight[start:end]).detach().float()
-            valid = torch.isfinite(scores)
-            # keep this eligibility rule identical to _iter_eligible_scores so the
-            # threshold and this selection pass agree on exactly k entries
-            valid &= weight[start:end] != 0
-            chosen = valid & (scores > tau)
-            if remaining_ties > 0:
-                ties = (valid & (scores == tau)).nonzero(as_tuple=False).flatten()
-                if ties.numel():
-                    take = min(remaining_ties, int(ties.numel()))
-                    chosen[ties[:take]] = True
-                    remaining_ties -= take
-            selected[start:end] = chosen.cpu().numpy()
+        if parameter.grad is not None:
+            weight = parameter.detach().reshape(-1)
+            grad = parameter.grad.detach().reshape(-1)
+            ties: torch.Tensor | None = None
+            for start in range(0, numel, chunk_size):
+                end = min(start + chunk_size, numel)
+                scores = score_fn(grad[start:end], weight[start:end]).detach().float()
+                valid = torch.isfinite(scores)
+                # `valid` rule is identical to _iter_eligible_scores
+                valid &= weight[start:end] != 0
+                chosen = valid & (scores > tau)
+                if remaining_ties > 0:
+                    ties = (valid & (scores == tau)).nonzero(as_tuple=False).flatten()
+                    if ties.numel():
+                        take = min(remaining_ties, int(ties.numel()))
+                        chosen[ties[:take]] = True
+                        remaining_ties -= take
+                selected[start:end] = chosen.cpu().numpy()
+
+            # try uncommenting it if you need a bit more memory
+            # del grad, scores, valid, chosen, ties
+            # parameter.grad = None
 
         selected_total += int(selected.sum())
         drop = ~selected if select == "keep" else selected

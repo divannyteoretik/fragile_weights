@@ -170,6 +170,7 @@ def dense_experiment(
             additional_meta=additional_meta,
         )
         del adapter
+        util.free_accelerator_memory()
 
     result = FragileWeightsLaunchResult.load(result_path)
     mask_artifact_ref = result.history[-1].dense_removed_params
@@ -237,7 +238,9 @@ def dense_experiment(
         log.info("evaluating")
         last_iteration.eval_result = control_adapter.evaluate()
         util.write_json(control_result.model_dump(mode="json"), path)
-        del control_adapter
+
+        del last_iteration, control_result, control_adapter
+        util.free_accelerator_memory()
         log.info("=" * 100)
 
     return result_path

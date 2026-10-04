@@ -47,6 +47,40 @@ def test_mask_record_uses_parameter_info_and_round_trips(tmp_path):
     assert linear.weight[0, 0] == 0
 
 
+def test_mask_record_applies_to_noncontiguous_parameter():
+    model = nn.Module()
+    weight = torch.arange(1, 7, dtype=torch.float32).reshape(2, 3).T
+    model.register_parameter("weight", nn.Parameter(weight))
+    assert not model.weight.is_contiguous()
+
+    parameter_info = get_parameter_infos(model)["weight"]
+    mask = np.zeros(parameter_info.shape, dtype=bool)
+    mask[0, 1] = True
+    record = MaskTensorRecord(
+        parameter_info=parameter_info,
+        mask_semantics="remove",
+        mask=mask,
+    )
+
+    removal_info = record.apply(model, chunk_size=1)
+
+    assert removal_info.rm_info["weight"].n_removed == 1
+    assert model.weight[0, 1] == 0
+    assert int(model.weight.eq(0).sum()) == 1
+
+
+def test_mask_record_rejects_wrong_number_of_elements():
+    model = nn.Sequential(nn.Linear(3, 2, bias=False))
+    parameter_info = get_parameter_infos(model)["0.weight"]
+    record = MaskTensorRecord(
+        parameter_info=parameter_info,
+        mask=np.ones(parameter_info.numel + 1, dtype=bool),
+    )
+
+    with pytest.raises(ValueError, match="has 7 elements; expected 6"):
+        record.apply(model)
+
+
 def test_mask_artifact_json_contains_metadata_references(tmp_path):
     model = nn.Sequential(nn.Linear(3, 2, bias=False))
     parameter_info = get_parameter_infos(model)["0.weight"]
@@ -224,6 +258,42 @@ def test_dense_global_topk_mask_removes_expected_weights(
     assert (
         sum(info.n_removed for info in result.parameter_removal_info.rm_info.values())
         == expected_removed
+    )
+
+
+def test_inverse_dense_mask_covers_parameters_without_gradients():
+    model = nn.Sequential(
+        nn.Linear(2, 2, bias=False),
+        nn.Linear(2, 2, bias=False),
+    )
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.fill_(1)
+    model[0].weight.grad = torch.ones_like(model[0].weight)
+    assert model[1].weight.grad is None
+
+    parameter_names = tuple(name for name, _ in model.named_parameters())
+    mask_generator = make_dense_global_topk_mask_generator(
+        model,
+        parameter_names=parameter_names,
+        score_fn=lambda grad, weight: grad * weight,
+        k=1,
+        select="remove",
+        chunk_size=2,
+    )
+    result = apply_global_topk_masks(
+        model,
+        mask_generator,
+        inverse=True,
+        keep_in_memory=True,
+        mask_artifact_save_dir=None,
+    )
+
+    assert set(result.mask_artifact.record_dict) == set(parameter_names)
+    assert sum(int(parameter.count_nonzero()) for parameter in model.parameters()) == 1
+    assert (
+        sum(info.n_removed for info in result.parameter_removal_info.rm_info.values())
+        == 7
     )
 
 

@@ -99,6 +99,16 @@ class FragileWeightsLaunchResult(BaseModel):
             artifact = step.dense_removed_params
             if artifact is None or artifact.directory is None:
                 raise ValueError(f"iteration {step.iteration} has no saved dense mask")
+            if self.selected_parameter_names:
+                expected_names = set(self.selected_parameter_names)
+                artifact_names = set(artifact.record_dict)
+                if artifact_names != expected_names:
+                    missing = sorted(expected_names - artifact_names)
+                    extra = sorted(artifact_names - expected_names)
+                    raise ValueError(
+                        f"iteration {step.iteration} dense mask does not cover the "
+                        f"selected parameter scope; missing={missing}, extra={extra}"
+                    )
             directory = Path(artifact.directory)
             filenames = [
                 "manifest",
