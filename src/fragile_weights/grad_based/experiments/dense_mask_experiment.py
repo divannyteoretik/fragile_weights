@@ -24,9 +24,8 @@ from fragile_weights.grad_based.base.grad_helpers import MaskArtifact
 from fragile_weights.grad_based.experiments.experiments_common import (
     COMMON_ADAPTER_CONFIG,
     GRAD_SCORE_FNS,
-    IMAGE_ADAPTER_CONFIG,
-    LLM_ADAPTER_CONFIG,
     N_RANDOM_LAUNCHES,
+    get_adapter_configs,
 )
 from fragile_weights.grad_based.image_classification.mnist_experiments import (
     train_from_grid,
@@ -41,11 +40,21 @@ from fragile_weights.grad_based.run_simple_fragile_weights import (
 
 LLM_MODELS = [
     "gpt2",
-    # "google/gemma-2b",
-    # "meta-llama/llama-2-7b-hf",
-    # "google/gemma3-1b-it",
-    # "meta-models/Muse-Glimmer-30B",
-    # "Qwen/Qwen3.8-27B",
+    #
+    "meta-llama/llama-2-7b-hf",
+    "meta-llama/llama-2-13b-hf",
+    "meta-llama/Meta-Llama-3-8B",
+    # "meta-llama/llama-3-70B",
+    # "meta-llama/llama-3.1-405B",
+    "mistralai/Mistral-7B-v0.1",
+    "microsoft/phi-3-mini-4k-instruct",
+    # "mistralai/Mixtral-8x7B-v0.1",
+    "microsoft/phi-3-medium-4k-instruct",
+    "google/gemma-2-2b",
+    "google/gemma-2-9b",
+    # "google/gemma-2-27b",
+    #    "openai/gpt-oss-20b",
+    #   "meta-models/Muse-Glimmer-30B",
 ]
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
@@ -95,50 +104,17 @@ def get_mnist_configs() -> dict[str, dict[str, Any]]:
     return configs
 
 
-LLM_CONFIGS = {
-    f"llm__{model_path}": {
-        **COMMON_ADAPTER_CONFIG,
-        **LLM_ADAPTER_CONFIG,
-        "type": "llm",
-        "model": model_path,
-    }
-    for model_path in LLM_MODELS
-}
-
-
-VIT_CONFIGS = {
-    f"vit__{model_path}": {
-        **COMMON_ADAPTER_CONFIG,
-        **IMAGE_ADAPTER_CONFIG,
-        "type": "vit",
-        "model": model_path,
-    }
-    for model_path in VIT_MODELS
-}
-
-
-RESNET_CONFIGS = {
-    f"resnet__{model_path}": {
-        **COMMON_ADAPTER_CONFIG,
-        **IMAGE_ADAPTER_CONFIG,
-        "type": "resnet",
-        "model": model_path,
-    }
-    for model_path in RESNET_MODELS
-}
-
-
-def get_adapter_configs(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
-    """Build the named values used by the adapter-config grid dimension."""
-    configs: dict[str, dict[str, Any]] = {
-        **LLM_CONFIGS,
-        **VIT_CONFIGS,
-        **RESNET_CONFIGS,
-    }
-
+def get_experiment_adapter_configs(
+    args: argparse.Namespace,
+) -> dict[str, dict[str, Any]]:
+    """Build this experiment's adapter grid, optionally including MNIST."""
+    configs = get_adapter_configs(
+        llm_models=LLM_MODELS,
+        vit_models=VIT_MODELS,
+        resnet_models=RESNET_MODELS,
+    )
     if args.add_mnist:
         configs.update(get_mnist_configs())
-
     if not configs:
         raise ValueError("the adapter configuration grid is empty")
     return configs
@@ -309,7 +285,7 @@ def main() -> None:
     COMMON_ADAPTER_CONFIG["dtype"] = args.dtype
     COMMON_ADAPTER_CONFIG["streaming_cache_rounding"] = args.streaming_cache_rounding
 
-    params_grid = make_params_grid(get_adapter_configs(args))
+    params_grid = make_params_grid(get_experiment_adapter_configs(args))
     util.grid_search_named(params_grid, dense_experiment_from_grid)
 
 

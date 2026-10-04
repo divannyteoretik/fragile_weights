@@ -1,3 +1,4 @@
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 COMMON_ADAPTER_CONFIG: dict[str, Any] = {
@@ -29,6 +30,58 @@ IMAGE_ADAPTER_CONFIG: dict[str, Any] = {
     "image_column": "image",
     "label_column": "label",
 }
+
+
+def get_adapter_configs(
+    *,
+    llm_models: Iterable[str] = (),
+    vit_models: Iterable[str] = (),
+    resnet_models: Iterable[str] = (),
+    llm_overrides: Mapping[str, Any] | None = None,
+    image_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build named adapter configs for a language-and-vision model grid.
+
+    Configs are assembled when this function is called, so command-line
+    overrides made to ``COMMON_ADAPTER_CONFIG`` are included in every entry.
+    """
+    llm_config = {
+        **COMMON_ADAPTER_CONFIG,
+        **LLM_ADAPTER_CONFIG,
+        **(llm_overrides or {}),
+    }
+    image_config = {
+        **COMMON_ADAPTER_CONFIG,
+        **IMAGE_ADAPTER_CONFIG,
+        **(image_overrides or {}),
+    }
+    return {
+        **{
+            f"llm__{model_path}": {
+                **llm_config,
+                "type": "llm",
+                "model": model_path,
+            }
+            for model_path in llm_models
+        },
+        **{
+            f"vit__{model_path}": {
+                **image_config,
+                "type": "vit",
+                "model": model_path,
+            }
+            for model_path in vit_models
+        },
+        **{
+            f"resnet__{model_path}": {
+                **image_config,
+                "type": "resnet",
+                "model": model_path,
+            }
+            for model_path in resnet_models
+        },
+    }
+
 
 GRAD_SCORE_FNS = ["neg_grad_x_w", "abs_grad_x_w"]
 
