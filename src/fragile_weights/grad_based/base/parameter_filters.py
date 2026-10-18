@@ -54,7 +54,10 @@ ConvModule: TypeAlias = (
     | nn.ConvTranspose3d
 )
 
-TRANSFORMER_BLOCK_RE = re.compile(r"(?:^|\.)(?:layers|h)\.(?P<block_index>\d+)(?:\.|$)")
+TRANSFORMER_BLOCK_RE = re.compile(
+    r"(?:^|\.)(?:(?:layers|h)\.|encoder\.layer\.)"
+    r"(?P<block_index>\d+)(?:\.|$)"
+)
 LM_HEAD_RE = re.compile(r"(?:^|\.)lm_head(?:\.|$)")
 
 
@@ -386,5 +389,32 @@ FILTERS = {
         "transformer_block_norms",
         roles=[PhysicalRole.NORM],
         block_only=True,
+    ),
+    "mlp_down": ParamFilter(
+        "mlp_down",
+        param_regex=(
+            r"(?:^|\.)(?:mlp\.(?:down_proj|c_proj)|fc2|output\.dense|"
+            r"block_sparse_moe\.experts\.\d+\.w2)\.weight$"
+        ),
+        roles=[PhysicalRole.LINEAR],
+        block_only=True,
+        include_bias=False,
+    ),
+    "transformer_block_linear_no_bias": ParamFilter(
+        "transformer_block_linear_no_bias",
+        roles=[PhysicalRole.LINEAR],
+        block_only=True,
+        include_bias=False,
+    ),
+    "resnet_block_conv_no_bias": ParamFilter(
+        "resnet_block_conv_no_bias",
+        param_regex=r"(?:^|\.)encoder\.stages\.\d+\.layers\.\d+(?:\.|$)",
+        roles=[PhysicalRole.CONV],
+        include_bias=False,
+    ),
+    "linear_conv_no_bias": ParamFilter(
+        "linear_conv_no_bias",
+        roles=[PhysicalRole.LINEAR, PhysicalRole.CONV],
+        include_bias=False,
     ),
 }

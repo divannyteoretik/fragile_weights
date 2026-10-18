@@ -1,6 +1,15 @@
 import pytest
 import torch.nn as nn
-from transformers import AutoModelForCausalLM, GPT2Config, LlamaConfig, OPTConfig
+from transformers import (
+    AutoModelForCausalLM,
+    DeiTConfig,
+    DeiTForImageClassification,
+    GPT2Config,
+    LlamaConfig,
+    OPTConfig,
+    ResNetConfig,
+    ResNetForImageClassification,
+)
 from transformers.pytorch_utils import Conv1D
 
 from fragile_weights.grad_based.base.parameter_filters import (
@@ -65,6 +74,41 @@ def test_all_norms_filter_selects_batch_norm_parameters():
     model = nn.Sequential(nn.Conv2d(3, 8, kernel_size=3), nn.BatchNorm2d(8))
 
     assert FILTERS["all_norms"].resolve(model) == ("1.weight", "1.bias")
+
+
+def test_linear_conv_no_bias_excludes_norms_and_biases():
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, kernel_size=3),
+        nn.BatchNorm2d(8),
+        nn.ReLU(),
+        nn.Flatten(),
+        nn.Linear(8, 2),
+    )
+
+    assert FILTERS["linear_conv_no_bias"].resolve(model) == (
+        "0.weight",
+        "4.weight",
+    )
+
+
+def test_resnet_block_conv_filter_excludes_stem_norms_and_classifier():
+    config = ResNetConfig(
+        embedding_size=8,
+        hidden_sizes=[8, 16],
+        depths=[1, 1],
+        layer_type="basic",
+        num_labels=3,
+    )
+    model = ResNetForImageClassification(config)
+
+    selected = FILTERS["resnet_block_conv_no_bias"].resolve(model)
+
+    assert len(selected) == 5
+    assert all(".encoder.stages." in name for name in selected)
+    assert all(name.endswith(".convolution.weight") for name in selected)
+    assert not any("embedder" in name for name in selected)
+    assert not any("classifier" in name for name in selected)
+    assert set(selected) < set(FILTERS["linear_conv_no_bias"].resolve(model))
 
 
 def test_named_filter_can_be_inverted_from_config():
@@ -158,8 +202,19 @@ def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
     assert n_filter_all_elements == n_total_elements
 
     block_parameters = set(FILTERS["transformer_block"].resolve(model))
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
 
     assert block_parameters <= all_parameters
+    assert block_linear_parameters
+    assert block_linear_parameters <= block_parameters
+    assert all(not name.endswith(".bias") for name in block_linear_parameters)
+    assert mlp_down_parameters
+    assert mlp_down_parameters <= block_linear_parameters
+    assert len(mlp_down_parameters) == config.num_hidden_layers
+    assert all(name.endswith(".weight") for name in mlp_down_parameters)
 
     parameter_infos = get_parameter_infos(model)
     block_info = parameter_infos[next(iter(block_parameters))]
@@ -172,4 +227,31 @@ def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
         f"{type(model).__name__}: transformer-block filter selected "
         f"{len(block_parameters)}/{len(all_parameters)} parameter tensors "
         f"({selected_fraction:.1%})"
+    )
+
+
+def test_deit_filters_select_mlp_down_and_block_linear_weights():
+    config = DeiTConfig(
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        hidden_size=16,
+        intermediate_size=32,
+        image_size=16,
+        patch_size=8,
+        num_labels=3,
+    )
+    model = DeiTForImageClassification(config)
+
+    block_parameters = set(FILTERS["transformer_block"].resolve(model))
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+
+    assert block_linear_parameters <= block_parameters
+    assert mlp_down_parameters <= block_linear_parameters
+    assert len(mlp_down_parameters) == config.num_hidden_layers
+    assert all(
+        name.endswith((".fc2.weight", ".output.dense.weight"))
+        for name in mlp_down_parameters
     )

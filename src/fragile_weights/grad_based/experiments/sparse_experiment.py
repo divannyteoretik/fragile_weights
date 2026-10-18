@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -50,27 +50,47 @@ LLM_MODELS += [
     "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
-LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
 FILTERS = ["all"]
+ADDITIONAL_LAUNCH_GRIDS = [
+    (
+        {"llm", "vit"},
+        GRAD_SCORE_FNS,
+        ["transformer_block"],
+    ),
+    (
+        {"llm", "vit"},
+        ["neg_grad_x_w"],
+        ["mlp_down", "transformer_block_linear_no_bias"],
+    ),
+    (
+        {"resnet"},
+        ["neg_grad_x_w"],
+        ["resnet_block_conv_no_bias", "linear_conv_no_bias"],
+    ),
+]
 N_ITERATIONS = 50
 N_RANDOM_LAUNCHES = 3
 IMAGE_EVAL_SAMPLES = 2000
 RANDOMIZE_X_FACTORS = [1, 2]
+RANDOMIZED_FILTERS = {"all"}
 
 
 def make_params_grid(
     adapter_configs: Mapping[str, dict[str, Any]],
+    *,
+    scores: Sequence[str] = GRAD_SCORE_FNS,
+    filters: Sequence[str] = FILTERS,
 ) -> dict[str, Any]:
     """Build the named parameter grid consumed by ``grid_search_named``."""
     if not adapter_configs:
         raise ValueError("the adapter configuration grid is empty")
     return {
         "adapter_config": dict(adapter_configs),
-        "score": GRAD_SCORE_FNS,
-        "filter": FILTERS,
+        "score": list(scores),
+        "filter": list(filters),
     }
 
 
@@ -112,6 +132,10 @@ def sparse_experiment(experiment_info: dict[str, Any]) -> None:
             result_path=result_path,
         )
         del adapter
+
+    if param_filter not in RANDOMIZED_FILTERS:
+        util.log.info("skipping random controls for filter=%s", param_filter)
+        return
 
     random_dir = res_dir / "random"
     random_dir.mkdir(parents=True, exist_ok=True)
@@ -180,6 +204,20 @@ def main() -> None:
     )
     params_grid = make_params_grid(adapter_configs)
     util.grid_search_named(params_grid, sparse_experiment)
+
+    for adapter_types, scores, filters in ADDITIONAL_LAUNCH_GRIDS:
+        matching_configs = {
+            name: config
+            for name, config in adapter_configs.items()
+            if config["type"] in adapter_types
+        }
+        if matching_configs:
+            additional_grid = make_params_grid(
+                matching_configs,
+                scores=scores,
+                filters=filters,
+            )
+            util.grid_search_named(additional_grid, sparse_experiment)
 
 
 if __name__ == "__main__":
