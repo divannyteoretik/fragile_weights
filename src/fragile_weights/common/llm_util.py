@@ -30,6 +30,17 @@ LLMBatch = dict[str, torch.Tensor]
 DEFAULT_TOKENDIM_MAP = {"gemma3_text": -2}
 
 
+def transformer_token_dim(model_name: str, activations_ndim: int) -> int:
+    """Return the token axis for a supported transformer activation layout."""
+    if activations_ndim < 2:
+        raise ValueError(f"expected at least 2 dimensions, got {activations_ndim}")
+    if activations_ndim == 2:
+        return 0
+    if activations_ndim in (3, 4):
+        return DEFAULT_TOKENDIM_MAP.get(model_name, 1) % activations_ndim
+    raise ValueError(f"no default activation layout with {activations_ndim} dimensions")
+
+
 def transformer_reduction_dims(
     model_name: str, module_name: str, activations: torch.Tensor
 ) -> tuple[int, ...]:
@@ -41,11 +52,8 @@ def transformer_reduction_dims(
         )
     if activations.ndim == 2:
         return (0,)
-    if activations.ndim == 3:
-        return (0, 1)
-    if activations.ndim == 4:
-        token_dim = DEFAULT_TOKENDIM_MAP.get(model_name, 1) % activations.ndim
-        return (0, token_dim)
+    if activations.ndim in (3, 4):
+        return (0, transformer_token_dim(model_name, activations.ndim))
     raise ValueError(
         f"no default activation layout for {module_name} with shape "
         f"{tuple(activations.shape)}"

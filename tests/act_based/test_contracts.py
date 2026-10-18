@@ -5,11 +5,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from fragile_weights.act_based import (
-    input_tokens_type,
-    la_dynamics,
-    model_activation_data,
-)
+from fragile_weights.act_based import input_tokens_type, la_dynamics
 from fragile_weights.act_based.core import LALayerType, SingleLargeActivationInfo
 from fragile_weights.act_based.la_selection_algorithms import (
     _recover_full_activation_idx,
@@ -33,7 +29,6 @@ from fragile_weights.config.global_config import SaveActivationMode
 
 
 def make_data(monkeypatch, *, with_bias=False):
-    monkeypatch.setattr(model_activation_data, "LOG_MAX_ACTIVATION_INFO", True)
     inputs = torch.tensor([[[1.0, 2.0]]])
     weights = torch.arange(1.0, 9.0).reshape(4, 2)
     bias = torch.ones(4) if with_bias else None
@@ -89,7 +84,6 @@ def test_selection_uses_layer_data_and_public_selection_api(monkeypatch, selecti
 
 
 def test_topk_activations_reduces_batch_and_token_dims(monkeypatch):
-    monkeypatch.setattr(model_activation_data, "LOG_MAX_ACTIVATION_INFO", False)
     inputs = torch.tensor(
         [
             [[10.0, 1.0], [9.0, 2.0]],
@@ -110,6 +104,11 @@ def test_topk_activations_reduces_batch_and_token_dims(monkeypatch):
     )
     data = ModelActivationData(wrapper, [hook])
 
+    # Transformer-block top-k is independent of LA selection and logging.
+    block_topk = data.transformer_block_topk(2)
+    assert [item.value for item in block_topk] == [20.0, 10.0]
+    assert [item.index for item in block_topk] == [(1,), (0,)]
+    assert all(item.layer_type == "MLP_DOWN" for item in block_topk)
     activations = get_topk_activations(data, False, 2)
 
     assert [activation.idx for activation in activations] == [
@@ -348,6 +347,7 @@ def test_get_activations_info_sorts_float_values_by_magnitude(monkeypatch):
     data.get_large_activations.return_value = activations
     data.get_all_activations_data.return_value = {}
     data.compute_absmax_per_channel.return_value = []
+    data.transformer_block_topk.return_value = []
     monkeypatch.setattr(la_dynamics, "ModelActivationData", Mock(return_value=data))
     model = Mock(device="cpu")
     wrapper = SimpleNamespace(model=model, _model_original=model, blocks=[])

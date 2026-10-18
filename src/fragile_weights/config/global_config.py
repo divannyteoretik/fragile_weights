@@ -38,14 +38,3 @@ EVAL_ACC = True
 #     },
 #     {"dataset_name": "karpathy/tiny_shakespeare", "dataset_field": "text"},
 # ]
-
-
-# show max activation across all layers in the logs
-# WARNING: it might slow down the algorithm since we compute
-# maximums across all layers and blocks, not just on the
-# layers where we select large activations and modify
-# weights
-# You can disable this setting if you don't check the logs: all
-# activation info is saved in the experiment data,
-# you can analyze activations using this data
-LOG_MAX_ACTIVATION_INFO = True

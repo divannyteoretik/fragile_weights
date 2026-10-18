@@ -4,15 +4,17 @@ from dataclasses import dataclass
 
 import torch
 
-from fragile_weights.act_based.core import LALayerType, SingleLargeActivationInfo
+from fragile_weights.act_based.core import (
+    LALayerType,
+    SingleLargeActivationInfo,
+    TransformerBlockActivationValue,
+)
 from fragile_weights.act_based.layer_selection import LayerSelection
 from fragile_weights.act_based.model_wrapper import ModelWrapper
 from fragile_weights.common import util
+from fragile_weights.common.llm_util import transformer_dim_reduction
 from fragile_weights.common.util import log
-from fragile_weights.config.global_config import (
-    LOG_MAX_ACTIVATION_INFO,
-    SaveActivationMode,
-)
+from fragile_weights.config.global_config import SaveActivationMode
 
 
 def create_offsets(activation_shape, n_sublayers, dim=-1):
@@ -168,15 +170,10 @@ class ModelActivationData:
                 for i, sublayer in enumerate(sublayer_arr):
                     activations_val = activation_val_arr[i]
 
-                    activations_maxabs = None
-                    activation_argmax_tokenidx = None
-                    if LOG_MAX_ACTIVATION_INFO:
-                        activations_argmax = util.argmax_multidim(activations_val)
-                        activations_maxabs = float(
-                            abs(activations_val[activations_argmax])
-                        )
-                        if token_dim is not None:
-                            activation_argmax_tokenidx = activations_argmax[token_dim]
+                    # Retain each layer maximum for unconditional global logging.
+                    activations_maxabs = float(activations_val.detach().abs().amax())
+                    activations_argmax = util.argmax_multidim(activations_val)
+                    activation_argmax_tokenidx = activations_argmax[token_dim]
 
                     weights_val = w_val_arr[i]
                     bias_val = bias_val_arr[i]
@@ -322,19 +319,63 @@ class ModelActivationData:
         #  "non_blocks": {"some_layer": [...], "another_layer": [...], }}
         return res_blocks
 
+    def transformer_block_topk(self, k: int) -> list[TransformerBlockActivationValue]:
+        """Return top-k block activations after reducing batch and token axes."""
+        if k <= 0:
+            return []
+        candidates: list[TransformerBlockActivationValue] = []
+        for layer in self.traverse_all_layers():
+            activations = layer.tensors["activations"].data.detach()
+            reduced = transformer_dim_reduction(
+                self.model_wrapper.model_type,
+                layer.layer_name,
+                activations,
+            )
+            flat = reduced.flatten()
+            layer_k = min(k, flat.numel())
+            if layer_k == 0:
+                continue
+            topk = torch.topk(flat, k=layer_k)
+            coordinates = torch.unravel_index(topk.indices, reduced.shape)
+            layer_type = layer.layer_idx.layer_type
+            layer_type_name = (
+                layer_type.name
+                if hasattr(layer_type, "name") and layer_type.name is not None
+                else str(layer_type)
+            )
+            for position, value in enumerate(topk.values):
+                candidates.append(
+                    TransformerBlockActivationValue(
+                        value=float(value),
+                        index=tuple(int(axis[position]) for axis in coordinates),
+                        layer_name=layer.layer_name,
+                        layer_type=layer_type_name,
+                        block_idx=layer.layer_idx.block_idx,
+                        expert_block_idx=layer.layer_idx.expert_block_idx,
+                    )
+                )
+        return sorted(candidates, key=lambda item: item.value, reverse=True)[:k]
+
     def log_activations_maxabs_info(self):
         max_info_arr = []
         max_vals_arr = []
-        for block_idx, block in enumerate(self.blocks):
-            for layer_type, layer_data in block.layers.items():
-                assert layer_data.activation_maxabs is not None
-                cur_max_abs = layer_data.activation_maxabs
+        for layer_data in self.traverse_all_layers():
+            assert layer_data.activation_maxabs is not None
+            cur_max_abs = layer_data.activation_maxabs
+            layer_idx = layer_data.layer_idx
 
-                log.debug(f"{block_idx}_{layer_type} {layer_data.activation_maxabs=}")
+            log.debug(
+                f"{layer_idx.block_idx}_{layer_idx.layer_type} "
+                f"{layer_data.activation_maxabs=}"
+            )
 
-                max_info = (block_idx, str(layer_type), cur_max_abs)
-                max_info_arr.append(max_info)
-                max_vals_arr.append(cur_max_abs)
+            max_info = (
+                layer_idx.block_idx,
+                str(layer_idx.layer_type),
+                cur_max_abs,
+            )
+            max_info_arr.append(max_info)
+            max_vals_arr.append(cur_max_abs)
 
         max_info_sorted = sorted(max_info_arr, key=lambda x: x[2], reverse=True)
         log.info(f"top 10 large activations across ALL layers: {max_info_sorted[:10]}")

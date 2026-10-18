@@ -6,6 +6,7 @@ import torch
 from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
 
 from fragile_weights.act_based.core import LALayerType, WeightInfo
+from fragile_weights.common.llm_util import transformer_token_dim
 from fragile_weights.common.util import log
 
 # We define map in "reverse" way (original layer name -> layer types)
@@ -138,13 +139,6 @@ REVERSE_LAYER_MAP["olmo"] = copy.deepcopy(REVERSE_LAYER_MAP["llama"])
 REVERSE_LAYER_MAP["mistral"] = copy.deepcopy(REVERSE_LAYER_MAP["llama"])
 REVERSE_LAYER_MAP["smollm3"] = copy.deepcopy(REVERSE_LAYER_MAP["llama"])
 
-DEFAULT_TOKENDIM_MAP = {m: 1 for m in REVERSE_LAYER_MAP}
-# WHY, google? I understand that it's -2 for all gemma3 layers
-# instead of "1 but sometimes it's 0", but it's still doesn't
-# look right, given that it's 1 for all other models, including other
-# gemma models
-DEFAULT_TOKENDIM_MAP["gemma3_text"] = -2
-
 # we take it via EXPERTS_BLOCK_PREFIX.get(model_type, None), so we don't
 # need to specify expert blocks on models without experts
 EXPERTS_INFO = {"mixtral": {"prefix": "block_sparse_moe.experts", "n_experts": 8}}
@@ -202,7 +196,6 @@ class ModelWrapper:
 
         self.model = model
         self.reverse_layer_map = REVERSE_LAYER_MAP[self.model_type]
-        self.default_tokendim = DEFAULT_TOKENDIM_MAP[self.model_type]
         self.experts_info = EXPERTS_INFO.get(self.model_type, None)
 
     # WARNING: I can't make device_map="auto" work (transformers>=4.51.3): the results
@@ -248,15 +241,8 @@ class ModelWrapper:
     # always at the first token?). Sometimes we select `batch` dimension,
     # and not `token` dimension (in MLP layers?) but since batch_size is always 1
     # in our experiments, it doesn't significantly affect the results
-    # TODO: go over all layers in all models (uncomment logs in the hook functions)
-    # and make dict of layer_name -> token_dim, where token_dim might be None
-    # I suspect that we don't have tokendim only when activations_ndim == 2
-    # but I'm not sure
-    def get_tokendim(self, activations_ndim: int):
-        assert activations_ndim >= 2, "activations_ndim must be >= 2"
-        if activations_ndim == 2:
-            return 0
-        return self.default_tokendim
+    def get_tokendim(self, activations_ndim: int) -> int:
+        return transformer_token_dim(self.model_type, activations_ndim)
 
     def get_layer_by_name(self, layer_name: str, base_module=None):
         layer = self.blocks if base_module is None else base_module

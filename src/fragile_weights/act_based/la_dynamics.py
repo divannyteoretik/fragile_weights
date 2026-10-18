@@ -32,7 +32,6 @@ from fragile_weights.config.dataset_configs import (
 )
 from fragile_weights.config.global_config import (
     EVAL_ACC,
-    LOG_MAX_ACTIVATION_INFO,
     SAVE_ACTIVATION_MODE,
     SAVE_LA_INPUTS_AND_WEIGHTS,
     SaveActivationMode,
@@ -44,6 +43,7 @@ def get_activations_info(
     model_inputs,
     get_activations_fn,
     save_activation_mode: SaveActivationMode = SAVE_ACTIVATION_MODE,
+    transformer_block_topk_k: int = 10,
     # process_layer_activations_fn,
     # la_layers_selection: LayerSelection,
 ):
@@ -153,8 +153,7 @@ def get_activations_info(
     for h in hooks:
         h.remove()
 
-    if LOG_MAX_ACTIVATION_INFO:
-        model_activation_data.log_activations_maxabs_info()
+    model_activation_data.log_activations_maxabs_info()
 
     activations_data = {}
     absmax_per_channel = None
@@ -167,10 +166,14 @@ def get_activations_info(
         # Per-sublayer absmax-over-tokens, used by the gradient-vs-LA cross-check.
         absmax_per_channel = model_activation_data.compute_absmax_per_channel()
 
+    transformer_block_topk = model_activation_data.transformer_block_topk(
+        transformer_block_topk_k
+    )
     return ActivationInfo(
         large_activations=la_arr,
         activation_layers=activations_data,
         absmax_per_channel=absmax_per_channel,
+        transformer_block_topk=transformer_block_topk,
     )
 
 
@@ -195,6 +198,7 @@ def compute_la_dynamics(
     eval_fn=None,
     n_iterations=100,
     save_activation_mode: SaveActivationMode = SAVE_ACTIVATION_MODE,
+    transformer_block_topk_k: int = 10,
     # randomize_activations=False,
     # randomize_weights=False,
 ):
@@ -212,6 +216,7 @@ def compute_la_dynamics(
         model_inputs=model_inputs,
         get_activations_fn=get_activations_fn,
         save_activation_mode=save_activation_mode,
+        transformer_block_topk_k=transformer_block_topk_k,
     )
 
     input_tokens_as_list = model_inputs["input_ids"].tolist()
@@ -238,6 +243,7 @@ def compute_la_dynamics(
             model_inputs=model_inputs,
             get_activations_fn=get_activations_fn,
             save_activation_mode=save_activation_mode,
+            transformer_block_topk_k=transformer_block_topk_k,
         )
 
         # TODO: we might want to randomize activations and perform the rest of the
@@ -443,6 +449,9 @@ def compute_and_save_la_dynamics(
         n_iterations=n_iterations,
         save_activation_mode=experiment_params.get(
             "save_activation_mode", SAVE_ACTIVATION_MODE
+        ),
+        transformer_block_topk_k=int(
+            experiment_params.get("transformer_block_topk_k", 10)
         ),
     )
 

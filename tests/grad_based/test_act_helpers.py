@@ -4,11 +4,16 @@ import torch.nn as nn
 from fragile_weights.common.llm_util import (
     transformer_dim_reduction,
     transformer_reduction_dims,
+    transformer_token_dim,
 )
 from fragile_weights.grad_based.base.act_helpers import ActivationTopKCollector
 
 
 def test_transformer_dim_reduction_covers_supported_transformer_layouts():
+    assert transformer_token_dim("gpt2", 2) == 0
+    assert transformer_token_dim("gpt2", 3) == 1
+    assert transformer_token_dim("gemma3_text", 4) == 2
+
     two_dimensional = torch.arange(3 * 4).reshape(3, 4).float()
     reduced = transformer_dim_reduction("gpt2", "projection", two_dimensional)
     assert transformer_reduction_dims("gpt2", "projection", two_dimensional) == (0,)

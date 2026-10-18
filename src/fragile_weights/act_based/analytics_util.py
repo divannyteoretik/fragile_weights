@@ -282,9 +282,28 @@ def get_mean_relative_diff_by_max(col1, col2):
     return np.mean(abs_diff / min_vals)
 
 
+def smape(col1, col2):
+    """Return sMAPE as a unitless fraction on a 0--2 scale."""
+    col1 = np.asarray(col1, dtype=float)
+    col2 = np.asarray(col2, dtype=float)
+    if col1.shape != col2.shape:
+        raise ValueError(f"shape mismatch: {col1.shape} != {col2.shape}")
+
+    numerator = np.abs(col1 - col2)
+    denominator = (np.abs(col1) + np.abs(col2)) / 2
+    relative_error = np.divide(
+        numerator,
+        denominator,
+        out=np.zeros_like(numerator),
+        where=denominator != 0,
+    )
+    return float(np.mean(relative_error))
+
+
 def compare_columns(col1, col2):
-    print("mean abs diff:", np.mean(np.abs(np.array(col1) - np.array(col2))))
-    print("max abs diff: ", np.max(np.abs(np.array(col1) - np.array(col2))))
+    print("mean abs error (MAE):", np.mean(np.abs(np.array(col1) - np.array(col2))))
+    print("max  abs error: ", np.max(np.abs(np.array(col1) - np.array(col2))))
+    print("sMAPE (unitless fraction):", smape(col1, col2))
     print(
         "mean relative diff (relative to min):",
         get_mean_relative_diff_by_min(col1, col2),

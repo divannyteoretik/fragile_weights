@@ -281,6 +281,18 @@ class SingleLargeActivationInfo:
 
 
 @dataclass
+class TransformerBlockActivationValue:
+    """One ranked max-|activation| value from a transformer-block layer."""
+
+    value: float
+    index: tuple[int, ...]
+    layer_name: str
+    layer_type: str
+    block_idx: int
+    expert_block_idx: int | None = None
+
+
+@dataclass
 class ActivationInfo:
     large_activations: list[SingleLargeActivationInfo]
     activation_layers: dict
@@ -300,6 +312,9 @@ class ActivationInfo:
     # Defaults to None so existing pipelines that don't compute it serialize
     # cheaply.
     absmax_per_channel: list | None = None
+
+    # Ranked independently of the layer selection used to choose removable weights.
+    transformer_block_topk: list[TransformerBlockActivationValue] | None = None
 
 
 @dataclass
