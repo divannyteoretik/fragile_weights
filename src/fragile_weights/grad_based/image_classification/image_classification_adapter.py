@@ -9,6 +9,7 @@ from typing import Any, Self
 
 import torch
 import torch.nn as nn
+from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForImageClassification
 
 from fragile_weights.common import util
@@ -159,6 +160,25 @@ def image_classification_forward(
     return model(images)
 
 
+def log_image_classification_label_coverage(
+    dataloader: Iterable[ImageClassificationBatch], subset_name: str
+) -> int:
+    """Log and return the number of unique labels in a selected subset."""
+    labels: set[int] = set()
+    n_samples = 0
+    for batch in dataloader:
+        batch_labels = batch["labels"].detach().cpu().reshape(-1)
+        labels.update(int(label) for label in batch_labels.tolist())
+        n_samples += batch_labels.numel()
+    log.info(
+        "%s label coverage: %d unique labels across %d samples",
+        subset_name,
+        len(labels),
+        n_samples,
+    )
+    return len(labels)
+
+
 def evaluate_image_classification(
     model: nn.Module, dataloader: Iterable[ImageClassificationBatch]
 ) -> dict[str, float | int]:
@@ -188,6 +208,13 @@ def evaluate_image_classification(
         "cross_entropy": total_loss / total_samples,
         "n_samples": total_samples,
     }
+
+
+def _convert_pil_image_to_rgb(image: Any) -> Any:
+    """Convert non-RGB PIL inputs while leaving other processor inputs intact."""
+    if isinstance(image, Image.Image) and image.mode != "RGB":
+        return image.convert("RGB")
+    return image
 
 
 class ImageClassificationModelAdapter(BaseModelAdapter):
@@ -246,6 +273,9 @@ class ImageClassificationModelAdapter(BaseModelAdapter):
             if config.eval_dataloader_params is not None
             else None
         )
+        log_image_classification_label_coverage(grad_dataloader, "calib")
+        if eval_dataloader is not None:
+            log_image_classification_label_coverage(eval_dataloader, "eval")
         adapter = cls(
             model,
             param_filter,
@@ -280,6 +310,10 @@ class ImageClassificationModelAdapter(BaseModelAdapter):
         processor = AutoImageProcessor.from_pretrained(model_name)
 
         def transform(image: Any) -> torch.Tensor:
+            # ImageNet contains a small number of grayscale images. Recent fast
+            # image processors preserve their single channel, then fail when
+            # applying the model's three-channel normalization statistics.
+            image = _convert_pil_image_to_rgb(image)
             processed = processor(images=image, return_tensors="pt")
             return processed["pixel_values"][0]
 

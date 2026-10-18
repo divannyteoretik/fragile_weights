@@ -409,8 +409,8 @@ class MaskTensorRecord(BaseModel):
                     drop = drop.to(device=parameter.device)
                     flat_parameter[start:end].masked_fill_(drop, 0)
             else:
-                # Flattening would require a full parameter copy. Instead, retain
-                # support for unusual strides by transferring the full mask.
+                # operate on full parameter (takes more memory)
+                # when the param is non-contiguous
                 drop = torch.from_numpy(mask.reshape(self.shape))
                 if not drop_set_bits:
                     drop = torch.logical_not(drop)

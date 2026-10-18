@@ -38,7 +38,7 @@ from .mnistmlp_model import (
     train_model,
 )
 
-SEEDS = list(range(2))
+SEEDS = list(range(5))
 CHECKPOINT_DIR = RESULTS_DIR / EXPERIMENT_FAMILY / "mnist_checkpoints"
 EXPERIMENT_DIR = RESULTS_DIR / EXPERIMENT_FAMILY / "mnist"
 
@@ -74,7 +74,7 @@ def run_checkpoint_experiment(
     experiment_config = FragileWeightsConfig(
         # iterations=1_000,
         iterations=1,
-        sparse_k_per_iter=1,
+        dense_fraction_per_iter=0.05,
         score="neg_grad_x_w",
         seed=seed,
     )

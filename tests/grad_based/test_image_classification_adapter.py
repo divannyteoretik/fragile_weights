@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+from PIL import Image
 from torch.utils.data import Dataset
 
 from fragile_weights.common import dataset_util, image_classification_util
@@ -156,6 +157,17 @@ def test_streaming_cache_rounding_covers_multiple_chunks():
     assert (rounded.offset, rounded.n_samples) == (0, 2000)
 
 
+def test_rgb_conversion_handles_grayscale_pil_images():
+    grayscale = Image.new("L", (4, 3))
+
+    converted = image_adapter._convert_pil_image_to_rgb(grayscale)
+
+    assert converted.mode == "RGB"
+    assert converted.size == grayscale.size
+    tensor = torch.ones(1, 4, 3)
+    assert image_adapter._convert_pil_image_to_rgb(tensor) is tensor
+
+
 def test_image_dim_reduction_supports_mlp_vit_and_conv_layouts():
     mlp = torch.arange(2 * 3).reshape(2, 3).float()
     vit = torch.arange(2 * 4 * 3).reshape(2, 4, 3).float()
@@ -184,6 +196,25 @@ class _Classifier(nn.Module):
 
     def forward(self, images):
         return SimpleNamespace(logits=self.linear(images))
+
+
+def test_label_coverage_counts_unique_labels(caplog):
+    batches: list[ImageClassificationBatch] = [
+        {
+            "images": torch.zeros(3, 2),
+            "labels": torch.tensor([4, 4, 7]),
+        },
+        {
+            "images": torch.zeros(2, 2),
+            "labels": torch.tensor([9, 7]),
+        },
+    ]
+    caplog.set_level("INFO")
+
+    count = image_adapter.log_image_classification_label_coverage(batches, "calib")
+
+    assert count == 3
+    assert "calib label coverage: 3 unique labels across 5 samples" in caplog.text
 
 
 def test_image_adapter_evaluates_model_output_with_logits():

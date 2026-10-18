@@ -50,13 +50,14 @@ LLM_MODELS += [
     "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
+LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
 FILTERS = ["all"]
 N_ITERATIONS = 50
 N_RANDOM_LAUNCHES = 3
-IMAGE_EVAL_SAMPLES = 1000
+IMAGE_EVAL_SAMPLES = 2000
 RANDOMIZE_X_FACTORS = [1, 2]
 
 
@@ -171,6 +172,8 @@ def main() -> None:
         # we compute accuracy in this experiment
         llm_overrides={"accuracy_tasks": tuple(LLM_EVAL_ACC_TASKS)},
         image_overrides={
+            "dtype": "float32",
+            # "device": "cpu", # to launch on a macbook
             "eval_samples": IMAGE_EVAL_SAMPLES,
             "streaming_cache_rounding": args.streaming_cache_rounding,
         },

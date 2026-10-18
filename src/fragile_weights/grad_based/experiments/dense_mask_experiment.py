@@ -113,6 +113,7 @@ def get_experiment_adapter_configs(
         vit_models=VIT_MODELS,
         resnet_models=RESNET_MODELS,
     )
+    configs = {}
     if args.add_mnist:
         configs.update(get_mnist_configs())
     if not configs:
@@ -153,6 +154,8 @@ def dense_experiment(
     additional_meta = dict(adapter_config)
     launch_config = {**additional_meta, **asdict(experiment_config)}
     out_dir = RESULTS_DIR / EXPERIMENT_FAMILY / "dense_masks"
+    if adapter_config["type"] == "mnistmlp":
+        out_dir /= "mnist"
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / make_default_res_fname(launch_config)
     result = FragileWeightsLaunchResult.load_completed(result_path, iterations)

@@ -48,7 +48,7 @@ class FragileWeightsConfig:
     iterations: int = 10
     sparse_k_per_iter: int = 0
     dense_fraction_per_iter: float = 0.0
-    dense_relative_to_target_model: bool = False
+    dense_relative_to_whole_model: bool = False
     save_mask_artifact: bool = False
     score: str = "neg_grad_x_w"
     score_chunk_size: int = 4_000_000
@@ -145,7 +145,7 @@ def new_fragile_weights_iteration(
 
     if experiment_config.dense_fraction_per_iter > 0:
         k_dense = round(experiment_config.dense_fraction_per_iter * n_kept_elements)
-        if experiment_config.dense_relative_to_target_model:
+        if experiment_config.dense_relative_to_whole_model:
             k_dense = round(
                 experiment_config.dense_fraction_per_iter * n_total_elements
             )
@@ -372,7 +372,11 @@ def main() -> None:
 
     # if set, we modify k% of the selected weights that have the highest score values
     parser.add_argument("--dense-fraction-per-iter", type=float, default=0.0)
-    parser.add_argument("--dense-relative-to-whole-model", action="store_true")
+    parser.add_argument(
+        "--dense-relative-to-whole-model",
+        action="store_true",
+        help="compute dense removal counts relative to the whole target model",
+    )
 
     parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR / EXPERIMENT_FAMILY)
 
