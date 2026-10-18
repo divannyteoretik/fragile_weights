@@ -7,14 +7,16 @@ import argparse
 from pathlib import Path
 
 import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 import seaborn as sns
+from eval_plotting import add_plot_output_args, save_figure
 from matplotlib.ticker import PercentFormatter
 
 from fragile_weights.grad_based.result_frames import load_result_frames
+
+matplotlib.use("Agg")
+matplotlib.rcParams.update({"pgf.texsystem": "pdflatex", "pgf.rcfonts": False})
 
 
 def load_distribution(paths: list[Path], iterations: str) -> pd.DataFrame:
@@ -28,9 +30,7 @@ def load_distribution(paths: list[Path], iterations: str) -> pd.DataFrame:
     if removals.empty:
         raise ValueError("the launch files contain no removals in the selected scope")
 
-    return removals.groupby(["launch", "layer_type"], as_index=False)[
-        "n_removed"
-    ].sum()
+    return removals.groupby(["launch", "layer_type"], as_index=False)["n_removed"].sum()
 
 
 def load_model_weight_count(paths: list[Path]) -> int:
@@ -51,13 +51,12 @@ def plot_distribution(
     output: Path,
     title: str,
     xlabel: str,
+    add_pgf: bool = False,
 ) -> None:
     """Write a horizontal percentage-bar plot."""
     distribution = distribution.sort_values()
     colors = sns.color_palette("tab10", n_colors=len(distribution))
-    figure, axis = plt.subplots(
-        figsize=(10, max(4, 0.6 * len(distribution) + 2))
-    )
+    figure, axis = plt.subplots(figsize=(10, max(4, 0.6 * len(distribution) + 2)))
     axis.barh(
         distribution.index,
         distribution.values,
@@ -79,10 +78,7 @@ def plot_distribution(
     axis.set_xlim(0, max(float(distribution.max()) + 4 * label_offset, 0.01))
     axis.set_title(title)
     figure.tight_layout()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output, dpi=200, bbox_inches="tight")
-    plt.close(figure)
-    print(output)
+    save_figure(figure, output, add_pgf=add_pgf)
 
 
 def parse_args() -> argparse.Namespace:
@@ -94,13 +90,10 @@ def parse_args() -> argparse.Namespace:
         default="all",
         help="use the first removal iteration or all iterations (default: all)",
     )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path(
-            "results/grad_based/plots/removal_layer_type_distribution.png"
-        ),
-        help="output for removals relative to all removed weights",
+    add_plot_output_args(
+        parser,
+        "results/plots/plot_removal_layer_type_distribution.png",
+        include_ylimit=False,
     )
     return parser.parse_args()
 
@@ -117,15 +110,17 @@ def main() -> None:
     sns.set_theme(style="whitegrid")
     plot_distribution(
         removed_by_type / model_weight_count,
-        output=args.output.with_name("removal_layer_types_vs_model.png"),
+        output=args.output.with_name("plot_removal_layer_types_vs_model.png"),
         title=f"Layer-type removals relative to model size ({scope})",
         xlabel="Fraction of all model weights",
+        add_pgf=args.add_pgf,
     )
     plot_distribution(
         removed_by_type / removed_by_type.sum(),
         output=args.output,
         title=f"Layer-type share of removed weights ({scope})",
         xlabel="Fraction of all removed weights",
+        add_pgf=args.add_pgf,
     )
 
 

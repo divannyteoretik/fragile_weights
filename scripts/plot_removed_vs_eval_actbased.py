@@ -8,21 +8,51 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import pandas as pd
-import seaborn as sns
+from eval_plotting import (
+    ConfigFilter,
+    add_filter_args,
+    add_plot_output_args,
+    make_relative,
+    model_family,
+    plot_removed_vs_eval,
+    task_value,
+)
 
 from fragile_weights.common import util
 
 
-def mean_numbers(values: Mapping[str, Any], *, label: str) -> float:
-    numbers = [float(value) for value in values.values() if value is not None]
-    if not numbers:
-        raise ValueError(f"{label} contains no numeric values")
-    return sum(numbers) / len(numbers)
+def filter_result_files(paths: list[Path], filters: list[ConfigFilter]) -> list[Path]:
+    """Keep files whose raw or named experiment parameters match all filters."""
+    if not filters:
+        return paths
+    missing = object()
+    matching = []
+    for path in paths:
+        experiment = util.load_lz4_msgpack_obj(path)
+        info = experiment.get("info", {})
+        params = info.get("experiment_params", {})
+        names = info.get("experiment_params_names", {})
+        if all(
+            params.get(key, missing) == expected or names.get(key, missing) == expected
+            for key, expected in filters
+        ):
+            matching.append(path)
+    if not matching:
+        criteria = " ".join(f"{key}={value!r}" for key, value in filters)
+        raise ValueError(f"no result files match filters: {criteria}")
+    return matching
+
+
+def activation_maxabs(activation_info: Mapping[str, Any]) -> float:
+    """Return the largest saved transformer-block activation."""
+    topk = activation_info.get("transformer_block_topk")
+    if not isinstance(topk, list) or not topk or not isinstance(topk[0], Mapping):
+        raise ValueError("activation info contains no saved transformer_block_topk")
+    maximum = topk[0].get("value")
+    if maximum is None:
+        raise ValueError("first transformer_block_topk record has no value")
+    return abs(float(maximum))
 
 
 def accuracy_value(eval_results: Mapping[str, Any], task: str | None) -> float:
@@ -45,14 +75,7 @@ def accuracy_value(eval_results: Mapping[str, Any], task: str | None) -> float:
             raise ValueError(f"accuracy task {task_name!r} has no accuracy value")
         values[str(task_name)] = float(value)
 
-    if task is not None:
-        try:
-            return values[task]
-        except KeyError as error:
-            raise ValueError(
-                f"accuracy task {task!r} not found; available tasks: {sorted(values)}"
-            ) from error
-    return mean_numbers(values, label="accuracy")
+    return task_value(values, task, label="accuracy")
 
 
 def perplexity_value(eval_results: Mapping[str, Any], task: str | None) -> float:
@@ -60,31 +83,23 @@ def perplexity_value(eval_results: Mapping[str, Any], task: str | None) -> float
     if not isinstance(perplexity, Mapping):
         raise ValueError("evaluation has no perplexity results")
     values = {str(name): value for name, value in perplexity.items()}
-    if task is not None:
-        try:
-            return float(values[task])
-        except KeyError as error:
-            raise ValueError(
-                f"perplexity task {task!r} not found; available tasks: {sorted(values)}"
-            ) from error
-    return mean_numbers(values, label="perplexity")
+    return task_value(values, task, label="perplexity")
+
+
+def experiment_model(experiment: Mapping[str, Any], path: Path) -> str:
+    """Return the configured model name, falling back to the result filename."""
+    info = experiment.get("info", {})
+    names = info.get("experiment_params_names", {})
+    params = info.get("experiment_params", {})
+    return str(names.get("model", params.get("model", path.stem)))
 
 
 def launch_label(experiment: Mapping[str, Any], path: Path) -> str:
     info = experiment.get("info", {})
-    names = info.get("experiment_params_names", {})
     params = info.get("experiment_params", {})
 
-    model = names.get("model", params.get("model", path.stem))
-    model = Path(str(model)).name
-    layer_type = names.get("la_layer_type", names.get("la_layers"))
-    method = names.get("get_weights_fn", names.get("w_fn"))
-
+    model = Path(experiment_model(experiment, path)).name
     parts = [model]
-    if layer_type is not None:
-        parts.append(str(layer_type))
-    if method is not None:
-        parts.append(str(method))
     if params.get("rand_d1") or params.get("rand_d2"):
         parts.append("random")
     return ", ".join(parts)
@@ -95,25 +110,38 @@ def load_rows(paths: list[Path], metric: str, task: str | None) -> pd.DataFrame:
     for path in paths:
         experiment = util.load_lz4_msgpack_obj(path)
         label = launch_label(experiment, path)
+        family = model_family(experiment_model(experiment, path))
         removed_weights = 0
         for position, inference in enumerate(experiment.get("inference_infos", [])):
             removed_weights += len(inference.get("weights_removed") or [])
-            eval_results = inference.get("eval_results")
-            if not eval_results:
-                continue
-            try:
-                value = (
-                    accuracy_value(eval_results, task)
-                    if metric == "accuracy"
-                    else perplexity_value(eval_results, task)
-                )
-            except ValueError as error:
-                iteration = inference.get("iteration", position)
-                raise ValueError(f"{path}, iteration {iteration}: {error}") from error
+            iteration = inference.get("iteration", position)
+            if metric == "maxabs":
+                activation_info = inference.get("activation_info") or {}
+                try:
+                    value = activation_maxabs(activation_info)
+                except ValueError as error:
+                    raise ValueError(
+                        f"{path}, iteration {iteration}: {error}"
+                    ) from error
+            else:
+                eval_results = inference.get("eval_results")
+                if not eval_results:
+                    continue
+                try:
+                    value = (
+                        accuracy_value(eval_results, task)
+                        if metric == "accuracy"
+                        else perplexity_value(eval_results, task)
+                    )
+                except ValueError as error:
+                    raise ValueError(
+                        f"{path}, iteration {iteration}: {error}"
+                    ) from error
             rows.append(
                 {
                     "path": str(path),
                     "launch": label,
+                    "model_family": family,
                     "iteration": inference.get("iteration", position),
                     "removed_weights": removed_weights,
                     "value": value,
@@ -128,57 +156,56 @@ def load_rows(paths: list[Path], metric: str, task: str | None) -> pd.DataFrame:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result_files", type=Path, nargs="+")
+    add_filter_args(
+        parser,
+        "only plot results whose raw or named experiment parameters "
+        "match every KEY=VALUE filter",
+    )
     parser.add_argument(
         "--metric",
-        choices=("accuracy", "perplexity"),
+        choices=("accuracy", "perplexity", "maxabs"),
         default="accuracy",
-        help="evaluation metric to plot (default: accuracy)",
+        help="metric to plot (default: accuracy)",
     )
     parser.add_argument(
         "--task",
         help="specific accuracy or perplexity task; omit to average across tasks",
     )
     parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("results/act_based/plots/removed_weights_vs_eval.png"),
+        "--relative",
+        action="store_true",
+        help="divide values by each launch's iteration-zero value",
     )
+    add_plot_output_args(parser, "results/plots/plot_act_removed_weights_vs_eval.png")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    data = load_rows(args.result_files, args.metric, args.task)
+    if args.metric == "maxabs" and args.task:
+        raise ValueError("--task cannot be used with --metric maxabs")
+    result_files = filter_result_files(args.result_files, args.filters)
+    data = load_rows(result_files, args.metric, args.task)
 
-    sns.set_theme(style="whitegrid")
-    figure, axis = plt.subplots(figsize=(10, 6))
-    sns.lineplot(
-        data=data,
-        x="removed_weights",
-        y="value",
-        hue="launch",
-        style="launch",
-        markers=True,
-        dashes=False,
-        sort=True,
-        ax=axis,
+    metric_label = (
+        "Maximum absolute activation"
+        if args.metric == "maxabs"
+        else args.metric.capitalize()
     )
-
-    metric_label = args.metric.capitalize()
     if args.task:
         metric_label += f" ({args.task})"
-    axis.set_xlabel("Cumulative removed weights")
-    axis.set_ylabel(metric_label)
-    axis.set_title(f"Removed weights vs. {metric_label.lower()}")
-    if args.metric == "perplexity" and (data["value"] > 0).all():
-        axis.set_yscale("log")
-    axis.legend(title="Experiment", bbox_to_anchor=(1.02, 1), loc="upper left")
-    figure.tight_layout()
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(args.output, dpi=200, bbox_inches="tight")
-    plt.close(figure)
-    print(args.output)
+    if args.relative:
+        data = make_relative(data)
+        metric_label = f"Relative {metric_label.lower()}"
+    plot_removed_vs_eval(
+        data,
+        metric_label=metric_label,
+        output=args.output,
+        log_scale=args.metric == "perplexity",
+        llm_accuracy=args.metric == "accuracy" and not args.relative,
+        ylimit=(args.ylimit[0], args.ylimit[1]) if args.ylimit else None,
+        add_pgf=args.add_pgf,
+    )
 
 
 if __name__ == "__main__":
