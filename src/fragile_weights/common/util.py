@@ -18,6 +18,7 @@ import msgpack
 import numpy as np
 import torch
 import torch.nn as nn
+import zstandard
 
 T = TypeVar("T")
 
@@ -608,17 +609,31 @@ def get_module_embeddings(module: nn.Module) -> nn.Module | None:
     return output_embeddings
 
 
-def write_json(obj: Any, path: Path | str) -> None:
-    """Publish complete JSON atomically, preserving the previous file on failure."""
+def write_json(obj: Any, path: Path | str, *, compression_level: int = 6) -> None:
+    """Publish JSON atomically, compressing paths ending in ``.zst``."""
     path = Path(path)
     # Keep the temporary file on the same filesystem so replace is atomic.
     fd, temporary_path = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
     )
+    os.close(fd)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        if path.suffix.lower() == ".zst":
+            stream = zstandard.open(
+                temporary_path,
+                "wt",
+                encoding="utf-8",
+                cctx=zstandard.ZstdCompressor(level=compression_level),
+            )
+        else:
+            stream = open(temporary_path, "w", encoding="utf-8")
+        with stream as f:
             json.dump(obj, f, indent=2, sort_keys=True, default=str)
             f.flush()
+
+        # we need a separate `with` since one of the above branches words
+        # with zstd stream, while we need a file for fsync
+        with open(temporary_path, "rb") as f:
             os.fsync(f.fileno())
         os.replace(temporary_path, path)
     finally:
@@ -626,5 +641,11 @@ def write_json(obj: Any, path: Path | str) -> None:
 
 
 def load_json(path: Path | str) -> Any:
-    with open(path, "r") as f:
+    """Load plain JSON or a zstd-compressed ``.zst`` JSON file."""
+    path = Path(path)
+    if path.suffix.lower() == ".zst":
+        stream = zstandard.open(path, "rt", encoding="utf-8")
+    else:
+        stream = open(path, "r", encoding="utf-8")
+    with stream as f:
         return json.load(f)

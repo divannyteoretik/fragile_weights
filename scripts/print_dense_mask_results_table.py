@@ -30,10 +30,11 @@ MODEL_ORDER = {"llm": 0, "resnet": 1, "vit": 2}
 def load_results(results_dir: Path) -> pd.DataFrame:
     """Load root and ``mnist/`` launches and select activation observations."""
     mnist_results_dir = results_dir / "mnist"
-    paths = [
-        *sorted(results_dir.glob("*.json")),
-        *sorted(mnist_results_dir.glob("*.json")),
-    ]
+    paths = sorted(
+        (*results_dir.glob("*.json"), *results_dir.glob("*.json.zst"))
+    ) + sorted(
+        (*mnist_results_dir.glob("*.json"), *mnist_results_dir.glob("*.json.zst"))
+    )
     if not paths:
         raise FileNotFoundError(
             f"no JSON results found in {results_dir} or {mnist_results_dir}"

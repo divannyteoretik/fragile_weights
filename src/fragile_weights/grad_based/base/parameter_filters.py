@@ -55,7 +55,7 @@ ConvModule: TypeAlias = (
 )
 
 TRANSFORMER_BLOCK_RE = re.compile(
-    r"(?:^|\.)(?:(?:layers|h)\.|encoder\.layer\.)"
+    r"(?:^|\.)(?:(?:layers|h|blocks)\.|encoder\.layer\.)"
     r"(?P<block_index>\d+)(?:\.|$)"
 )
 LM_HEAD_RE = re.compile(r"(?:^|\.)lm_head(?:\.|$)")
@@ -374,6 +374,11 @@ class ParamFilter:
         )
 
 
+# 'transformer block' filters select both model.language_model.layers.N and
+# model.vision_tower.layers.N on Muse-Glimmer. If we run this model on texts
+# there are no grads on model.vision_tower.layers.N, and, as a result,
+# those layers are not modified. It's might be similar on other
+# models loaded via AutoModelForImageTextToText
 FILTERS = {
     "all": ParamFilter("all"),
     "all_linear": ParamFilter("all_linear", roles=[PhysicalRole.LINEAR]),
@@ -393,8 +398,11 @@ FILTERS = {
     "mlp_down": ParamFilter(
         "mlp_down",
         param_regex=(
-            r"(?:^|\.)(?:mlp\.(?:down_proj|c_proj)|fc2|output\.dense|"
-            r"block_sparse_moe\.experts\.\d+\.w2)\.weight$"
+            r"(?:^|\.)(?:(?:mlp|feed_forward|shared_expert)\."
+            r"(?:down_proj(?:\.linear)?|c_proj)\.weight|"
+            r"experts(?:\.\d+)?\.down_proj(?:\.weight)?|fc2\.weight|"
+            r"linear_fc2\.weight|output\.dense\.weight|"
+            r"block_sparse_moe\.experts\.\d+\.w2\.weight)$"
         ),
         roles=[PhysicalRole.LINEAR],
         block_only=True,

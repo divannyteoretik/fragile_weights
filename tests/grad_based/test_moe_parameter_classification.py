@@ -19,6 +19,7 @@ from transformers import (
 )
 
 from fragile_weights.grad_based.base.parameter_filters import (
+    FILTERS,
     PhysicalRole,
     TransformerParameterAttributes,
     _is_experts_module,
@@ -130,6 +131,24 @@ def test_installed_moe_parameter_layout(
 ):
     model = model_factory()
     infos = get_parameter_infos(model)
+    block_parameters = set(FILTERS["transformer_block"].resolve(model))
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+
+    assert block_linear_parameters <= block_parameters
+    assert mlp_down_parameters
+    assert mlp_down_parameters <= block_linear_parameters
+    assert all(
+        not name.endswith((".bias", "_bias")) for name in block_linear_parameters
+    )
+    if model.config.model_type == "gemma4_text":
+        assert any(name.endswith(".experts.down_proj") for name in mlp_down_parameters)
+        assert any(
+            name.endswith(".mlp.down_proj.weight") for name in mlp_down_parameters
+        )
+
     canonical_by_id = {
         id(parameter): name for name, parameter in model.named_parameters()
     }

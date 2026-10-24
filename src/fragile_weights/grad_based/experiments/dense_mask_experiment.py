@@ -157,7 +157,7 @@ def dense_experiment(
     if adapter_config["type"] == "mnistmlp":
         out_dir /= "mnist"
     out_dir.mkdir(parents=True, exist_ok=True)
-    result_path = out_dir / make_default_res_fname(launch_config)
+    result_path = out_dir / f"{make_default_res_fname(launch_config)}.zst"
     result = FragileWeightsLaunchResult.load_completed(result_path, iterations)
     if result is not None:
         log.info("reusing completed dense-mask experiment: %s", result_path)
@@ -188,9 +188,10 @@ def dense_experiment(
         for variant, inverse in (("random", False), ("random_inverse", True))
         for random_seed in range(N_RANDOM_LAUNCHES)
     ]
+    result_basename = result_path.name.removesuffix(".json.zst")
     for variant, inverse, random_seed in controls:
         suffix = variant if random_seed is None else f"{variant}_{random_seed}"
-        path = result_path.with_name(f"{result_path.stem}__{suffix}.json")
+        path = result_path.with_name(f"{result_basename}__{suffix}.json.zst")
         completed_control = FragileWeightsLaunchResult.load_completed(path, iterations)
         if completed_control is not None:
             log.info("skipping completed mask control: %s", path)

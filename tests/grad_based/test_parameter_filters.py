@@ -2,13 +2,21 @@ import pytest
 import torch.nn as nn
 from transformers import (
     AutoModelForCausalLM,
-    DeiTConfig,
-    DeiTForImageClassification,
+    Gemma4TextConfig,
     GPT2Config,
+    GptOssConfig,
+    Llama4TextConfig,
+    Llama4TextModel,
     LlamaConfig,
+    MuseGlimmerTextConfig,
+    MuseGlimmerTextModel,
     OPTConfig,
+    Qwen3_5TextConfig,
+    Qwen3_5TextModel,
     ResNetConfig,
     ResNetForImageClassification,
+    ViTConfig,
+    ViTForImageClassification,
 )
 from transformers.pytorch_utils import Conv1D
 
@@ -186,8 +194,39 @@ def test_tied_linear_filter_returns_the_canonical_parameter_name():
             max_position_embeddings=32,
             vocab_size=64,
         ),
+        GptOssConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            num_local_experts=2,
+            num_experts_per_tok=1,
+            max_position_embeddings=64,
+            sliding_window=8,
+            layer_types=["full_attention", "full_attention"],
+        ),
+        Gemma4TextConfig(
+            vocab_size=64,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            num_global_key_value_heads=1,
+            global_head_dim=8,
+            max_position_embeddings=64,
+            sliding_window=8,
+            layer_types=["full_attention", "full_attention"],
+            enable_moe_block=False,
+            hidden_size_per_layer_input=0,
+            vocab_size_per_layer_input=64,
+        ),
     ],
-    ids=["gpt2", "llama", "opt"],
+    ids=["gpt2", "llama", "opt", "gpt-oss", "gemma4-dense"],
 )
 def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
     model = AutoModelForCausalLM.from_config(config)
@@ -210,11 +249,19 @@ def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
     assert block_parameters <= all_parameters
     assert block_linear_parameters
     assert block_linear_parameters <= block_parameters
-    assert all(not name.endswith(".bias") for name in block_linear_parameters)
+    assert all(
+        not name.endswith((".bias", "_bias")) for name in block_linear_parameters
+    )
     assert mlp_down_parameters
     assert mlp_down_parameters <= block_linear_parameters
     assert len(mlp_down_parameters) == config.num_hidden_layers
-    assert all(name.endswith(".weight") for name in mlp_down_parameters)
+    if config.model_type == "gpt_oss":
+        assert mlp_down_parameters == {
+            f"model.layers.{index}.mlp.experts.down_proj"
+            for index in range(config.num_hidden_layers)
+        }
+    else:
+        assert all(name.endswith(".weight") for name in mlp_down_parameters)
 
     parameter_infos = get_parameter_infos(model)
     block_info = parameter_infos[next(iter(block_parameters))]
@@ -230,8 +277,115 @@ def test_transformer_block_filter_selects_most_but_not_all_parameters(config):
     )
 
 
-def test_deit_filters_select_mlp_down_and_block_linear_weights():
-    config = DeiTConfig(
+def test_llama4_filters_include_dense_shared_and_routed_down_projections():
+    config = Llama4TextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=8,
+        intermediate_size_mlp=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        moe_layers=[0],
+        max_position_embeddings=64,
+        attention_chunk_size=8,
+    )
+    model = Llama4TextModel(config)
+
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+
+    assert mlp_down_parameters <= block_linear_parameters
+    assert mlp_down_parameters == {
+        "layers.0.feed_forward.experts.down_proj",
+        "layers.0.feed_forward.shared_expert.down_proj.weight",
+        "layers.1.feed_forward.down_proj.weight",
+    }
+
+
+def test_qwen38_qwen35_architecture_filters_and_conv1d_classification():
+    # The Qwen3.8 checkpoint is implemented by Transformers' Qwen3.5 classes.
+    config = Qwen3_5TextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention", "full_attention"],
+        max_position_embeddings=64,
+    )
+    model = Qwen3_5TextModel(config)
+
+    block_parameters = set(FILTERS["transformer_block"].resolve(model))
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
+    all_conv_parameters = set(FILTERS["all_conv"].resolve(model))
+    linear_conv_parameters = set(FILTERS["linear_conv_no_bias"].resolve(model))
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+
+    conv1d_name = "layers.0.linear_attn.conv1d.weight"
+    assert conv1d_name in block_parameters
+    assert conv1d_name in all_conv_parameters
+    assert conv1d_name in linear_conv_parameters
+    assert conv1d_name not in block_linear_parameters
+
+    conv1d_info = get_parameter_infos(model)[conv1d_name]
+    assert conv1d_info.physical_role is PhysicalRole.CONV
+    assert isinstance(conv1d_info.attributes, TransformerParameterAttributes)
+    assert conv1d_info.attributes.in_transformer_block
+    assert conv1d_info.attributes.block_index == 0
+
+    assert block_linear_parameters <= block_parameters
+    assert mlp_down_parameters <= block_linear_parameters
+    assert mlp_down_parameters == {
+        f"layers.{index}.mlp.down_proj.weight"
+        for index in range(config.num_hidden_layers)
+    }
+
+
+def test_muse_glimmer_filters_select_mlp_down_and_block_linear_weights():
+    config = MuseGlimmerTextConfig(
+        vocab_size=64,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        max_position_embeddings=64,
+        sliding_window=8,
+    )
+    model = MuseGlimmerTextModel(config)
+
+    block_parameters = set(FILTERS["transformer_block"].resolve(model))
+    block_linear_parameters = set(
+        FILTERS["transformer_block_linear_no_bias"].resolve(model)
+    )
+    mlp_down_parameters = set(FILTERS["mlp_down"].resolve(model))
+
+    assert block_linear_parameters <= block_parameters
+    assert mlp_down_parameters <= block_linear_parameters
+    assert mlp_down_parameters == {
+        f"layers.{index}.mlp.down_proj.weight"
+        for index in range(config.num_hidden_layers)
+    }
+
+
+def test_deit_checkpoint_architecture_filters_mlp_down_and_block_linear_weights():
+    # facebook/deit-small-patch16-224 declares ViTForImageClassification.
+    config = ViTConfig(
         num_hidden_layers=2,
         num_attention_heads=2,
         hidden_size=16,
@@ -240,7 +394,7 @@ def test_deit_filters_select_mlp_down_and_block_linear_weights():
         patch_size=8,
         num_labels=3,
     )
-    model = DeiTForImageClassification(config)
+    model = ViTForImageClassification(config)
 
     block_parameters = set(FILTERS["transformer_block"].resolve(model))
     block_linear_parameters = set(

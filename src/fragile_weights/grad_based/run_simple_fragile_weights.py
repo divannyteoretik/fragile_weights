@@ -88,10 +88,14 @@ def dict_hash(a_dict: dict[str, Any], hash_len: int = 16) -> str:
 
 
 def experiment_dict_hash(config: dict[str, Any]) -> str:
-    config_no_seed = config.copy()
-    config_no_seed.pop("seed", None)
-    config_no_seed.pop("print_filename_only", None)
-    return dict_hash(config_no_seed)
+    config_for_hash = config.copy()
+    # Seeds are represented separately in result filenames. Device placement is
+    # operational metadata: it does not define the experiment and should not
+    # prevent reuse when moving a run between machines or GPU layouts.
+    config_for_hash.pop("seed", None)
+    config_for_hash.pop("print_filename_only", None)
+    config_for_hash.pop("device_map", None)
+    return dict_hash(config_for_hash)
 
 
 def make_default_res_fname(config: dict[str, Any]) -> str:
@@ -164,7 +168,12 @@ def new_fragile_weights_iteration(
         if experiment_config.save_mask_artifact:
             if not isinstance(result_path, Path):
                 raise ValueError("result_path is required to save mask artifacts")
-            save_dir = result_path.parent / f"{result_path.stem}__mask_{iteration:04d}"
+            result_basename = result_path.name
+            if result_basename.endswith(".json.zst"):
+                result_basename = result_basename.removesuffix(".json.zst")
+            else:
+                result_basename = result_basename.removesuffix(".json")
+            save_dir = result_path.parent / (f"{result_basename}__mask_{iteration:04d}")
 
         mask_result = apply_global_topk_masks(
             target_model,

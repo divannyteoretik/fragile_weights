@@ -50,6 +50,7 @@ LLM_MODELS += [
     "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
+LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
@@ -116,7 +117,7 @@ def sparse_experiment(experiment_info: dict[str, Any]) -> None:
 
     res_dir = RESULTS_DIR / EXPERIMENT_FAMILY / "sparse_experiments"
     res_dir.mkdir(parents=True, exist_ok=True)
-    result_path = res_dir / make_default_res_fname(launch_config)
+    result_path = res_dir / f"{make_default_res_fname(launch_config)}.zst"
 
     completed = FragileWeightsLaunchResult.load_completed(
         result_path, experiment_config.iterations
@@ -141,8 +142,9 @@ def sparse_experiment(experiment_info: dict[str, Any]) -> None:
     random_dir.mkdir(parents=True, exist_ok=True)
     for randomize_x_factor in RANDOMIZE_X_FACTORS:
         for seed in range(N_RANDOM_LAUNCHES):
+            result_basename = result_path.name.removesuffix(".json.zst")
             control_path = random_dir / (
-                f"{result_path.stem}__random_x{randomize_x_factor}__seed_{seed}.json"
+                f"{result_basename}__random_x{randomize_x_factor}__seed_{seed}.json.zst"
             )
             completed = FragileWeightsLaunchResult.load_completed(
                 control_path, experiment_config.iterations

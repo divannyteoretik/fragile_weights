@@ -16,6 +16,9 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from fragile_weights.common import util
+
+
 def numeric_mean(values: Iterable[Any]) -> float | None:
     """Return the arithmetic mean of finite numeric values, or None."""
     numbers: list[float] = []
@@ -140,7 +143,7 @@ def expand_paths(paths: list[Path]) -> list[Path]:
     expanded: list[Path] = []
     for path in paths:
         if path.is_dir():
-            expanded.extend(sorted(path.glob("*.json")))
+            expanded.extend(sorted((*path.glob("*.json"), *path.glob("*.json.zst"))))
         elif path.is_file():
             expanded.append(path)
         else:
@@ -165,8 +168,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_result(path: Path) -> Mapping[str, Any]:
-    with path.open(encoding="utf-8") as result_file:
-        result = json.load(result_file)
+    result = util.load_json(path)
     if not isinstance(result, Mapping):
         raise ValueError(f"top-level JSON value is not an object: {path}")
     return result
@@ -180,7 +182,11 @@ def main() -> None:
 
     if args.compact:
         for path in paths:
-            print(json.dumps(compact_result(load_result(path), path), separators=(",", ":")))
+            print(
+                json.dumps(
+                    compact_result(load_result(path), path), separators=(",", ":")
+                )
+            )
         return
 
     print("[")

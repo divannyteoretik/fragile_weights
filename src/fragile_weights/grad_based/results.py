@@ -3,10 +3,9 @@
 from pathlib import Path
 from typing import Any, Literal, Self
 
-import orjson
 from pydantic import BaseModel, Field
 
-from fragile_weights.common.util import log
+from fragile_weights.common.util import load_json, log
 from fragile_weights.grad_based.base.act_helpers import ActivationTopKCollector
 from fragile_weights.grad_based.base.grad_helpers import (
     MaskArtifact,
@@ -47,12 +46,12 @@ class FragileWeightsLaunchResult(BaseModel):
     @classmethod
     def load(cls, path: Path) -> Self:
         """Load and validate a serialized launch result."""
-        return cls.model_validate(orjson.loads(path.read_bytes()))
+        return cls.model_validate(load_json(path))
 
     @staticmethod
     def load_config(path: Path) -> dict[str, Any]:
         """Load only a result's config without validating its large history."""
-        config = orjson.loads(path.read_bytes()).get("config")
+        config = load_json(path).get("config")
         if not isinstance(config, dict):
             raise ValueError(f"launch result has no config object: {path}")
         return config
