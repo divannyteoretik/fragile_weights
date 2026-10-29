@@ -339,7 +339,10 @@ def compute_and_save_la_dynamics(
 
     single_token = input_tokens_type == InputTokensType.BOS_OR_0
 
-    eval_batch_size = experiment_params.get("eval_batch_size", 1)
+    eval_batch_size = int(experiment_params.get("eval_batch_size", 1))
+    eval_max_length = int(
+        experiment_params.get("eval_max_length", LLM_EVAL_PPL_TASKS[0].max_length)
+    )
 
     if single_token and not process_maxtoken_only and skip_repeated_experiments:
         # if we perform full grid search, we will have the same experiment
@@ -404,7 +407,12 @@ def compute_and_save_la_dynamics(
     def eval_fn(some_model):
         acc_tasks = LLM_EVAL_ACC_TASKS if EVAL_ACC else None
         eval_tasks = [
-            replace(t, batch_size=eval_batch_size) for t in LLM_EVAL_PPL_TASKS
+            replace(
+                task,
+                batch_size=eval_batch_size,
+                max_length=eval_max_length,
+            )
+            for task in LLM_EVAL_PPL_TASKS
         ]
         return eval_ppl_and_acc(
             some_model,

@@ -1,6 +1,7 @@
 import argparse
 import copy
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -215,6 +216,18 @@ def get_rand_maxactivation_dynamics(
                 )
             ppl_tasks = [known_tasks[path] for path in sorted(saved_ppl_paths)]
 
+        eval_batch_size = int(eparams.get("eval_batch_size", 1))
+        eval_max_length = int(
+            eparams.get("eval_max_length", LLM_EVAL_PPL_TASKS[0].max_length)
+        )
+        ppl_tasks = [
+            replace(
+                task,
+                batch_size=eval_batch_size,
+                max_length=eval_max_length,
+            )
+            for task in ppl_tasks
+        ]
         log.info(f"acc_tasks: {acc_tasks}")
         log.info(f"ppl_tasks: {ppl_tasks}")
         return eval_ppl_and_acc(
