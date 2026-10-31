@@ -50,7 +50,6 @@ LLM_MODELS += [
     "meta-models/Muse-Glimmer-30B",
     # "Qwen/Qwen3.8-27B",
 ]
-LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
@@ -63,12 +62,12 @@ ADDITIONAL_LAUNCH_GRIDS = [
     ),
     (
         {"llm", "vit"},
-        ["neg_grad_x_w"],
+        GRAD_SCORE_FNS,
         ["mlp_down", "transformer_block_linear_no_bias"],
     ),
     (
         {"resnet"},
-        ["neg_grad_x_w"],
+        GRAD_SCORE_FNS,
         ["resnet_block_conv_no_bias", "linear_conv_no_bias"],
     ),
 ]

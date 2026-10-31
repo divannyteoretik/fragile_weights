@@ -25,7 +25,11 @@ def render_markdown_table(
         raise ValueError("alignments must be 'left', 'right', or 'center'")
 
     widths = [
-        max(3, len(header), *(len(row[index]) for row in rows))
+        max(
+            5 if alignments[index] == "center" else 4,
+            len(header),
+            *(len(row[index]) for row in rows),
+        )
         for index, header in enumerate(headers)
     ]
 

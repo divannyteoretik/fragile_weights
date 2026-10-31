@@ -63,7 +63,7 @@ if __name__ == "__main__":
 
     config_base = {
         "model": model_arr,
-        "n_iterations": [10],
+        "n_iterations": [50],
         "n_samples": [25],
         "eval_max_length": [256],
         "la_layer_type": layer_type_dict_mlpdown,

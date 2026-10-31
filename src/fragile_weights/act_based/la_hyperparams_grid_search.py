@@ -170,6 +170,8 @@ def get_base_grid_search_dict(config: dict | None = None):
         "device_map",
         "calib_samples",
         "calib_max_length",
+        "eval_batch_size",
+        "eval_max_length",
         "save_activation_mode",
     ):
         if optional_key in config:

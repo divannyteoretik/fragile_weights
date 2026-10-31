@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 import tqdm
 
-from fragile_weights import RESULTS_DIR
+from fragile_weights import ASSETS_DIR, RESULTS_DIR
 from fragile_weights.act_based import EXPERIMENT_FAMILY, analytics_util
 from fragile_weights.act_based.input_tokens_type import InputTokensType
 from fragile_weights.act_based.la_dynamics import compute_and_save_la_dynamics
@@ -187,7 +187,7 @@ def experiment_config():
 
 def load_or_run_experiment():
     results_dir = RESULTS_DIR / EXPERIMENT_FAMILY / RESULTS_SUBDIR
-    csv_path = results_dir / "detailed.csv.gz"
+    csv_path = ASSETS_DIR / "derived" / "act_based" / "exp_01_choose_sample_size.csv.gz"
     if csv_path.is_file():
         print(f"loading cached experiment results from {csv_path}")
         return pd.read_csv(csv_path, compression="gzip")
@@ -204,7 +204,7 @@ def load_or_run_experiment():
         rows.extend(analytics_util.get_experiment_stats(data))
 
     results = pd.DataFrame(rows).convert_dtypes()
-    results_dir.mkdir(parents=True, exist_ok=True)
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
     results.to_csv(csv_path, compression="gzip", index=False)
     print(f"saved {len(results)} experiment rows to {csv_path}")
     return results

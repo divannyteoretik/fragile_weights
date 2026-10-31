@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,25 +41,6 @@ def parse_filter(value: str) -> ConfigFilter:
     except json.JSONDecodeError:
         expected = raw_value
     return key, expected
-
-
-def mean_numbers(values: Mapping[str, Any], *, label: str) -> float:
-    numbers = [float(value) for value in values.values() if value is not None]
-    if not numbers:
-        raise ValueError(f"{label} contains no numeric values")
-    return sum(numbers) / len(numbers)
-
-
-def task_value(values: Mapping[str, Any], task: str | None, *, label: str) -> float:
-    """Return one named task value, or the mean across tasks."""
-    if task is None:
-        return mean_numbers(values, label=label)
-    try:
-        return float(values[task])
-    except KeyError as error:
-        raise ValueError(
-            f"{label} task {task!r} not found; available tasks: {sorted(values)}"
-        ) from error
 
 
 def make_relative(data: pd.DataFrame) -> pd.DataFrame:
@@ -174,7 +154,11 @@ def plot_removed_vs_eval(
     ylimit: tuple[float, float] | None = None,
     add_pgf: bool = False,
 ) -> None:
-    """Plot cumulative removed weights against an evaluation metric."""
+    """Plot cumulative removals against a metric.
+
+    When ``group_by_seed`` is enabled, the line is the cross-seed mean and the
+    shaded band spans the observed minimum and maximum at each removal count.
+    """
     sns.set_theme(style="whitegrid")
     data = data.sort_values("launch", kind="stable")
     family_colors = family_palette(data)
@@ -183,6 +167,25 @@ def plot_removed_vs_eval(
         for row in data[["launch", "model_family"]]
         .drop_duplicates()
         .itertuples(index=False)
+    }
+
+    marker_cycle = (
+        "o",
+        "X",
+        "s",
+        "P",
+        "D",
+        "*",
+        "^",
+        "v",
+        "p",
+        "h",
+        "<",
+        ">",
+    )
+    launch_markers = {
+        launch: marker_cycle[index % len(marker_cycle)]
+        for index, launch in enumerate(data["launch"].drop_duplicates())
     }
 
     figure, axis = plt.subplots(figsize=(10, 6))
@@ -210,7 +213,7 @@ def plot_removed_vs_eval(
                 launch_data["removed_weights"],
                 launch_data["mean"],
                 color=family_colors[family],
-                marker="o",
+                marker=launch_markers[launch],
                 markeredgecolor="black",
                 markeredgewidth=0.5,
                 label=launch,
@@ -230,7 +233,7 @@ def plot_removed_vs_eval(
             hue="launch",
             palette=launch_colors,
             style="launch",
-            markers=True,
+            markers=launch_markers,
             dashes=False,
             markeredgecolor="black",
             markeredgewidth=0.8,

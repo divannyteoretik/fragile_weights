@@ -4,26 +4,40 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
-from eval_plotting import (
-    ConfigFilter,
-    add_filter_args,
-    add_plot_output_args,
-    make_relative,
-    mean_numbers,
-    model_family,
-    plot_removed_vs_eval,
-    task_value,
-)
 
-from fragile_weights.grad_based.result_frames import load_result_frames
-from fragile_weights.grad_based.results import FragileWeightsLaunchResult
+if __package__:
+    from scripts.eval_plotting import (
+        add_filter_args,
+        add_plot_output_args,
+        make_relative,
+        model_family,
+        plot_removed_vs_eval,
+    )
+    from scripts.result_tables import (
+        build_gradient_result_table,
+        filter_result_table,
+        load_or_build_gradient_result_table,
+    )
+else:
+    from eval_plotting import (
+        add_filter_args,
+        add_plot_output_args,
+        make_relative,
+        model_family,
+        plot_removed_vs_eval,
+    )
+    from result_tables import (
+        build_gradient_result_table,
+        filter_result_table,
+        load_or_build_gradient_result_table,
+    )
 
 LabelField = tuple[str, str]
+
+DEFAULT_CACHE = Path("assets/derived/grad_based/sparse_experiments.csv.gz")
 
 
 def parse_label_field(value: str) -> LabelField:
@@ -36,126 +50,57 @@ def parse_label_field(value: str) -> LabelField:
     return key, display_name if separator else key
 
 
-def filter_launch_files(paths: list[Path], filters: list[ConfigFilter]) -> list[Path]:
-    """Keep launch files whose top-level config matches every filter.
-
-    A JSON array of expected values is treated as an OR condition.
-    """
-    if not filters:
-        return paths
-    missing = object()
-    matching = []
-    for path in paths:
-        config = FragileWeightsLaunchResult.load_config(path)
-        if all(
-            config.get(key, missing) in expected
-            if isinstance(expected, list)
-            else config.get(key, missing) == expected
-            for key, expected in filters
-        ):
-            matching.append(path)
-    if not matching:
-        criteria = " ".join(f"{key}={value!r}" for key, value in filters)
-        raise ValueError(f"no launch files match filters: {criteria}")
-    return matching
-
-
-def llm_accuracy(eval_result: Mapping[str, Any], task: str | None) -> float:
-    accuracy = eval_result.get("acc")
-    if not isinstance(accuracy, Mapping):
-        raise ValueError("LLM evaluation has no accuracy results")
-    values: dict[str, float] = {}
-    for task_name, task_result in accuracy.items():
-        if not isinstance(task_result, Mapping) or "value" not in task_result:
-            raise ValueError(
-                f"accuracy task {task_name!r} has an unexpected result format"
-            )
-        values[str(task_name)] = float(task_result["value"])
-    return task_value(values, task, label="LLM accuracy")
-
-
-def evaluation_value(
-    eval_result: Mapping[str, Any],
-    *,
-    is_llm: bool,
-    llm_metric: str,
-    task: str | None,
-) -> float:
-    if not is_llm:
-        try:
-            return float(eval_result["accuracy"])
-        except KeyError as error:
-            raise ValueError("non-LLM evaluation has no accuracy") from error
-
-    if llm_metric == "accuracy":
-        return llm_accuracy(eval_result, task)
-    perplexity = eval_result.get("ppl")
-    if isinstance(perplexity, Mapping):
-        return mean_numbers(perplexity, label="LLM perplexity")
-    if perplexity is None:
-        raise ValueError("LLM evaluation has no perplexity results")
-    return float(perplexity)
-
-
-def load_rows(
-    paths: list[Path],
+def load_cached_rows(
+    table: pd.DataFrame,
     llm_metric: str,
     task: str | None,
     fallback_mode: str | None = None,
     activations: bool = False,
     label_fields: list[LabelField] | None = None,
 ) -> pd.DataFrame:
-    iterations = load_result_frames(paths, include_activations=activations).iterations
     label_fields = label_fields or []
-    configs = {path: FragileWeightsLaunchResult.load_config(path) for path in paths}
-    values: list[float]
-    if activations:
-        iterations = iterations.loc[iterations["max_activation"].notna()].copy()
-        values = iterations["max_activation"].astype(float).tolist()
-        if not values:
-            raise ValueError("the launch files contain no activation results")
-    else:
-        iterations = iterations.loc[iterations["eval_result"].notna()].copy()
-        values = []
-        for row in iterations.itertuples(index=False):
-            try:
-                values.append(
-                    evaluation_value(
-                        row.eval_result,
-                        is_llm=(row.model_type or fallback_mode) == "llm",
-                        llm_metric=llm_metric,
-                        task=task,
-                    )
-                )
-            except ValueError as error:
-                message = f"{row.path}, iteration {row.iteration}: {error}"
-                raise ValueError(message) from error
-        if not values:
-            raise ValueError("the launch files contain no usable evaluation results")
+    metric_column = (
+        "max_activation"
+        if activations
+        else f"{llm_metric}.{task}"
+        if task
+        else llm_metric
+    )
+    if metric_column not in table.columns:
+        raise ValueError(f"cached results contain no {metric_column!r} column")
+    table = table.loc[table[metric_column].notna()].copy()
+    if table.empty:
+        raise ValueError("the cached results contain no usable metric values")
 
     def launch_label(row: pd.Series) -> str:
         label = Path(row["model"]).name
-        config = configs[row["path"]]
         for field, display_name in label_fields:
-            if field not in config:
-                raise ValueError(f"label field {field!r} not found in {row['path']}")
-            label += f", {display_name}={config[field]}"
-        if row["replay_randomize"]:
+            column = f"config.{field}"
+            if column not in table.columns or pd.isna(row[column]):
+                raise ValueError(
+                    f"label field {field!r} not found for {row['source_path']}"
+                )
+            label += f", {display_name}={row[column]}"
+        if row.get("replay_randomize", False):
             label += f", random x{row['replay_x_factor']}"
         return label
 
-    iterations["launch"] = iterations.apply(launch_label, axis=1)
-    iterations["model_family"] = iterations["model"].map(model_family)
-    iterations["value"] = values
-    iterations.drop(columns=["eval_result"], inplace=True)
-    print(iterations.to_string())
-
-    return iterations.rename(columns={"cumulative_removed": "removed_weights"})
+    table["launch"] = table.apply(launch_label, axis=1)
+    table["model_family"] = table["model"].map(model_family)
+    table["value"] = table[metric_column].astype(float)
+    table.rename(columns={"source_path": "path"}, inplace=True)
+    print(table.to_string())
+    return table
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("launch_files", type=Path, nargs="+")
+    parser.add_argument(
+        "launch_files",
+        type=Path,
+        nargs="*",
+        help="raw launch files; omit to use every row in --cache",
+    )
     add_filter_args(
         parser,
         "only plot launches whose config matches every KEY=VALUE filter; "
@@ -209,7 +154,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--group-by-seed",
         action="store_true",
-        help="plot the mean across seeds with a min/max band",
+        help=(
+            "plot the mean across seeds, with a shaded band spanning the "
+            "observed minimum and maximum at each removal count"
+        ),
+    )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache",
+        type=Path,
+        default=DEFAULT_CACHE,
+        help=f"iteration-level csv.gz result cache (default: {DEFAULT_CACHE})",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        dest="cache",
+        action="store_const",
+        const=None,
+        help="parse the supplied launch files without reading or writing a cache",
+    )
+    parser.add_argument(
+        "--rebuild-cache",
+        action="store_true",
+        help="rebuild --cache from the supplied launch files",
     )
     parser.add_argument(
         "--y-log-scale",
@@ -223,14 +190,25 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.rebuild_cache and args.cache is None:
+        raise ValueError("--rebuild-cache cannot be used with --no-cache")
+    if args.cache is None and not args.launch_files:
+        raise ValueError("--no-cache requires at least one launch file")
     if args.activations and args.task:
         raise ValueError("--task cannot be used with --activations")
     if args.task and args.llm_metric != "accuracy":
         raise ValueError("--task can only be used with --llm-metric accuracy")
 
-    launch_files = filter_launch_files(args.launch_files, args.filters)
-    data = load_rows(
-        launch_files,
+    table = (
+        build_gradient_result_table(args.launch_files)
+        if args.cache is None
+        else load_or_build_gradient_result_table(
+            args.launch_files, args.cache, rebuild=args.rebuild_cache
+        )
+    )
+    table = filter_result_table(table, args.filters, prefixes=("config",))
+    data = load_cached_rows(
+        table,
         args.llm_metric,
         args.task,
         fallback_mode=args.mode,

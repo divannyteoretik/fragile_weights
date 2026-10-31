@@ -1,0 +1,419 @@
+"""Cached, iteration-level tables for experiment result files."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CACHE_METADATA_COLUMNS = ("source_path", "source_size", "source_mtime_ns")
+
+
+def _source_path(path: Path) -> str:
+    """Return a path relative to the repository root."""
+    return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+
+
+def _source_metadata(path: Path) -> dict[str, Any]:
+    stat = path.stat()
+    return {
+        "source_path": _source_path(path),
+        "source_size": stat.st_size,
+        "source_mtime_ns": stat.st_mtime_ns,
+    }
+
+
+def _json_scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping) or isinstance(value, (list, tuple, set)):
+        return json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    return str(value)
+
+
+def _flatten_mapping(
+    mapping: Mapping[str, Any], prefix: str, output: dict[str, Any]
+) -> None:
+    for key, value in mapping.items():
+        column = f"{prefix}.{key}"
+        if isinstance(value, Mapping):
+            _flatten_mapping(value, column, output)
+        else:
+            output[column] = _json_scalar(value)
+
+
+def _numeric_mean(values: Sequence[Any]) -> float | None:
+    numbers: list[float] = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            numbers.append(number)
+    return sum(numbers) / len(numbers) if numbers else None
+
+
+def _grad_metrics(eval_result: Any) -> dict[str, float]:
+    if not isinstance(eval_result, Mapping):
+        return {}
+    metrics: dict[str, float] = {}
+    accuracy = eval_result.get("acc")
+    if isinstance(accuracy, Mapping):
+        values = []
+        for task, result in accuracy.items():
+            value = result.get("value") if isinstance(result, Mapping) else result
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            metrics[f"accuracy.{task}"] = number
+            values.append(number)
+        mean = _numeric_mean(values)
+        if mean is not None:
+            metrics["accuracy"] = mean
+    else:
+        try:
+            metrics["accuracy"] = float(eval_result["accuracy"])
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    perplexity = eval_result.get("ppl")
+    if isinstance(perplexity, Mapping):
+        values = []
+        for dataset, value in perplexity.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            metrics[f"perplexity.{dataset}"] = number
+            values.append(number)
+        mean = _numeric_mean(values)
+        if mean is not None:
+            metrics["perplexity"] = mean
+    elif perplexity is not None:
+        try:
+            metrics["perplexity"] = float(perplexity)
+        except (TypeError, ValueError):
+            pass
+    return metrics
+
+
+def _act_metrics(eval_result: Any) -> dict[str, float]:
+    if not isinstance(eval_result, Mapping):
+        return {}
+    metrics: dict[str, float] = {}
+    accuracy = eval_result.get("acc")
+    if isinstance(accuracy, Mapping):
+        task_results = accuracy.get("results", accuracy)
+        if isinstance(task_results, Mapping):
+            values = []
+            for task, result in task_results.items():
+                value = (
+                    result.get("acc,none", result.get("acc", result.get("value")))
+                    if isinstance(result, Mapping)
+                    else result
+                )
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    continue
+                metrics[f"accuracy.{task}"] = number
+                values.append(number)
+            mean = _numeric_mean(values)
+            if mean is not None:
+                metrics["accuracy"] = mean
+
+    perplexity = eval_result.get("ppl")
+    if isinstance(perplexity, Mapping):
+        values = []
+        for dataset, value in perplexity.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+            metrics[f"perplexity.{dataset}"] = number
+            values.append(number)
+        mean = _numeric_mean(values)
+        if mean is not None:
+            metrics["perplexity"] = mean
+    elif perplexity is not None:
+        try:
+            metrics["perplexity"] = float(perplexity)
+        except (TypeError, ValueError):
+            pass
+    return metrics
+
+
+def build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
+    """Parse gradient-based launches into one row per iteration."""
+    from fragile_weights.common import util
+
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        result = util.load_json(path)
+        config = result.get("config")
+        if not isinstance(config, Mapping):
+            raise ValueError(f"launch result has no config object: {path}")
+        model_type = str(config.get("mode") or config.get("type") or "")
+        replay = config.get("replay")
+        seed = (
+            replay.get("seed", config.get("seed"))
+            if isinstance(replay, Mapping)
+            else config.get("seed")
+        )
+        common: dict[str, Any] = {
+            **_source_metadata(path),
+            "launch": path.stem,
+            "model": str(config.get("model", path.stem)),
+            "model_type": model_type,
+            "seed": seed,
+            "replay_randomize": (
+                bool(replay.get("randomize", False))
+                if isinstance(replay, Mapping)
+                else False
+            ),
+            "replay_x_factor": (
+                replay.get("x_factor") if isinstance(replay, Mapping) else None
+            ),
+        }
+        _flatten_mapping(config, "config", common)
+        history = result.get("history")
+        if not isinstance(history, list):
+            raise ValueError(f"launch result has no history list: {path}")
+        cumulative_removed = 0
+        for step in sorted(history, key=lambda item: item.get("iteration", 0)):
+            rm_stats = step.get("rm_param_stats")
+            rm_info = (
+                rm_stats.get("rm_info", {}) if isinstance(rm_stats, Mapping) else {}
+            )
+            step_removed = sum(
+                int(removal.get("n_removed", 0))
+                for removal in rm_info.values()
+                if isinstance(removal, Mapping)
+            )
+            cumulative_removed += step_removed
+            row = {
+                **common,
+                "iteration": step.get("iteration", 0),
+                "removed_weights_step": step_removed,
+                "removed_weights": cumulative_removed,
+                **_grad_metrics(step.get("eval_result")),
+            }
+            collector = step.get("act_collector")
+            modules = (
+                collector.get("topk_per_module")
+                if isinstance(collector, Mapping)
+                else None
+            )
+            if isinstance(modules, Mapping):
+                values = [
+                    activation.get("value")
+                    for activations in modules.values()
+                    if isinstance(activations, list)
+                    for activation in activations
+                    if isinstance(activation, Mapping)
+                    and activation.get("value") is not None
+                ]
+                maximum = max((float(value) for value in values), default=None)
+                if maximum is not None:
+                    row["max_activation"] = maximum
+            rows.append(row)
+    return pd.DataFrame.from_records(rows).convert_dtypes()
+
+
+def _act_max_activation(activation_info: Any) -> float | None:
+    if not isinstance(activation_info, Mapping):
+        return None
+    topk = activation_info.get("transformer_block_topk")
+    if not isinstance(topk, list) or not topk or not isinstance(topk[0], Mapping):
+        return None
+    value = topk[0].get("value")
+    return abs(float(value)) if value is not None else None
+
+
+def build_activation_result_table(paths: Sequence[Path]) -> pd.DataFrame:
+    """Parse activation-based launches into one row per iteration."""
+    from fragile_weights.common import util
+
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        experiment = util.load_lz4_msgpack_obj(path)
+        info = experiment.get("info", {})
+        params = info.get("experiment_params", {})
+        names = info.get("experiment_params_names", {})
+        model = str(names.get("model", params.get("model", path.stem)))
+        common: dict[str, Any] = {
+            **_source_metadata(path),
+            "launch": path.stem,
+            "model": model,
+            "model_type": "llm",
+            "seed": params.get("seed"),
+            "randomized": bool(params.get("rand_d1") or params.get("rand_d2")),
+        }
+        if isinstance(params, Mapping):
+            _flatten_mapping(params, "param", common)
+        if isinstance(names, Mapping):
+            _flatten_mapping(names, "param_name", common)
+
+        cumulative_removed = 0
+        for position, inference in enumerate(experiment.get("inference_infos", [])):
+            removed = len(inference.get("weights_removed") or [])
+            cumulative_removed += removed
+            row = {
+                **common,
+                "iteration": inference.get("iteration", position),
+                "removed_weights_step": removed,
+                "removed_weights": cumulative_removed,
+                **_act_metrics(inference.get("eval_results")),
+            }
+            maximum = _act_max_activation(inference.get("activation_info"))
+            if maximum is not None:
+                row["max_activation"] = maximum
+            rows.append(row)
+    return pd.DataFrame.from_records(rows).convert_dtypes()
+
+
+def _write_cache(frame: pd.DataFrame, cache_path: Path) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    if not frame.empty:
+        sort_columns = [
+            column for column in ("source_path", "iteration") if column in frame.columns
+        ]
+        frame = frame.sort_values(sort_columns, kind="stable").reset_index(drop=True)
+        ordered_columns = [
+            *CACHE_METADATA_COLUMNS,
+            *sorted(set(frame.columns) - set(CACHE_METADATA_COLUMNS)),
+        ]
+        frame = frame.loc[:, ordered_columns]
+    temporary = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp.gz")
+    frame.to_csv(
+        temporary,
+        compression={"method": "gzip", "mtime": 0},
+        index=False,
+    )
+    temporary.replace(cache_path)
+
+
+def _load_or_build_table(
+    paths: Sequence[Path],
+    cache_path: Path,
+    *,
+    builder: Any,
+    rebuild: bool,
+) -> pd.DataFrame:
+    requested_paths = {_source_path(Path(path)): Path(path).resolve() for path in paths}
+    existing_paths = {
+        source: path for source, path in requested_paths.items() if path.is_file()
+    }
+
+    if rebuild or not cache_path.is_file():
+        missing = set(requested_paths) - set(existing_paths)
+        if missing:
+            raise FileNotFoundError(f"source result files do not exist: {sorted(missing)}")
+        if not existing_paths:
+            raise FileNotFoundError(f"result cache does not exist: {cache_path}")
+        frame = builder(sorted(existing_paths.values()))
+        _write_cache(frame, cache_path)
+        return frame
+
+    frame = pd.read_csv(cache_path, compression="gzip")
+    if not requested_paths:
+        return frame
+
+    cached_metadata = (
+        frame.loc[:, CACHE_METADATA_COLUMNS]
+        .drop_duplicates("source_path")
+        .set_index("source_path")
+    )
+    changed_paths = []
+    for source, path in existing_paths.items():
+        stat = path.stat()
+        if source not in cached_metadata.index:
+            changed_paths.append(path)
+            continue
+        metadata = cached_metadata.loc[source]
+        if (
+            int(metadata["source_size"]) != stat.st_size
+            or int(metadata["source_mtime_ns"]) != stat.st_mtime_ns
+        ):
+            changed_paths.append(path)
+
+    if changed_paths:
+        changed_sources = {_source_path(path) for path in changed_paths}
+        retained = frame.loc[~frame["source_path"].isin(changed_sources)]
+        updated = builder(sorted(changed_paths))
+        frame = pd.concat([retained, updated], ignore_index=True, sort=False)
+        _write_cache(frame, cache_path)
+
+    selected = frame.loc[frame["source_path"].isin(requested_paths)].copy()
+    missing = set(requested_paths) - set(selected["source_path"])
+    if missing:
+        raise ValueError(f"result cache contains no rows for: {sorted(missing)}")
+    return selected
+
+
+def cached_source_paths(cache_path: Path) -> list[Path]:
+    """Return the unique source paths recorded in a derived result table."""
+    if not cache_path.is_file():
+        return []
+    frame = pd.read_csv(cache_path, compression="gzip", usecols=["source_path"])
+    return sorted(Path(path) for path in frame["source_path"].drop_duplicates())
+
+
+def load_or_build_gradient_result_table(
+    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False
+) -> pd.DataFrame:
+    return _load_or_build_table(
+        paths,
+        cache_path,
+        builder=build_gradient_result_table,
+        rebuild=rebuild,
+    )
+
+
+def load_or_build_activation_result_table(
+    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False
+) -> pd.DataFrame:
+    return _load_or_build_table(
+        paths,
+        cache_path,
+        builder=build_activation_result_table,
+        rebuild=rebuild,
+    )
+
+
+def filter_result_table(
+    frame: pd.DataFrame,
+    filters: Sequence[tuple[str, Any]],
+    *,
+    prefixes: Sequence[str],
+) -> pd.DataFrame:
+    """Filter a cached table by flattened experiment/config parameters."""
+    if not filters:
+        return frame.copy()
+    filtered = frame
+    for key, expected in filters:
+        columns = [f"{prefix}.{key}" for prefix in prefixes]
+        columns = [column for column in columns if column in filtered.columns]
+        if not columns:
+            filtered = filtered.iloc[0:0]
+            break
+        expected_values = expected if isinstance(expected, list) else [expected]
+        mask = pd.Series(False, index=filtered.index)
+        for column in columns:
+            for value in expected_values:
+                mask |= filtered[column].eq(value)
+        filtered = filtered.loc[mask]
+    if filtered.empty:
+        criteria = " ".join(f"{key}={value!r}" for key, value in filters)
+        raise ValueError(f"no result rows match filters: {criteria}")
+    return filtered.copy()

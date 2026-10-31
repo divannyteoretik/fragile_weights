@@ -8,7 +8,10 @@ from pathlib import Path
 
 import pandas as pd
 
-from fragile_weights.grad_based.result_frames import ResultFrames, load_result_frames
+if __package__:
+    from scripts.result_frames import ResultFrames, load_result_frames
+else:
+    from result_frames import ResultFrames, load_result_frames
 
 
 def format_int(value: int) -> str:

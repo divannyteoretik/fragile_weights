@@ -18,8 +18,13 @@ import numpy as np
 import pandas as pd
 
 from fragile_weights.common.table_output import dataframe_to_latex, latex_escape
-from fragile_weights.grad_based.result_frames import load_result_frames
-from table_output import render_markdown_table
+
+if __package__:
+    from scripts.result_frames import load_result_frames
+    from scripts.table_output import render_markdown_table
+else:
+    from result_frames import load_result_frames
+    from table_output import render_markdown_table
 
 SCORES = ("abs_grad_x_w", "neg_grad_x_w")
 VARIANTS = ("baseline", "usual", "random", "inverse", "random_inverse")
