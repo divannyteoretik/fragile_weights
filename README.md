@@ -1,0 +1,168 @@
+# Fragile Weights
+
+Finding 'weak points' in neural networks and showing how they are related to outliers.
+
+This project is closely related to and was inspired by:
+
+- The Super Weight in Large Language Models https://arxiv.org/abs/2411.07191
+- House of Cards: Massive Weights in LLMs https://arxiv.org/abs/2410.01866
+- "Deep Inside Convolutional Networks": Visualising Image Classification Models and Saliency Maps https://arxiv.org/pdf/1312.6034
+- Intriguing properties of neural networks https://arxiv.org/pdf/1312.6199
+- The Lottery Ticket Hypothesis: Finding Sparse, Trainable Neural Networks https://arxiv.org/abs/1803.03635
+
+Here, we denote by 'weight' any trainable parameter scalar, including scalars in norms. Also, when we say 'maxabs activation', we mean the global maximum absolute activation measured on PyTorch module outputs (i.e., we don't monitor everything that's going on inside of torch modules, like multiplications in MoE experts).
+
+
+## TLDR
+
+We iteratively remove (zero out) weights with the largest first-order Taylor loss impact `abs(grad * weight)`, focusing in particular on the loss-increasing direction identified by `-grad * weight`. Often, a few iterations are enough to "break" a model.
+
+Weights with high `abs(grad * weight)` scores are connected to outliers: removing even the top 0.1% of such weights usually decreases global maxabs activation more than the corresponding random removals, while retaining only those top weights usually produces higher maximum activations than the corresponding random retention.
+
+## Breaking models
+
+The Super Weight paper breaks several transformer models with a few weight removals. Massive Weights uses a similar method and shows that some models are robust to removals (see figure 4 in the paper).
+
+We propose a simple fragile weights search algorithm for any differentiable function for which we can compute loss, and show its effectiveness on networks of different sizes and types. For example, reaching approximately random accuracy takes
+
+- ~50 weight removals on gpt-oss-20b (~2.5e-9 of all parameters)
+- ~15 weight removals on facebook/deit-small-patch16-224 (~7e-7 of all parameters)
+- ~50 weight removals on microsoft/resnet-34 (~2e-6 parameters of all parameters)
+- several percent of weights on MNIST MLP (~1e-2 parameters of all parameters)
+
+
+Our method was inspired by basic adversarial attacks from "Intriguing properties..." (see figure 5 in that paper). The difference is that we modify weights of the model instead of the input, and we make targeted modifications (remove several weights) instead of adding imperceptible noise to all parameters.
+
+### Weight selection
+
+We compute a score for each weight and then choose the top-k weights for removal.
+
+The default score function is `-(grad * weight)`, or `neg_grad_x_w` in code. As an analogy, you can think of it as an optimization step in the opposite direction (gradient ascent, we increase the loss) on top-k critical weights: if weight and grad have opposite signs, adding them moves the weight toward zero (or beyond zero), so setting weight to zero is equivalent to adding grad with some positive coefficient.
+
+If we choose `abs(grad * weight)`, the approach can be interpreted as "inverse pruning". The most straightforward way to prune a network is to compute "importance" of weights, e.g., via `abs(grad * weight)`, and then remove everything except a small subset of weights with the highest importance. Here, we do the opposite: take a few weights with highest importance and remove them.
+
+## Relation to outliers
+
+The proposed algorithm for finding fragile weights has to work: we remove the most "important" weights (scored by `abs(grad * weight)`) and the network breaks, at least eventually. But how are weights with high `abs(grad * weight)` scores related to Super/Massive weights chosen based on activation outliers?
+
+We show that outliers are tightly connected to the "core" of the network, i.e., weights with the highest `abs(grad * weight)` scores.
+
+We perform two interventions: remove weights with the highest `abs(grad * weight)` scores, and retain them. Each intervention has the corresponding random control where we remove/retain the same number of weights from each parameter tensor. The results are:
+- for removal, the maxabs activation is lower on target removals (when target weights are removed, outliers decrease more than under random removal)
+- for retention, the maxabs activation is higher on target retention (when target weights are retained, outliers are larger than under random retention)
+
+The table below shows maximum activations for the `abs(grad * weight)` selection with a 0.1% top-score mask.
+
+Random controls are matched per parameter tensor; for each seed, "Random retained" is the complement of "Random removed". Exceptions are highlighted in bold. Specifically, bold marks a target removal that is not below the random median or a target retention that is not above the random median. Random results are reported as "median [minimum--maximum]"
+
+| Model                    | Baseline | Top removed |        Random removed | Top retained |      Random retained |
+| :----------------------- | -------: | ----------: | --------------------: | -----------: | -------------------: |
+| gemma-2-2b               |      502 |       41.25 |        206 [145--288] |          520 |       202 [179--203] |
+| gemma-2-9b               |      524 |        84.5 |        224 [161--264] |      **308** |       544 [502--564] |
+| gpt2                     |    2 576 |         213 |    1 064 [166--1 912] |        1 224 |       31 [17--51.75] |
+| Meta-Llama-3-8B          |      316 |        8.44 |    9.38 [8.81--11.62] |          204 | 32.75 [22.75--34.25] |
+| llama-2-13b-hf           |    1 200 |        3.02 |     7.59 [4.81--17.5] |        4 416 |    20.38 [18--20.88] |
+| llama-2-7b-hf            |    2 432 |    **6.25** |     6.19 [5.72--7.62] |          358 |        35 [32.5--39] |
+| Muse-Glimmer-30B         |      326 |        77.5 |        165 [135--250] |          414 |       274 [253--290] |
+| phi-3-medium-4k-instruct |   19 328 |       10.62 |     18.75 [14.94--29] |        4 000 | 20.62 [11.88--35.75] |
+| phi-3-mini-4k-instruct   |    7 552 |   **13.62** |      13.19 [9.75--36] |        4 448 |     44.5 [40.75--49] |
+| Mistral-7B-v0.1          |      428 |       20.12 |   37.5 [27.12--54.25] |          169 |    26.75 [24.38--46] |
+| gpt-oss-20b              |   41 984 |       2 224 | 5 152 [3 392--20 736] |        9 920 |       204 [190--252] |
+| resnet-34                |    63.55 |       27.25 |  101.4 [70.83--150.3] |        38.12 |  12.18 [9.48--13.34] |
+| deit-small-patch16-224   |     35.5 |       16.54 |  24.38 [21.81--28.23] |        27.65 | 17.11 [12.16--27.01] |
+
+Note that:
+
+1. When we remove 1% of parameters instead of 0.1%, llama-2-7b-hf and phi-3-mini-4k-instruct are no longer exceptions.
+2. Gemma-2 computes normalization via `out * (1 + w)` instead of `out * w`, so zeroing a normalization parameter does not necessarily decrease its layer output.
+
+
+## Launch it
+
+### Grad-based
+
+Feel free to set `--iterations 100` or higher even if you don't plan to run them all. The result is written to disk after every iteration.
+
+**Warning**: act/calib/eval datasets are placed next to each other on all adapters except LLMs, meaning the selected samples may depend on other dataset sample sizes. For example, we take different calibration samples for stable diffusion when act-samples=0 and act-samples=10, and they produce different results.
+
+#### LLM
+
+Let's break a small model first:
+
+```shell
+uv run -m fragile_weights.grad_based.run_simple_fragile_weights --model google/gemma-3-1b-it --iterations 5 --calib-max-length 256  --act-samples 0 --score neg_grad_x_w --filter all
+```
+
+Then you can chat with it:
+
+```shell
+uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file <filename printed at the beginning of the previous command>
+```
+
+Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you want to go through.
+
+#### Stable Diffusion
+
+All layers, removing one weight at a time. It should break the model after ~30 iterations.
+
+```shell
+ uv run -m fragile_weights.grad_based.run_simple_fragile_weights     --mode stable-diffusion     --model sd-legacy/stable-diffusion-v1-5     --dataset reach-vb/pokemon-blip-captions   --dataset-split train     --image-column image     --caption-column text     --streaming  --calib-samples 8     --act-samples 0     --eval-samples 16     --iterations 50  --sparse-k-per-iter 1
+ ```
+
+The same command with `--sparse-k-per-iter 10` gives noisier results.
+
+Removing from all layers except norms (gives huge artifacts):
+
+```shell
+ uv run -m fragile_weights.grad_based.run_simple_fragile_weights     --mode stable-diffusion     --model sd-legacy/stable-diffusion-v1-5     --dataset reach-vb/pokemon-blip-captions   --dataset-split train     --image-column image     --caption-column text     --streaming  --calib-samples 8     --act-samples 0     --eval-samples 16     --iterations 100  --sparse-k-per-iter 10 --filter all_norms --filter-inverse
+ ```
+
+Repeating removal history on a prompt:
+
+```shell
+uv run -m fragile_weights.grad_based.text_to_image.replay_images --launch-result-file <launch_file>  --prompt "4K studio photograph of a dumbbell with black plates"
+```
+
+## Activation-based
+
+Removing whole rows (similar to the "Massive Weights") only from MLP_DOWN layers.
+One row is 8192 weights in this case. The network breaks on the fourth iteration (ppl > 6000), after 32768 weights have been removed.
+
+```shell
+uv run -m fragile_weights.act_based.run_la_weights --model meta-llama/Llama-3.2-1B --accuracy-tasks --layer-type MLP_DOWN --wgt-fn massive --act-topk 1
+```
+
+"Zeroing" MLP_DOWN activations, i.e., removing the minimum number of weights needed to make the target activation 0. The network breaks on the fourth iteration (ppl > 6000), after 274 weights have been removed.
+
+```shell
+uv run -m fragile_weights.act_based.run_la_weights --model meta-llama/Llama-3.2-1B --accuracy-tasks --layer-type MLP_DOWN --wgt-fn zeroing --act-topk 1
+```
+
+Removing one weight at a time only from MLP_DOWN layers, selecting the weight by its influence on the top 10 largest activations (default; no additional arguments). The network breaks on the fourth iteration (ppl > 5000), after 4 weights have been removed.
+
+```shell
+uv run -m fragile_weights.act_based.run_la_weights --model meta-llama/Llama-3.2-1B --accuracy-tasks --layer-type MLP_DOWN --wgt-fn topk_influential --wgt-topk 1
+```
+
+Compare and contrast the results with the grad-based algorithm without layer restrictions which also chooses mostly MLP_DOWN layers even though it usually "prefers" norms. It breaks the network with 6 removed weights, ppl > 8000.
+
+```shell
+uv run -m fragile_weights.grad_based.run_simple_fragile_weights --model meta-llama/Llama-3.2-1B --iterations 100 --calib-max-length 255 --act-samples 10 --accuracy-tasks --score neg_grad_x_w --filter all
+```
+
+The same commands will produce similar results with `allenai/OLMo-1B-0724-hf`
+
+
+## CPU-only mode
+
+Use the following command to install the CPU version of PyTorch:
+
+```
+UV_TORCH_BACKEND=cpu uv pip install -e . --group dev
+```
+
+Then add `UV_NO_SYNC=1` before each command, e.g.:
+
+```
+UV_NO_SYNC=1 uv run scripts/print_grad_based_results.py results/grad_based/gemma-2-2b__sparse_0010__filter_transformer_block_linear_no_bias__n_iters_0050__seed_0__c8d0fac6394c4b23.json.zst
+```
