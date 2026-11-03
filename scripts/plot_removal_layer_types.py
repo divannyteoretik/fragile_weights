@@ -12,12 +12,8 @@ import pandas as pd
 import seaborn as sns
 from matplotlib.ticker import PercentFormatter
 
-if __package__:
-    from scripts.eval_plotting import add_plot_output_args, save_figure
-    from scripts.result_frames import load_result_frames
-else:
-    from eval_plotting import add_plot_output_args, save_figure
-    from result_frames import load_result_frames
+from scripts.eval_plotting import add_plot_output_args, save_figure
+from scripts.result_frames import load_result_frames
 
 matplotlib.use("Agg")
 matplotlib.rcParams.update({"pgf.texsystem": "pdflatex", "pgf.rcfonts": False})

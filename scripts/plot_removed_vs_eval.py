@@ -8,32 +8,18 @@ from pathlib import Path
 
 import pandas as pd
 
-if __package__:
-    from scripts.eval_plotting import (
-        add_filter_args,
-        add_plot_output_args,
-        make_relative,
-        model_family,
-        plot_removed_vs_eval,
-    )
-    from scripts.result_tables import (
-        build_gradient_result_table,
-        filter_result_table,
-        load_or_build_gradient_result_table,
-    )
-else:
-    from eval_plotting import (
-        add_filter_args,
-        add_plot_output_args,
-        make_relative,
-        model_family,
-        plot_removed_vs_eval,
-    )
-    from result_tables import (
-        build_gradient_result_table,
-        filter_result_table,
-        load_or_build_gradient_result_table,
-    )
+from scripts.eval_plotting import (
+    add_filter_args,
+    add_plot_output_args,
+    make_relative,
+    model_family,
+    plot_removed_vs_eval,
+)
+from scripts.result_tables import (
+    build_gradient_result_table,
+    filter_result_table,
+    load_or_build_gradient_result_table,
+)
 
 LabelField = tuple[str, str]
 

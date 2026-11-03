@@ -34,7 +34,8 @@ dependencies = [
     # and add --cpu as a fix for exploding grads
     #"transformers==5.1.0",
     "transformers>=5.16.0",
-    "triton>=3.4.0; sys_platform =='linux'",
+    # CUDA PyTorch pulls in its compatible Triton build on Linux. Keeping
+    # Triton implicit prevents it from being installed with the CPU backend.
     "zstandard>=0.23.0",
 ]
 
@@ -55,6 +56,9 @@ notebook = [
 [tool.ruff.lint]
 # Automatically enable the isort (I) rule group alongside defaults
 select = ["E", "F", "I"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
 
 [dependency-groups]
 dev = [

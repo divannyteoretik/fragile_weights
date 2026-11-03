@@ -8,10 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
-if __package__:
-    from scripts.result_frames import ResultFrames, load_result_frames
-else:
-    from result_frames import ResultFrames, load_result_frames
+from scripts.result_frames import ResultFrames, load_result_frames
 
 
 def format_int(value: int) -> str:

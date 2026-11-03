@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from transformers import set_seed
 
+from fragile_weights import project_relative_path
 from fragile_weights.common import util
 from fragile_weights.grad_based.base.grad_helpers import (
     MaskArtifact,
@@ -211,7 +212,7 @@ def main() -> None:
         x_factor=args.randomize_x_factor,
         seed=args.seed,
     )
-    result.config["replay"]["source_result"] = str(source_path.resolve())
+    result.config["replay"]["source_result"] = project_relative_path(source_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     util.write_json(result.model_dump(mode="json"), output_path)
     util.log.info("saved replay result: %s", output_path)

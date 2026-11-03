@@ -16,7 +16,7 @@ from typing import Any
 
 import torch
 
-from fragile_weights import RESULTS_DIR
+from fragile_weights import RESULTS_DIR, project_relative_path
 from fragile_weights.common import util
 from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
@@ -94,7 +94,7 @@ def get_mnist_configs() -> dict[str, dict[str, Any]]:
         configs[f"mnist__{checkpoint_name}"] = {
             **COMMON_ADAPTER_CONFIG,
             "type": "mnistmlp",
-            "model": str(checkpoint_path),
+            "model": project_relative_path(checkpoint_path),
             "dtype": "float32",
             "dataset": "ylecun/mnist",
             "hidden_size": 256,

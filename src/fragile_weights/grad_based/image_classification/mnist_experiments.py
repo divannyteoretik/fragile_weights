@@ -11,7 +11,7 @@ from typing import Any
 
 import torch
 
-from fragile_weights import RESULTS_DIR
+from fragile_weights import RESULTS_DIR, project_relative_path
 from fragile_weights.common import util
 from fragile_weights.config.dataset_configs import (
     MNISTMLP_ACT_PARAMS,
@@ -79,7 +79,7 @@ def run_checkpoint_experiment(
         seed=seed,
     )
     additional_meta = {
-        "model": str(checkpoint_path),
+        "model": project_relative_path(checkpoint_path),
         "checkpoint_name": checkpoint_name,
         "dataset": "ylecun/mnist",
         "dtype": "float32",

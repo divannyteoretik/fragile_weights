@@ -11,7 +11,7 @@ from typing import Any
 
 import pandas as pd
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CACHE_METADATA_COLUMNS = ("source_path", "source_size", "source_mtime_ns")
 
 
@@ -29,11 +29,29 @@ def _source_metadata(path: Path) -> dict[str, Any]:
     }
 
 
-def _json_scalar(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
+def _portable_string(value: str) -> str:
+    """Remove host-specific prefixes from serialized absolute paths."""
+    path = Path(value)
+    if not path.is_absolute():
         return value
+    try:
+        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        # Historical results may have been produced in another checkout. Keep
+        # the repository-relative suffix when it has a recognizable anchor.
+        for anchor in ("results", "assets"):
+            if anchor in path.parts:
+                return Path(*path.parts[path.parts.index(anchor) :]).as_posix()
+        return path.name
+
+
+def _json_scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _portable_string(value)
     if isinstance(value, Path):
-        return str(value)
+        return _portable_string(str(value))
     if isinstance(value, Mapping) or isinstance(value, (list, tuple, set)):
         return json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
     return str(value)
@@ -173,7 +191,7 @@ def build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
         common: dict[str, Any] = {
             **_source_metadata(path),
             "launch": path.stem,
-            "model": str(config.get("model", path.stem)),
+            "model": _portable_string(str(config.get("model", path.stem))),
             "model_type": model_type,
             "seed": seed,
             "replay_randomize": (

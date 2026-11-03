@@ -19,20 +19,25 @@ import pandas as pd
 
 from fragile_weights.common.table_output import dataframe_to_latex, latex_escape
 
-if __package__:
-    from scripts.result_frames import load_result_frames
-    from scripts.table_output import render_markdown_table
-else:
-    from result_frames import load_result_frames
-    from table_output import render_markdown_table
+from scripts.result_tables import (
+    build_gradient_result_table,
+    load_or_build_gradient_result_table,
+)
+from scripts.table_output import render_markdown_table
 
 SCORES = ("abs_grad_x_w", "neg_grad_x_w")
 VARIANTS = ("baseline", "usual", "random", "inverse", "random_inverse")
 
 MODEL_ORDER = {"llm": 0, "resnet": 1, "vit": 2}
+DEFAULT_CACHE = Path("assets/derived/grad_based/dense_masks.csv.gz")
 
 
-def load_results(results_dir: Path) -> pd.DataFrame:
+def load_results(
+    results_dir: Path,
+    *,
+    cache: Path | None = DEFAULT_CACHE,
+    rebuild_cache: bool = False,
+) -> pd.DataFrame:
     """Load root and ``mnist/`` launches and select activation observations."""
     mnist_results_dir = results_dir / "mnist"
     paths = sorted(
@@ -40,12 +45,29 @@ def load_results(results_dir: Path) -> pd.DataFrame:
     ) + sorted(
         (*mnist_results_dir.glob("*.json"), *mnist_results_dir.glob("*.json.zst"))
     )
-    if not paths:
+    if cache is None and not paths:
         raise FileNotFoundError(
             f"no JSON results found in {results_dir} or {mnist_results_dir}"
         )
+    if rebuild_cache and not paths:
+        raise FileNotFoundError("--rebuild-cache requires raw dense-mask results")
 
-    iterations = load_result_frames(paths, include_activations=True).iterations
+    iterations = (
+        build_gradient_result_table(paths)
+        if cache is None
+        else load_or_build_gradient_result_table(
+            paths, cache, rebuild=rebuild_cache
+        )
+    )
+    iterations = iterations.assign(
+        path=iterations["source_path"],
+        score=iterations["config.score"],
+        variant=iterations.get(
+            "config.mask_variant",
+            pd.Series("usual", index=iterations.index),
+        ).fillna("usual"),
+        dense_fraction=iterations["config.dense_fraction_per_iter"],
+    )
     eligible = iterations.loc[
         iterations["score"].isin(SCORES)
         & iterations["variant"].isin(VARIANTS[1:])
@@ -378,6 +400,25 @@ def parse_args() -> argparse.Namespace:
             "subdirectory containing MNIST JSON files"
         ),
     )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache",
+        type=Path,
+        default=DEFAULT_CACHE,
+        help=f"iteration-level csv.gz result cache (default: {DEFAULT_CACHE})",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        dest="cache",
+        action="store_const",
+        const=None,
+        help="parse raw result files without reading or writing a cache",
+    )
+    parser.add_argument(
+        "--rebuild-cache",
+        action="store_true",
+        help="rebuild --cache from raw dense-mask results",
+    )
     parser.add_argument(
         "--disable-groupbyseed",
         action="store_true",
@@ -401,7 +442,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    results = load_results(args.results_dir)
+    if args.rebuild_cache and args.cache is None:
+        raise ValueError("--rebuild-cache cannot be used with --no-cache")
+    results = load_results(
+        args.results_dir,
+        cache=args.cache,
+        rebuild_cache=args.rebuild_cache,
+    )
     if args.relative:
         results = make_relative(results)
     if not args.disable_groupbyseed:

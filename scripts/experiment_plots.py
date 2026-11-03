@@ -9,24 +9,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-if __package__:
-    from scripts.result_tables import (
-        cached_source_paths,
-        load_or_build_activation_result_table,
-        load_or_build_gradient_result_table,
-    )
-else:
-    from result_tables import (
-        cached_source_paths,
-        load_or_build_activation_result_table,
-        load_or_build_gradient_result_table,
-    )
+from scripts.result_tables import (
+    cached_source_paths,
+    load_or_build_activation_result_table,
+    load_or_build_gradient_result_table,
+)
 
 GRAD_ROOT = Path("results/grad_based/sparse_experiments")
+DENSE_ROOT = Path("results/grad_based/dense_masks")
 PLOT_ROOT = Path("results/plots")
 ACT_ROOT = Path("results/act_based/exp_03_breaking_models")
 DERIVED_ROOT = Path("assets/derived")
 GRAD_CACHE = DERIVED_ROOT / "grad_based/sparse_experiments.csv.gz"
+DENSE_CACHE = DERIVED_ROOT / "grad_based/dense_masks.csv.gz"
 ACT_CACHE = DERIVED_ROOT / "act_based/exp_03_breaking_models.csv.gz"
 SCORES = {
     "abs_grad_x_w": "abs",
@@ -57,7 +52,8 @@ def run_plot_command(
     ) if use_cache else ["--no-cache"]
     command = [
         sys.executable,
-        f"scripts/{script}",
+        "-m",
+        f"scripts.{Path(script).stem}",
         *map(str, files),
         *args,
         *cache_args,
@@ -140,6 +136,17 @@ def all_grad_files() -> list[Path]:
     )
 
 
+def all_dense_files() -> list[Path]:
+    if not DENSE_ROOT.is_dir():
+        return []
+    return sorted(
+        {
+            *DENSE_ROOT.rglob("*.json"),
+            *DENSE_ROOT.rglob("*.json.zst"),
+        }
+    )
+
+
 def all_act_files() -> list[Path]:
     if not ACT_ROOT.is_dir():
         return []
@@ -157,6 +164,12 @@ def build_result_caches(*, rebuild: bool) -> None:
             gradient_paths, GRAD_CACHE, rebuild=rebuild
         )
         print(f"gradient result cache: {GRAD_CACHE}", flush=True)
+    dense_paths = all_dense_files()
+    if dense_paths:
+        load_or_build_gradient_result_table(
+            dense_paths, DENSE_CACHE, rebuild=rebuild
+        )
+        print(f"dense-mask result cache: {DENSE_CACHE}", flush=True)
     activation_paths = all_act_files()
     if activation_paths:
         load_or_build_activation_result_table(
@@ -230,29 +243,29 @@ def generate_plots(*, pgf: bool, rebuild_cache: bool, use_cache: bool) -> None:
             )
 
     # Use the same two endpoint scopes for LLM perplexity.
-    # for config_filter, filter_name in LLM_CURVE_SCOPES:
-    #     for score, score_name in SCORES.items():
-    #         run_plot(
-    #             "plot_removed_vs_eval.py",
-    #             launches,
-    #             [
-    #                 "--mode",
-    #                 "llm",
-    #                 "--filter",
-    #                 "type=llm",
-    #                 f"score={score}",
-    #                 f"filter={config_filter}",
-    #                 "--llm-metric",
-    #                 "perplexity",
-    #                 "--ylimit",
-    #                 "1",
-    #                 "1000",
-    #             ]
-    #             + output(
-    #                 f"plot_grad_removed_weights_vs_ppl_{filter_name}_{score_name}.png"
-    #             ),
-    #             pgf=pgf,
-    #         )
+    for config_filter, filter_name in LLM_CURVE_SCOPES:
+        for score, score_name in SCORES.items():
+            run_plot(
+                "plot_removed_vs_eval.py",
+                launches,
+                [
+                    "--mode",
+                    "llm",
+                    "--filter",
+                    "type=llm",
+                    f"score={score}",
+                    f"filter={config_filter}",
+                    "--llm-metric",
+                    "perplexity",
+                    "--ylimit",
+                    "1",
+                    "1000",
+                ]
+                + output(
+                    f"plot_grad_removed_weights_vs_ppl_{filter_name}_{score_name}.png"
+                ),
+                pgf=pgf,
+            )
 
     # Random-replay LLM perplexity plots.
     for factor in (1, 2):

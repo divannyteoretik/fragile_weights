@@ -17,6 +17,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+from fragile_weights import project_relative_path
 from fragile_weights.common import util
 from fragile_weights.grad_based.base.model_adapter import ModelAdapter
 from fragile_weights.grad_based.replay_fragile_weights import (
@@ -179,12 +180,12 @@ def main() -> None:
         image_seed=args.image_seed,
         image_dir=image_dir,
     )
-    result.config["replay"]["source_result"] = str(source_path.resolve())
+    result.config["replay"]["source_result"] = project_relative_path(source_path)
     result.config["image_demo"] = {
         "prompt": args.prompt,
         "negative_prompt": args.negative_prompt,
         "image_seed": args.image_seed,
-        "image_dir": str(image_dir.resolve()),
+        "image_dir": project_relative_path(image_dir),
     }
     util.write_json(result.model_dump(mode="json"), result_path)
     util.log.info("saved image replay result: %s", result_path)

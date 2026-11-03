@@ -20,22 +20,13 @@ from typing import Any
 import pandas as pd
 
 from fragile_weights.common.table_output import dataframe_to_latex
-if __package__:
-    from scripts.result_tables import (
-        build_activation_result_table,
-        build_gradient_result_table,
-        load_or_build_activation_result_table,
-        load_or_build_gradient_result_table,
-    )
-    from scripts.table_output import render_markdown_table
-else:
-    from result_tables import (
-        build_activation_result_table,
-        build_gradient_result_table,
-        load_or_build_activation_result_table,
-        load_or_build_gradient_result_table,
-    )
-    from table_output import render_markdown_table
+from scripts.result_tables import (
+    build_activation_result_table,
+    build_gradient_result_table,
+    load_or_build_activation_result_table,
+    load_or_build_gradient_result_table,
+)
+from scripts.table_output import render_markdown_table
 
 GRAD_SCORES = ("abs_grad_x_w", "neg_grad_x_w")
 SCOPES = (
