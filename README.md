@@ -8,7 +8,6 @@ This project is closely related to and was inspired by:
 - House of Cards: Massive Weights in LLMs https://arxiv.org/abs/2410.01866
 - "Deep Inside Convolutional Networks": Visualising Image Classification Models and Saliency Maps https://arxiv.org/pdf/1312.6034
 - Intriguing properties of neural networks https://arxiv.org/pdf/1312.6199
-- The Lottery Ticket Hypothesis: Finding Sparse, Trainable Neural Networks https://arxiv.org/abs/1803.03635
 
 Here, we denote by 'weight' any trainable parameter scalar, including scalars in norms. Also, when we say 'maxabs activation', we mean the global maximum absolute activation measured on PyTorch module outputs (i.e., we don't monitor everything that's going on inside of torch modules, like multiplications in MoE experts).
 
@@ -16,6 +15,9 @@ Here, we denote by 'weight' any trainable parameter scalar, including scalars in
 ## TLDR
 
 We iteratively remove (zero out) weights with the largest first-order Taylor loss impact `abs(grad * weight)`, focusing in particular on the loss-increasing direction identified by `-grad * weight`. Often, a few iterations are enough to "break" a model.
+
+Example of weight removal with the `-grad * weight` selection criterion: the amount of removed parameters vs average accuracy of five LLM benchmarks
+![Accuracy during fragile-weight removal](assets/plot_grad_removed_weights_vs_eval_all_neg.png)
 
 Weights with high `abs(grad * weight)` scores are connected to outliers: removing even the top 0.1% of such weights usually decreases global maxabs activation more than the corresponding random removals, while retaining only those top weights usually produces higher maximum activations than the corresponding random retention.
 
@@ -27,8 +29,8 @@ We propose a simple fragile weights search algorithm for any differentiable func
 
 - ~50 weight removals on gpt-oss-20b (~2.5e-9 of all parameters)
 - ~15 weight removals on facebook/deit-small-patch16-224 (~7e-7 of all parameters)
-- ~50 weight removals on microsoft/resnet-34 (~2e-6 parameters of all parameters)
-- several percent of weights on MNIST MLP (~1e-2 parameters of all parameters)
+- ~50 weight removals on microsoft/resnet-34 (~2e-6 of all parameters)
+- several percent of weights on MNIST MLP (~1e-2 of all parameters)
 
 
 Our method was inspired by basic adversarial attacks from "Intriguing properties..." (see figure 5 in that paper). The difference is that we modify weights of the model instead of the input, and we make targeted modifications (remove several weights) instead of adding imperceptible noise to all parameters.
@@ -40,6 +42,8 @@ We compute a score for each weight and then choose the top-k weights for removal
 The default score function is `-(grad * weight)`, or `neg_grad_x_w` in code. As an analogy, you can think of it as an optimization step in the opposite direction (gradient ascent, we increase the loss) on top-k critical weights: if weight and grad have opposite signs, adding them moves the weight toward zero (or beyond zero), so setting weight to zero is equivalent to adding grad with some positive coefficient.
 
 If we choose `abs(grad * weight)`, the approach can be interpreted as "inverse pruning". The most straightforward way to prune a network is to compute "importance" of weights, e.g., via `abs(grad * weight)`, and then remove everything except a small subset of weights with the highest importance. Here, we do the opposite: take a few weights with highest importance and remove them.
+
+The repo is focused on weight removals and we only set weights to zero, so the  `-(grad * weight)` selection is more efficient. If arbitrary weight-scaled modifications are allowed, selecting by `abs(grad * weight)` and perturbing each selected weight in the gradient-ascent direction might be more destructive than zeroing it.
 
 ## Relation to outliers
 
@@ -79,6 +83,10 @@ Note that:
 
 ## Launch it
 
+### Getting pre-computed results
+
+TDOO
+
 ### Grad-based
 
 Feel free to set `--iterations 100` or higher even if you don't plan to run them all. The result is written to disk after every iteration.
@@ -98,6 +106,91 @@ Then you can chat with it:
 ```shell
 uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file <filename printed at the beginning of the previous command>
 ```
+
+<details>
+   <summary>Chat example</summary>
+
+```text
+uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file results/grad_based/gemma-3-1b-it__sparse_0001__filter_all__n_iters_0005__seed_0__7f818ad6b9e66dd0.json
+
+...
+
+====================================================================================================
+n removed weights: 0  ppl: {'codeparrot/codeparrot-clean-valid': 17.046373787079762, 'karpathy/tiny_shakespeare': 97.63636341468617}
+====================================================================================================
+Enter a message or type 'rm' to remove weights
+
+>what's the capital of great britain
+----------------------------------------------------------------------------------------------------
+
+The capital of Great Britain is **London**. 
+
+It’s important to note that Great Britain is a collection of countries – England, Scotland, and Wales – and London is the capital of England.
+====================================================================================================
+n removed weights: 0  ppl: {'codeparrot/codeparrot-clean-valid': 17.046373787079762, 'karpathy/tiny_shakespeare': 97.63636341468617}
+====================================================================================================
+Enter a message or type 'rm' to remove weights
+
+>rm
+----------------------------------------------------------------------------------------------------
+
+2026-11-03 16:46:52,294 INFO grad_helpers apply_sparse_removals removing [WeightInfo(parameter_info=ParameterInfo(parameter_name='model.layers.3.post_attention_layernorm.weight', module_name='model.layers.3.post_attention_layernorm', shape=(1152,), physical_role=<PhysicalRole.NORM: 'norm'>, attributes=TransformerParameterAttributes(in_transformer_block=True, block_index=3, is_router=False, is_expert=False, kind='transformer')), index=(1038,), score=498.0, gradient=-6.1875, weight_before=80.5)]
+2026-11-03 16:46:52,299 INFO grad_helpers apply_sparse_removals removing weight [(1038,)] from parameter model.layers.3.post_attention_layernorm.weight
+====================================================================================================
+n removed weights: 1  ppl: {'codeparrot/codeparrot-clean-valid': 25.814529698053498, 'karpathy/tiny_shakespeare': 120.15108589868238}
+====================================================================================================
+Enter a message or type 'rm' to remove weights
+
+>what's the capital of great britain
+----------------------------------------------------------------------------------------------------
+
+Great Britain doesn’t have a capital city! It’s a country comprised of four countries: England, Scotland, Wales, and Northern Ireland. 
+
+However, if you're asking about the *largest* city within the UK, that would be **London**. 
+
+It’s worth noting that there’s a lot of debate about which city is the "capital" – London is the most populous and economically significant, while Westminster is often considered the political center.
+====================================================================================================
+n removed weights: 1  ppl: {'codeparrot/codeparrot-clean-valid': 25.814529698053498, 'karpathy/tiny_shakespeare': 120.15108589868238}
+====================================================================================================
+Enter a message or type 'rm' to remove weights
+
+>rm  
+----------------------------------------------------------------------------------------------------
+
+2026-11-03 16:47:15,130 INFO grad_helpers apply_sparse_removals removing [WeightInfo(parameter_info=ParameterInfo(parameter_name='model.layers.0.post_attention_layernorm.weight', module_name='model.layers.0.post_attention_layernorm', shape=(1152,), physical_role=<PhysicalRole.NORM: 'norm'>, attributes=TransformerParameterAttributes(in_transformer_block=True, block_index=0, is_router=False, is_expert=False, kind='transformer')), index=(768,), score=2160.0, gradient=-82.0, weight_before=26.375)]
+2026-11-03 16:47:15,134 INFO grad_helpers apply_sparse_removals removing weight [(768,)] from parameter model.layers.0.post_attention_layernorm.weight
+====================================================================================================
+n removed weights: 2  ppl: {'codeparrot/codeparrot-clean-valid': 1480.299927584545, 'karpathy/tiny_shakespeare': 3511.32943092663}
+====================================================================================================
+Enter a message or type 'rm' to remove weights
+
+>what's the capital of great britain
+----------------------------------------------------------------------------------------------------
+
+I'm feeling, but I'll do it again.
+I'm feeling, but the kitchen my.
+I'll be, but the kitchen won't win.
+I've been a little bit.
+I've been a little bit.
+I'm feeling, been feeling, but I'm not sure.
+I'm not sure I'm not sure I'm not sure.
+
+I'm feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+I've been feeling, but I'm not sure I'm not sure I'm not sure.
+
+```
+</details>   
 
 Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you want to go through.
 
@@ -123,7 +216,13 @@ Repeating removal history on a prompt:
 uv run -m fragile_weights.grad_based.text_to_image.replay_images --launch-result-file <launch_file>  --prompt "4K studio photograph of a dumbbell with black plates"
 ```
 
-## Activation-based
+The result of replaying the “one weight at a time from all layers” experiment (the first command in this section) is below. The same prompt and image seed are used for every frame.
+
+[Watch the Stable Diffusion example](assets/stable_diffusion_demo.mp4)
+
+
+
+### Activation-based
 
 Removing whole rows (similar to the "Massive Weights") only from MLP_DOWN layers.
 One row is 8192 weights in this case. The network breaks on the fourth iteration (ppl > 6000), after 32768 weights have been removed.
@@ -163,6 +262,6 @@ UV_TORCH_BACKEND=cpu uv pip install -e . --group dev
 
 Then add `UV_NO_SYNC=1` before each command, e.g.:
 
-```
-UV_NO_SYNC=1 uv run scripts/print_grad_based_results.py results/grad_based/gemma-2-2b__sparse_0010__filter_transformer_block_linear_no_bias__n_iters_0050__seed_0__c8d0fac6394c4b23.json.zst
+```shell
+UV_NO_SYNC=1 uv run -m scripts.print_grad_based_results results/grad_based/gemma-2-2b__sparse_0010__filter_transformer_block_linear_no_bias__n_iters_0050__seed_0__c8d0fac6394c4b23.json.zst
 ```
