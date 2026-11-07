@@ -98,6 +98,15 @@ def _default_paths(
     return source_path.with_name(f"{stem}.json"), source_path.with_name(stem)
 
 
+def _image_dir_from_result_path(result_path: Path) -> Path:
+    """Derive the image directory from the serialized replay result path."""
+    name = result_path.name
+    for suffix in (".json.zst", ".json", ".zst"):
+        if name.endswith(suffix):
+            return result_path.with_name(name[: -len(suffix)])
+    return result_path.with_suffix("")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launch-result-file", type=Path, required=True)
@@ -107,7 +116,11 @@ def main() -> None:
     parser.add_argument("--randomize", action="store_true")
     parser.add_argument("--randomize-x-factor", "--x-factor", type=int, default=1)
     parser.add_argument("--seed", type=int, default=0, help="Removal RNG seed")
-    parser.add_argument("--image-dir", type=Path)
+    parser.add_argument(
+        "--image-dir",
+        type=Path,
+        help="image output directory (default: derived from --out-file)",
+    )
     parser.add_argument("--out-file", type=Path)
     parser.add_argument("--device-map", choices=["auto", "cpu", "cuda", "mps"])
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"])
@@ -119,14 +132,14 @@ def main() -> None:
         parser.error("--randomize-x-factor requires --randomize")
 
     source_path = args.launch_result_file
-    default_result_path, default_image_dir = _default_paths(
+    default_result_path, _ = _default_paths(
         source_path,
         randomize=args.randomize,
         x_factor=args.randomize_x_factor,
         seed=args.seed,
     )
     result_path = args.out_file or default_result_path
-    image_dir = args.image_dir or default_image_dir
+    image_dir = args.image_dir or _image_dir_from_result_path(result_path)
     if result_path.resolve() == source_path.resolve():
         parser.error("output must not overwrite the source result")
     if result_path.exists():

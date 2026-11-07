@@ -51,7 +51,9 @@ The proposed algorithm for finding fragile weights has to work: we remove the mo
 
 We show that outliers are tightly connected to the "core" of the network, i.e., weights with the highest `abs(grad * weight)` scores.
 
-We perform two interventions: remove weights with the highest `abs(grad * weight)` scores, and retain them. Each intervention has the corresponding random control where we remove/retain the same number of weights from each parameter tensor. The results are:
+We perform two interventions: remove weights with the highest `abs(grad * weight)` scores, and retain them. Each intervention has the corresponding random control where we remove/retain the same number of weights from each parameter tensor.
+
+The results are:
 - for removal, the maxabs activation is lower on target removals (when target weights are removed, outliers decrease more than under random removal)
 - for retention, the maxabs activation is higher on target retention (when target weights are retained, outliers are larger than under random retention)
 
@@ -85,7 +87,7 @@ Note that:
 
 ### Getting pre-computed results
 
-TDOO
+TODO
 
 ### Grad-based
 
@@ -106,6 +108,8 @@ Then you can chat with it:
 ```shell
 uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file <filename printed at the beginning of the previous command>
 ```
+
+Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you want to go through.
 
 <details>
    <summary>Chat example</summary>
@@ -190,9 +194,8 @@ I've been feeling, but I'm not sure I'm not sure I'm not sure.
 I've been feeling, but I'm not sure I'm not sure I'm not sure.
 
 ```
-</details>   
+</details>  
 
-Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you want to go through.
 
 #### Stable Diffusion
 
@@ -216,9 +219,16 @@ Repeating removal history on a prompt:
 uv run -m fragile_weights.grad_based.text_to_image.replay_images --launch-result-file <launch_file>  --prompt "4K studio photograph of a dumbbell with black plates"
 ```
 
-The result of replaying the “one weight at a time from all layers” experiment (the first command in this section) is below. The same prompt and image seed are used for every frame.
+The results of replaying the “one weight at a time from all layers” experiment (the first command in this section) are below. The same prompt and image seed are used for every frame. Left shows targeted removal, right is random control.
 
-[Watch the Stable Diffusion example](assets/stable_diffusion_demo.mp4)
+"4K studio photograph of a dumbbell with black plates"
+
+![Stable Diffusion dynamics, dumbbell](assets/stable_diffusion_target_vs_random_dumbbell.webp)
+
+
+"black cat on a white bench in a park"
+
+![Stable Diffusion dynamics, cat](assets/stable_diffusion_target_vs_random_cat.webp)
 
 
 
