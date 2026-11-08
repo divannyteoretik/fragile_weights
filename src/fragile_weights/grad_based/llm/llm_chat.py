@@ -1,5 +1,5 @@
 import argparse
-import json
+from pathlib import Path
 
 import torch
 from transformers import (
@@ -34,7 +34,7 @@ def n_removal_iterations_from_input(some_input: str) -> int | None:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--launch-result-file", required=True)
+    parser.add_argument("--launch-result-file", type=Path, required=True)
     parser.add_argument(
         "--max-new-tokens",
         "--max-length",
@@ -79,11 +79,7 @@ def main():
 
     set_seed(args.seed)
 
-    with open(args.launch_result_file, "r") as f:
-        serialized_launch_result = json.load(f)
-    if not isinstance(serialized_launch_result, dict):
-        raise TypeError("launch result must be a JSON object")
-    launch_result = FragileWeightsLaunchResult.model_validate(serialized_launch_result)
+    launch_result = FragileWeightsLaunchResult.load(args.launch_result_file)
     if launch_result.config.get("dense_fraction_per_iter", 0) > 0:
         raise ValueError(
             "dense-mask launch results are not supported: their masks are stored "
