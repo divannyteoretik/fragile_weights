@@ -11,12 +11,26 @@ from fragile_weights.grad_based.base.grad_helpers import (
     apply_sparse_removals,
 )
 from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
-from fragile_weights.grad_based.replay_fragile_weights import replay_result
+from fragile_weights.grad_based.replay_fragile_weights import (
+    default_replay_output_path,
+    replay_result,
+)
 from fragile_weights.grad_based.results import FragileWeightsLaunchResult
 
 
 def randomize_result(adapter, source, **kwargs):
     return replay_result(adapter, source, randomize=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("result.json.zst", "result__replay.json.zst"),
+        ("result.json", "result__replay.json"),
+    ],
+)
+def test_default_replay_output_path_preserves_compression(source, expected):
+    assert default_replay_output_path(Path(source), "replay") == Path(expected)
 
 
 class ToyAdapter:

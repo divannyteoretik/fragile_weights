@@ -162,6 +162,15 @@ def replay_result(
     )
 
 
+def default_replay_output_path(source: Path, replay_suffix: str) -> Path:
+    """Place a replay beside its source while preserving JSON compression."""
+    for file_suffix in (".json.zst", ".json"):
+        if source.name.endswith(file_suffix):
+            basename = source.name.removesuffix(file_suffix)
+            return source.with_name(f"{basename}__{replay_suffix}{file_suffix}")
+    return source.with_name(f"{source.stem}__{replay_suffix}.json")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--launch-result-file", type=Path, required=True)
@@ -182,9 +191,7 @@ def main() -> None:
         suffix = f"random_x{args.randomize_x_factor}__seed_{args.seed}"
     else:
         suffix = "replay"
-    output_path = args.out_file or source_path.with_name(
-        f"{source_path.stem}__{suffix}.json"
-    )
+    output_path = args.out_file or default_replay_output_path(source_path, suffix)
     if output_path.resolve() == source_path.resolve():
         parser.error("output must not overwrite the source result")
     if output_path.exists():
