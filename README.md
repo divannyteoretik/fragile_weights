@@ -85,9 +85,38 @@ Note that:
 
 ## Launch it
 
+Install uv first
+
+```
+pip3 install uv
+```
+
 ### Getting pre-computed results
 
-TODO
+We uploaded the results to a Hugging Face dataset so you can verify or replay them. This is especially useful for the gradient-based methods because computing gradients for large models is expensive.
+
+A replay loads the original model, applies the recorded removals iteratively, and evaluates each resulting model state. Depending on the adapter, evaluation may include perplexity, benchmarks, or generated images.
+
+You can download precomputed results from Hugging Face and then:
+- replay an experiment exactly: `uv run -m fragile_weights.grad_based.replay_fragile_weights --launch-result-file some_result_file.json.zst`
+- run other lm-eval benchmarks: `uv run -m fragile_weights.grad_based.llm.replay_llm_benchmarks --launch-result-file some_result_file.json.zst --accuracy-tasks arc_easy boolq hellaswag`
+- chat with an LLM across recorded removal iterations: `uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file some_result_file.json.zst`
+
+Here is a quick start
+```
+# install hf cli
+uv tool install huggingface-hub
+
+# we have to get the necessary results
+# the sparse experiments reported in the paper are in `results/grad_based/sparse_experiments/`
+# the results that are not reported in the paper, including gpt-oss-120b, are in `results/grad_based/`
+# let ownload files from `results/grad_based/sparse_experiments`
+hf download divannyteoretik/fragile_weights --repo-type dataset --include 'results/grad_based/sparse_experiments/*.json.zst' --local-dir .
+
+# now we can replay results or chat with a model across removal iterations
+uv run -m fragile_weights.grad_based.llm.llm_chat \
+  --launch-result-file results/grad_based/sparse_experiments/gpt-oss-20b__sparse_0001__filter_all__n_iters_0050__seed_0__5f5bcc9508ca6988.json.zst
+```
 
 ### Grad-based
 
@@ -106,7 +135,11 @@ uv run -m fragile_weights.grad_based.run_simple_fragile_weights --model google/g
 Then you can chat with it:
 
 ```shell
+# target removals
 uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file <filename printed at the beginning of the previous command>
+
+# remove weights with random indexes
+uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file <filename printed at the beginning of the previous command> --randomize --randomize-x-factor 1
 ```
 
 Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you want to go through.
@@ -199,6 +232,8 @@ I've been feeling, but I'm not sure I'm not sure I'm not sure.
 
 #### Stable Diffusion
 
+These Stable Diffusion examples are additional repository demos and are not experiments reported in the paper.
+
 All layers, removing one weight at a time. It should break the model after ~30 iterations.
 
 ```shell
@@ -234,6 +269,8 @@ The results of replaying the “one weight at a time from all layers” experime
 
 ### Activation-based
 
+These are quick demos and do not exactly reproduce the paper's activation-based protocol, which uses eight fixed CodeParrot calibration samples.
+
 Removing whole rows (similar to the "Massive Weights") only from MLP_DOWN layers.
 One row is 8192 weights in this case. The network breaks on the fourth iteration (ppl > 6000), after 32768 weights have been removed.
 
@@ -262,16 +299,40 @@ uv run -m fragile_weights.grad_based.run_simple_fragile_weights --model meta-lla
 The same commands will produce similar results with `allenai/OLMo-1B-0724-hf`
 
 
+## Misc
+
+Printing result summary without activations stats:
+
+```shell
+# gradient-based
+uv run -m scripts.print_grad_based_results some_result_file.json.zst
+
+# activation-based
+uv run -m scripts.print_act_based_results some_result_file.msgpack.lz4
+```
+
+Printing removals stats of a gradient-based result
+
+```shell
+uv run -m scripts.summarize_launch_result some_result_file.json.zst
+```
+
+
+
 ## CPU-only mode
 
 Use the following command to install the CPU version of PyTorch:
 
-```
+```shell
 UV_TORCH_BACKEND=cpu uv pip install -e . --group dev
 ```
 
 Then add `UV_NO_SYNC=1` before each command, e.g.:
 
 ```shell
-UV_NO_SYNC=1 uv run -m scripts.print_grad_based_results results/grad_based/gemma-2-2b__sparse_0010__filter_transformer_block_linear_no_bias__n_iters_0050__seed_0__c8d0fac6394c4b23.json.zst
+# sparse removals tables reported in the paper
+UV_NO_SYNC=1 uv run -m scripts.print_sparse_accuracy_tables
+
+# dense removals (fixed fraction removals) reported in the paper
+UV_NO_SYNC=1 uv run -m scripts.print_dense_mask_results_table
 ```
