@@ -41,8 +41,6 @@ class StableDiffusionAdapterConfig:
     streaming: bool
     streaming_cache_dir: Path
     streaming_cache_rounding: int
-    prompt: str
-    negative_prompt: str | None
     height: int
     width: int
     calib_samples: int
@@ -54,8 +52,6 @@ class StableDiffusionAdapterConfig:
     act_topk_k: int | None
     all_grads_on_collection: bool
     seed: int
-    guidance_scale: float
-    inference_steps: int
 
     @classmethod
     def from_config(
@@ -73,8 +69,6 @@ class StableDiffusionAdapterConfig:
                 values.get("streaming_cache_dir", ".dataset_cache")
             ),
             streaming_cache_rounding=int(values.get("streaming_cache_rounding", 1000)),
-            prompt=str(values.get("prompt", "a photograph of an astronaut")),
-            negative_prompt=values.get("negative_prompt"),
             height=int(values.get("height", 512)),
             width=int(values.get("width", 512)),
             calib_samples=int(values["calib_samples"]),
@@ -86,8 +80,6 @@ class StableDiffusionAdapterConfig:
             act_topk_k=values["act_topk_k"],
             all_grads_on_collection=bool(values.get("all_grads_on_collection", False)),
             seed=int(values.get("seed", 0)),
-            guidance_scale=float(values.get("guidance_scale", 7.5)),
-            inference_steps=int(values.get("inference_steps", 20)),
         )
         result.validate()
         log.info("StableDiffusionAdapterConfig: %s", result)
@@ -118,7 +110,6 @@ class StableDiffusionAdapterConfig:
             ("calib_bs", self.calib_bs),
             ("act_bs", self.act_bs),
             ("eval_bs", self.eval_bs),
-            ("inference_steps", self.inference_steps),
         ):
             if value < 1:
                 raise ValueError(f"{name} must be positive")
@@ -415,10 +406,12 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
 
     def generate_image(
         self,
-        prompt: str | None = None,
+        prompt: str,
         *,
         seed: int | None = None,
         negative_prompt: str | None = None,
+        guidance_scale: float = 7.5,
+        inference_steps: int = 20,
     ) -> Image.Image:
         """Generate one image without consuming the replay removal RNG stream."""
         generator = torch.Generator(device="cpu").manual_seed(
@@ -426,16 +419,12 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
         )
         with torch.inference_mode():
             result = self.pipeline(
-                prompt or self.config.prompt,
-                negative_prompt=(
-                    self.config.negative_prompt
-                    if negative_prompt is None
-                    else negative_prompt
-                ),
+                prompt,
+                negative_prompt=negative_prompt,
                 height=self.config.height,
                 width=self.config.width,
-                num_inference_steps=self.config.inference_steps,
-                guidance_scale=self.config.guidance_scale,
+                num_inference_steps=inference_steps,
+                guidance_scale=guidance_scale,
                 generator=generator,
             )
         image = result.images[0]

@@ -39,6 +39,8 @@ def generate_and_save(
     *,
     prompt: str,
     negative_prompt: str | None,
+    guidance_scale: float,
+    inference_steps: int,
     image_seed: int,
     image_dir: Path,
     iteration: int,
@@ -48,6 +50,8 @@ def generate_and_save(
         prompt,
         seed=image_seed,
         negative_prompt=negative_prompt,
+        guidance_scale=guidance_scale,
+        inference_steps=inference_steps,
     )
     path = image_dir / f"iteration_{iteration:04d}.png"
     image.save(path)
@@ -62,6 +66,8 @@ def replay_and_generate_image_iteration(
     *,
     prompt: str,
     negative_prompt: str | None,
+    guidance_scale: float,
+    inference_steps: int,
     image_seed: int,
     image_dir: Path,
     **kwargs: Any,
@@ -79,6 +85,8 @@ def replay_and_generate_image_iteration(
         adapter,
         prompt=prompt,
         negative_prompt=negative_prompt,
+        guidance_scale=guidance_scale,
+        inference_steps=inference_steps,
         image_seed=image_seed,
         image_dir=image_dir,
         iteration=iteration,
@@ -112,6 +120,8 @@ def main() -> None:
     parser.add_argument("--launch-result-file", type=Path, required=True)
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--negative-prompt")
+    parser.add_argument("--guidance-scale", type=float, default=7.5)
+    parser.add_argument("--inference-steps", type=int, default=20)
     parser.add_argument("--image-seed", type=int, default=0)
     parser.add_argument("--randomize", action="store_true")
     parser.add_argument("--randomize-x-factor", "--x-factor", type=int, default=1)
@@ -176,6 +186,8 @@ def main() -> None:
         adapter,
         prompt=args.prompt,
         negative_prompt=args.negative_prompt,
+        guidance_scale=args.guidance_scale,
+        inference_steps=args.inference_steps,
         image_seed=args.image_seed,
         image_dir=image_dir,
         iteration=0,
@@ -190,6 +202,8 @@ def main() -> None:
         iteration_fn=replay_and_generate_image_iteration,
         prompt=args.prompt,
         negative_prompt=args.negative_prompt,
+        guidance_scale=args.guidance_scale,
+        inference_steps=args.inference_steps,
         image_seed=args.image_seed,
         image_dir=image_dir,
     )
@@ -199,6 +213,8 @@ def main() -> None:
         "negative_prompt": args.negative_prompt,
         "image_seed": args.image_seed,
         "image_dir": project_relative_path(image_dir),
+        "guidance_scale": args.guidance_scale,
+        "inference_steps": args.inference_steps,
     }
     util.write_json(result.model_dump(mode="json"), result_path)
     util.log.info("saved image replay result: %s", result_path)

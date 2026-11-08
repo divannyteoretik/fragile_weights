@@ -18,7 +18,7 @@ from typing import Any, Callable
 import torch
 from transformers import set_seed
 
-from fragile_weights import RESULTS_DIR
+from fragile_weights import project_relative_path
 from fragile_weights.common import util
 from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
@@ -96,6 +96,26 @@ def experiment_dict_hash(config: dict[str, Any]) -> str:
     config_for_hash.pop("print_filename_only", None)
     config_for_hash.pop("device_map", None)
     return dict_hash(config_for_hash)
+
+
+_RESULT_CONFIG_EXCLUDED_KEYS = frozenset({"out_dir", "out_file", "print_filename_only"})
+_RESULT_CONFIG_PATH_KEYS = frozenset({"dataset", "model", "streaming_cache_dir"})
+
+
+def make_result_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep experiment inputs only and serialize filesystem paths portably."""
+    result = {
+        key: value
+        for key, value in config.items()
+        if key not in _RESULT_CONFIG_EXCLUDED_KEYS
+    }
+    for key in _RESULT_CONFIG_PATH_KEYS & result.keys():
+        value = result[key]
+        if isinstance(value, Path) or (
+            isinstance(value, str) and Path(value).is_absolute()
+        ):
+            result[key] = project_relative_path(value)
+    return result
 
 
 def make_default_res_fname(config: dict[str, Any]) -> str:
@@ -182,7 +202,11 @@ def new_fragile_weights_iteration(
         )
         rm_param_stats = mask_result.parameter_removal_info
         dense_removed_params = (
-            mask_result.mask_artifact if save_dir is not None else None
+            mask_result.mask_artifact.model_copy(
+                update={"directory": project_relative_path(save_dir)}
+            )
+            if save_dir is not None
+            else None
         )
     else:
         sparse_removed_params = select_sparse_global_topk(
@@ -376,7 +400,7 @@ def main() -> None:
     )
     parser.add_argument("--score-chunk-size", type=int, default=4_000_000)
 
-    parser.add_argument("--deterministic", action="store_true")
+    parser.add_argument("--deterministic", dest="is_deterministic", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
 
     # if set, we modify k% of the selected weights that have the highest score values
@@ -387,7 +411,9 @@ def main() -> None:
         help="compute dense removal counts relative to the whole target model",
     )
 
-    parser.add_argument("--out-dir", type=Path, default=RESULTS_DIR / EXPERIMENT_FAMILY)
+    parser.add_argument(
+        "--out-dir", type=Path, default=Path("results") / EXPERIMENT_FAMILY
+    )
 
     parser.add_argument("--out-file", type=Path, default=None)
 
@@ -411,10 +437,11 @@ def main() -> None:
 
     full_config = util.config_to_dict(args)
     experiment_config = FragileWeightsConfig.from_config(full_config)
+    result_config = make_result_config(full_config)
 
     res_fname = args.out_file
     if res_fname is None:
-        res_fname = make_default_res_fname(full_config)
+        res_fname = make_default_res_fname(result_config)
 
     res_path = args.out_dir / res_fname
     if args.print_filename_only:
@@ -430,7 +457,7 @@ def main() -> None:
         adapter,
         experiment_config,
         result_path=res_path,
-        additional_meta=dict(full_config),
+        additional_meta=result_config,
     )
 
 

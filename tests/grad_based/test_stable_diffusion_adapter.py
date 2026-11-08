@@ -11,7 +11,6 @@ from fragile_weights.grad_based.text_to_image.stable_diffusion_adapter import (
 def test_stable_diffusion_config_from_mapping():
     config = StableDiffusionAdapterConfig.from_config(
         {
-            "prompt": "a cat",
             "calib_samples": 2,
             "calib_bs": 1,
             "act_samples": 0,
@@ -22,7 +21,6 @@ def test_stable_diffusion_config_from_mapping():
             "streaming": True,
         }
     )
-    assert config.prompt == "a cat"
     assert config.dataset == "reach-vb/pokemon-blip-captions"
     assert config.streaming is True
     assert (config.height, config.width) == (512, 512)
