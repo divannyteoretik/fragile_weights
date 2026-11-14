@@ -24,9 +24,6 @@ from fragile_weights.grad_based.base.parameter_filters import FILTERS
 from fragile_weights.grad_based.image_classification import (
     image_classification_adapter as image_adapter,
 )
-from fragile_weights.grad_based.image_classification.mnistmlp_adapter import (
-    MNISTMLPModelAdapterConfig,
-)
 from fragile_weights.grad_based.image_classification.mnistmlp_model import (
     MnistMLP,
     load_from_checkpoint,
@@ -255,33 +252,6 @@ def test_cache_key_distinguishes_streaming_selection(tmp_path):
     contained_path = streaming_cache_path(replace(params, offset=1, n_samples=2))
     assert contained_path != streaming_cache_path(params)
     assert contained_path.parent == streaming_cache_path(params).parent
-
-
-@pytest.mark.parametrize("act_samples", [0, 3])
-def test_mnist_config_uses_shared_split_construction(act_samples):
-    config = MNISTMLPModelAdapterConfig.from_config(
-        {
-            "calib_samples": 4,
-            "calib_bs": 2,
-            "act_samples": act_samples,
-            "act_bs": 1,
-            "eval_samples": 5,
-            "eval_bs": 2,
-            "act_topk_k": 10,
-        }
-    )
-    assert isinstance(config, MNISTMLPModelAdapterConfig)
-    assert config.all_grads_on_collection
-    assert config.calib_dataloader_params.path == "ylecun/mnist"
-    assert config.calib_dataloader_params.split == "test"
-    assert config.calib_dataloader_params.offset == 0
-    assert config.eval_dataloader_params is not None
-    assert config.eval_dataloader_params.offset == 4 + act_samples
-    if act_samples:
-        assert config.act_dataloader_params is not None
-        assert config.act_dataloader_params.offset == 4
-    else:
-        assert config.act_dataloader_params is None
 
 
 @pytest.mark.parametrize("key", [None, "state_dict", "model_state_dict", "model"])

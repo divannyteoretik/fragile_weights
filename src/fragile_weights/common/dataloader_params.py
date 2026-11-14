@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Any, Self
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -17,6 +19,17 @@ class DataloaderParams:
     streaming: bool = False
     streaming_cache_dir: Path = Path(".dataset_cache")
     streaming_cache_rounding: int = 1000
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> Self:
+        """Build from a complete serialized config, rejecting omitted fields."""
+        field_names = {item.name for item in fields(cls)}
+        missing = field_names - config.keys()
+        if missing:
+            raise ValueError(f"incomplete {cls.__name__}: missing {sorted(missing)}")
+        values = {name: config[name] for name in field_names}
+        values["streaming_cache_dir"] = Path(values["streaming_cache_dir"])
+        return cls(**values)
 
     def __post_init__(self) -> None:
         if self.offset is not None and self.offset < 0:

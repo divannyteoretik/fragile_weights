@@ -1,6 +1,7 @@
 import torch
 from torch import nn
 
+from fragile_weights.grad_based.dataset_config import materialize_dataset_config
 from fragile_weights.grad_based.text_to_image.stable_diffusion_adapter import (
     StableDiffusionAdapterConfig,
     evaluate_denoising_loss,
@@ -10,23 +11,37 @@ from fragile_weights.grad_based.text_to_image.stable_diffusion_adapter import (
 
 def test_stable_diffusion_config_from_mapping():
     config = StableDiffusionAdapterConfig.from_config(
-        {
-            "calib_samples": 2,
-            "calib_bs": 1,
-            "act_samples": 0,
-            "act_bs": 1,
-            "eval_samples": 1,
-            "eval_bs": 1,
-            "act_topk_k": 10,
-            "streaming": True,
-        }
+        materialize_dataset_config(
+            {
+                "type": "stable-diffusion",
+                "dataset": "reach-vb/pokemon-blip-captions",
+                "dataset_name": None,
+                "dataset_split": "train",
+                "image_column": "image",
+                "caption_column": "text",
+                "streaming": True,
+                "streaming_cache_dir": ".dataset_cache",
+                "streaming_cache_rounding": 1000,
+                "height": 512,
+                "width": 512,
+                "calib_samples": 2,
+                "calib_bs": 1,
+                "act_samples": 0,
+                "act_bs": 1,
+                "eval_samples": 1,
+                "eval_bs": 1,
+                "act_topk_k": 10,
+                "all_grads_on_collection": False,
+                "seed": 0,
+            }
+        )
     )
-    assert config.dataset == "reach-vb/pokemon-blip-captions"
-    assert config.streaming is True
+    assert config.calibration.path == "reach-vb/pokemon-blip-captions"
+    assert config.calibration.streaming is True
     assert (config.height, config.width) == (512, 512)
-    eval_params = config.dataloader_params(offset=2, n_samples=1, batch_size=1)
-    assert eval_params.offset == 2
-    assert eval_params.streaming is True
+    assert config.evaluation is not None
+    assert config.evaluation.offset == 2
+    assert config.evaluation.streaming is True
 
 
 def test_stable_diffusion_dim_reduction_retains_channels():

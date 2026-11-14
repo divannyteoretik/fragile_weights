@@ -125,10 +125,18 @@ class FragileWeightsLaunchResult(BaseModel):
         """Load a complete replayable result, or None if it needs to be rerun."""
         try:
             result = cls.load(path)
-            if not result.history or result.history[-1].iteration != iterations:
+            completed = result.history[-1].iteration if result.history else None
+            if completed != iterations:
+                log.info(
+                    "result is incomplete: %s (completed iteration %s, expected %d)",
+                    path,
+                    completed,
+                    iterations,
+                )
                 return None
             result.validate_for_replay(iterations=iterations)
-        except (ValueError, FileNotFoundError):
+        except (ValueError, FileNotFoundError) as error:
             # Interrupted JSON writes, incomplete history, or missing mask files.
+            log.warning("result cannot be reused: %s (%s)", path, error)
             return None
         return result

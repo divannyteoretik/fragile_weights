@@ -25,7 +25,8 @@ from scripts.result_tables import (
 )
 from scripts.table_output import render_markdown_table
 
-SCORES = ("abs_grad_x_w", "neg_grad_x_w")
+SCORES = ("abs_grad_x_w", "neg_grad_x_w", "abs_w")
+COMPARISON_SCORES = ("abs_w", "abs_grad_x_w", "neg_grad_x_w")
 VARIANTS = ("baseline", "usual", "random", "inverse", "random_inverse")
 
 MODEL_ORDER = {"llm": 0, "resnet": 1, "vit": 2}
@@ -62,6 +63,7 @@ def load_results(
     iterations = iterations.assign(
         path=iterations["source_path"],
         score=iterations["config.score"],
+        parameter_filter=iterations["config.filter"],
         variant=iterations.get(
             "config.mask_variant",
             pd.Series("usual", index=iterations.index),
@@ -202,6 +204,8 @@ def score_label(score: str) -> str:
         return r"$|grad\cdot w|$"
     if score == "neg_grad_x_w":
         return r"$-grad\cdot w$"
+    if score == "abs_w":
+        return r"$|w|$"
     return latex_escape(score)
 
 
@@ -276,6 +280,70 @@ def table_rows(
                 rf"\textbf{{{row[index]}}}" if latex else f"**{row[index]}**"
             )
         rows.append(row)
+    return rows
+
+
+def score_comparison_rows(
+    results: pd.DataFrame,
+    *,
+    fraction: float,
+    is_mnist: bool,
+) -> list[list[str]]:
+    """Compare target removal and retention across scoring functions."""
+    population_mask = results["model_type"].eq("mnistmlp")
+    subset = results.loc[
+        (population_mask == is_mnist)
+        & results["score"].isin(COMPARISON_SCORES)
+        & results["fraction"].eq(fraction)
+    ]
+    if subset.empty:
+        return []
+
+    model_types = subset.drop_duplicates("model").set_index("model")["model_type"]
+    models = sorted(
+        subset["model"].unique(),
+        key=lambda model: model_sort_key(
+            model, model_types[model], is_mnist=is_mnist
+        ),
+    )
+    rows: list[list[str]] = []
+    for model in models:
+        model_results = subset.loc[subset["model"].eq(model)]
+        label = (
+            mnist_label(model)
+            if is_mnist
+            else non_mnist_label(model, model_types[model])
+        )
+        baseline_candidates = [
+            model_results.loc[
+                model_results["score"].eq(score)
+                & model_results["variant"].eq("baseline"),
+                "activation",
+            ]
+            for score in COMPARISON_SCORES
+        ]
+        initial_values = max(baseline_candidates, key=len)
+        cells = [
+            model_results.loc[
+                model_results["score"].eq(score)
+                & model_results["variant"].eq(variant),
+                "activation",
+            ]
+            for variant in ("usual", "inverse")
+            for score in COMPARISON_SCORES
+        ]
+        rows.append(
+            [
+                label,
+                summarize_variant(
+                    initial_values, include_range=len(initial_values) > 1
+                ),
+                *(
+                    summarize_variant(values, include_range=len(values) > 1)
+                    for values in cells
+                ),
+            ]
+        )
     return rows
 
 
@@ -362,6 +430,76 @@ def print_latex_table(
     print()
 
 
+def score_comparison_headers(*, is_mnist: bool) -> tuple[str, ...]:
+    first = "Parameters" if is_mnist else "Model"
+    return (
+        first,
+        "Initial",
+        *(
+            f"Target removed {score_label(score)}"
+            for score in COMPARISON_SCORES
+        ),
+        *(
+            f"Target retained {score_label(score)}"
+            for score in COMPARISON_SCORES
+        ),
+    )
+
+
+def print_score_comparison_table(
+    rows: list[list[str]],
+    *,
+    fraction: float,
+    is_mnist: bool,
+    relative: bool,
+    latex: bool,
+) -> None:
+    metric = "Relative maximum activations" if relative else "Maximum activations"
+    population_suffix = " for MNIST models" if is_mnist else ""
+    headers = score_comparison_headers(is_mnist=is_mnist)
+    if not latex:
+        print(
+            f"\n### {metric}: score comparison with a "
+            f"{100 * fraction:g}% top-score mask{population_suffix}\n"
+        )
+        print(
+            render_markdown_table(
+                headers,
+                rows,
+                alignments=["left", *("right" for _ in headers[1:])],
+            )
+        )
+        return
+
+    fraction_label = f"{100 * fraction:g}".replace(".", "p")
+    population_label = "mnist" if is_mnist else "non-mnist"
+    table = pd.DataFrame(rows, columns=headers)
+    for column in headers[1:]:
+        table[column] = table[column].str.replace(
+            "\N{NARROW NO-BREAK SPACE}", r"\,", regex=False
+        )
+    caption = (
+        f"{metric} after removing or retaining the target parameters selected "
+        f"by each score with a {100 * fraction:g}\\% top-score mask"
+        f"{population_suffix}. Repeated observations are reported as median "
+        "[minimum--maximum]."
+    )
+    print(
+        dataframe_to_latex(
+            table,
+            alignments=["l", *("r" for _ in headers[1:])],
+            raw_columns=headers[1:],
+            escape_headers=False,
+            caption=caption,
+            label=(
+                f"tab:dense-mask-score-comparison-{population_label}-"
+                f"{fraction_label}"
+            ),
+        )
+    )
+    print()
+
+
 def print_tables(results: pd.DataFrame, *, latex: bool, relative: bool) -> None:
     """Print one table per population, score, and removal fraction."""
     for is_mnist in (False, True):
@@ -386,6 +524,21 @@ def print_tables(results: pd.DataFrame, *, latex: bool, relative: bool) -> None:
                     fraction=float(fraction),
                     is_mnist=is_mnist,
                     relative=relative,
+                )
+
+        for fraction in sorted(population["fraction"].unique()):
+            rows = score_comparison_rows(
+                results,
+                fraction=float(fraction),
+                is_mnist=is_mnist,
+            )
+            if rows:
+                print_score_comparison_table(
+                    rows,
+                    fraction=float(fraction),
+                    is_mnist=is_mnist,
+                    relative=relative,
+                    latex=latex,
                 )
 
 
@@ -420,6 +573,12 @@ def parse_args() -> argparse.Namespace:
         help="rebuild --cache from raw dense-mask results",
     )
     parser.add_argument(
+        "--filter",
+        choices=("all", "all_no_norms", "all_no_norms_no_sinks"),
+        default="all",
+        help="parameter filter to print (default: all)",
+    )
+    parser.add_argument(
         "--disable-groupbyseed",
         action="store_true",
         help="print every MNIST training seed separately instead of grouping seeds",
@@ -449,6 +608,9 @@ def main() -> None:
         cache=args.cache,
         rebuild_cache=args.rebuild_cache,
     )
+    results = results.loc[results["parameter_filter"].eq(args.filter)].copy()
+    if results.empty:
+        raise ValueError(f"no dense-mask results found for filter={args.filter}")
     if args.relative:
         results = make_relative(results)
     if not args.disable_groupbyseed:

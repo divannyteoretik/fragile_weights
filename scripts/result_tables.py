@@ -275,7 +275,11 @@ def build_activation_result_table(paths: Sequence[Path]) -> pd.DataFrame:
             "model": model,
             "model_type": "llm",
             "seed": params.get("seed"),
-            "randomized": bool(params.get("rand_d1") or params.get("rand_d2")),
+            "randomized": bool(
+                params.get("rand_d1")
+                or params.get("rand_d2")
+                or params.get("randomize_x_factor")
+            ),
         }
         if isinstance(params, Mapping):
             _flatten_mapping(params, "param", common)

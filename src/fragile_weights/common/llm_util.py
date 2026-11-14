@@ -79,14 +79,14 @@ def load_model(config: Mapping[str, Any] | object) -> torch.nn.Module:
     model_name = values["model"]
     model_config = AutoConfig.from_pretrained(model_name)
     if hasattr(model_config, "use_cache"):
-        model_config.use_cache = bool(values.get("use_cache", True))
+        model_config.use_cache = bool(values["use_cache"])
 
     model_kwargs = {
         "config": model_config,
-        "dtype": util.torch_dtype(values.get("dtype", "bfloat16")),
-        "device_map": values.get("device_map", "auto"),
+        "dtype": util.torch_dtype(values["dtype"]),
+        "device_map": values["device_map"],
     }
-    attn_implementation = values.get("attn_implementation")
+    attn_implementation = values["attn_implementation"]
     if attn_implementation is not None:
         model_kwargs["attn_implementation"] = attn_implementation
     try:

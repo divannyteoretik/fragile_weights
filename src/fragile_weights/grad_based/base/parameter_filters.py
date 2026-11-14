@@ -353,10 +353,18 @@ class ParamFilter:
                 param_filter = FILTERS[filter_name]
             except KeyError as error:
                 raise ValueError(f"unknown parameter filter: {filter_name}") from error
+            inverse = param_filter.inverse ^ bool(values.get("filter_inverse", False))
+            configured_exclude = values.get("exclude_regex")
+            if param_filter.exclude_regex and configured_exclude:
+                exclude_regex = (
+                    f"(?:{param_filter.exclude_regex})|(?:{configured_exclude})"
+                )
+            else:
+                exclude_regex = param_filter.exclude_regex or configured_exclude
             return replace(
                 param_filter,
-                inverse=bool(values.get("filter_inverse", False)),
-                exclude_regex=values.get("exclude_regex"),
+                inverse=inverse,
+                exclude_regex=exclude_regex,
             )
 
         roles_value = values.get("filter_roles", "")
@@ -384,6 +392,15 @@ FILTERS = {
     "all_linear": ParamFilter("all_linear", roles=[PhysicalRole.LINEAR]),
     "all_conv": ParamFilter("all_conv", roles=[PhysicalRole.CONV]),
     "all_norms": ParamFilter("all_norms", roles=[PhysicalRole.NORM]),
+    "all_no_norms": ParamFilter(
+        "all_no_norms", roles=[PhysicalRole.NORM], inverse=True
+    ),
+    "all_no_norms_no_sinks": ParamFilter(
+        "all_no_norms_no_sinks",
+        roles=[PhysicalRole.NORM],
+        inverse=True,
+        exclude_regex=r"(?:^|\.)sinks$",
+    ),
     "transformer_block": ParamFilter("transformer_block", block_only=True),
     "transformer_block_linear": ParamFilter(
         "transformer_block_linear",

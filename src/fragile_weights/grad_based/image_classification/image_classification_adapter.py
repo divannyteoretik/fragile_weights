@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Self
 
 import torch
@@ -32,7 +31,7 @@ class ImageClassificationAdapterConfig:
     act_dataloader_params: ImageClassificationDataloaderParams | None
     eval_dataloader_params: ImageClassificationDataloaderParams | None
     act_topk_k: int | None
-    all_grads_on_collection: bool = False
+    all_grads_on_collection: bool
 
     def __post_init__(self) -> None:
         if self.act_topk_k is None and self.act_dataloader_params is not None:
@@ -41,67 +40,30 @@ class ImageClassificationAdapterConfig:
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | object) -> Self:
         values = util.config_to_dict(config)
-        path = str(values["dataset"])
-        name = values.get("dataset_name")
-        split = str(values.get("dataset_split", "validation"))
-        image_column = str(values.get("image_column", "image"))
-        label_column = str(values.get("label_column", "label"))
-        seed = int(values.get("seed", 0))
-        streaming = bool(values.get("streaming", False))
-        streaming_cache_dir = Path(values.get("streaming_cache_dir", ".dataset_cache"))
-        streaming_cache_rounding = int(values.get("streaming_cache_rounding", 1000))
-
-        def params(
-            *, offset: int, n_samples: int, batch_size: int
-        ) -> ImageClassificationDataloaderParams:
-            return ImageClassificationDataloaderParams(
-                path=path,
-                name=name,
-                split=split,
-                image_column=image_column,
-                label_column=label_column,
-                offset=offset,
-                n_samples=n_samples,
-                batch_size=batch_size,
-                seed=seed,
-                streaming=streaming,
-                streaming_cache_dir=streaming_cache_dir,
-                streaming_cache_rounding=streaming_cache_rounding,
-            )
-
-        calib_samples = int(values["calib_samples"])
-        if calib_samples <= 0:
-            raise ValueError("calib_samples must be positive")
-        calib_params = params(
-            offset=0,
-            n_samples=calib_samples,
-            batch_size=int(values["calib_bs"]),
+        datasets = values["datasets"]
+        calibration = datasets["calibration"]
+        if calibration is None:
+            raise ValueError("calibration dataset cannot be disabled")
+        activation = datasets["activations"]
+        evaluation = datasets["evaluation"]
+        calib_params = ImageClassificationDataloaderParams.from_config(calibration)
+        act_params = (
+            None
+            if activation is None
+            else ImageClassificationDataloaderParams.from_config(activation)
         )
-
-        act_samples = int(values["act_samples"])
-        act_params = None
-        if act_samples > 0:
-            act_params = params(
-                offset=calib_samples,
-                n_samples=act_samples,
-                batch_size=int(values["act_bs"]),
-            )
-
-        eval_samples = int(values["eval_samples"])
-        eval_params = None
-        if eval_samples > 0:
-            eval_params = params(
-                offset=calib_samples + act_samples,
-                n_samples=eval_samples,
-                batch_size=int(values["eval_bs"]),
-            )
+        eval_params = (
+            None
+            if evaluation is None
+            else ImageClassificationDataloaderParams.from_config(evaluation)
+        )
 
         result = cls(
             calib_dataloader_params=calib_params,
             act_dataloader_params=act_params,
             eval_dataloader_params=eval_params,
             act_topk_k=values["act_topk_k"],
-            all_grads_on_collection=bool(values.get("all_grads_on_collection", False)),
+            all_grads_on_collection=bool(values["all_grads_on_collection"]),
         )
         log.info("ImageClassificationAdapterConfig: %s", result)
         return result
@@ -294,8 +256,8 @@ class ImageClassificationModelAdapter(BaseModelAdapter):
         model_name = str(values["model"])
         model = AutoModelForImageClassification.from_pretrained(
             model_name,
-            dtype=util.torch_dtype(values.get("dtype", "float32")),
-            device_map=values.get("device_map", "auto"),
+            dtype=util.torch_dtype(values["dtype"]),
+            device_map=values["device_map"],
         )
         model.eval()
 

@@ -184,11 +184,13 @@ def main() -> None:
     parser.add_argument(
         "--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16"
     )
+    parser.add_argument("--streaming", action="store_true")
     parser.add_argument("--streaming-cache-rounding", type=int, default=2000)
     args = parser.parse_args()
 
     COMMON_ADAPTER_CONFIG["device_map"] = args.device_map
     COMMON_ADAPTER_CONFIG["dtype"] = args.dtype
+    COMMON_ADAPTER_CONFIG["streaming"] = args.streaming
 
     adapter_configs = get_adapter_configs(
         llm_models=LLM_MODELS,

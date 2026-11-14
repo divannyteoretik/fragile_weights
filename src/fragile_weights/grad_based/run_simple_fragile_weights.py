@@ -35,6 +35,7 @@ from fragile_weights.grad_based.base.grad_helpers import (
 from fragile_weights.grad_based.base.grad_score_fn import GRAD_SCORE_FN
 from fragile_weights.grad_based.base.model_adapter import ModelAdapter
 from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
+from fragile_weights.grad_based.dataset_config import materialize_dataset_config
 from fragile_weights.grad_based.model_adapter_dict import MODEL_ADAPTER_DICT
 from fragile_weights.grad_based.results import (
     FragileWeightsIterationResult,
@@ -87,35 +88,78 @@ def dict_hash(a_dict: dict[str, Any], hash_len: int = 16) -> str:
     return dict_hash[:hash_len]
 
 
-def experiment_dict_hash(config: dict[str, Any]) -> str:
-    config_for_hash = config.copy()
-    # Seeds are represented separately in result filenames. Device placement is
-    # operational metadata: it does not define the experiment and should not
-    # prevent reuse when moving a run between machines or GPU layouts.
-    config_for_hash.pop("seed", None)
-    config_for_hash.pop("print_filename_only", None)
-    config_for_hash.pop("device_map", None)
-    return dict_hash(config_for_hash)
+_EXPERIMENT_HASH_EXCLUDED_KEYS = frozenset(
+    {
+        "datasets_config",
+        "device_map",
+        "out_dir",
+        "out_file",
+        "print_filename_only",
+        "seed",
+        "streaming_cache_dir",
+        "streaming_cache_rounding",
+    }
+)
+_RESULT_CONFIG_EXCLUDED_KEYS = frozenset(
+    {"datasets_config", "out_dir", "out_file", "print_filename_only"}
+)
+_RESULT_CONFIG_PATH_KEYS = frozenset(
+    {"dataset", "model", "path", "streaming_cache_dir"}
+)
 
 
-_RESULT_CONFIG_EXCLUDED_KEYS = frozenset({"out_dir", "out_file", "print_filename_only"})
-_RESULT_CONFIG_PATH_KEYS = frozenset({"dataset", "model", "streaming_cache_dir"})
+def _normalize_config_paths(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a config with project-local filesystem paths made portable."""
+
+    def normalize(value: Any, key: str | None = None) -> Any:
+        if key in _RESULT_CONFIG_PATH_KEYS and (
+            isinstance(value, Path)
+            or (isinstance(value, str) and Path(value).is_absolute())
+        ):
+            return project_relative_path(value)
+        if isinstance(value, Mapping):
+            return {
+                child_key: normalize(child, str(child_key))
+                for child_key, child in value.items()
+            }
+        if isinstance(value, list):
+            return [normalize(child) for child in value]
+        if isinstance(value, tuple):
+            return tuple(normalize(child) for child in value)
+        return value
+
+    return normalize(config)
+
+
+def _without_hash_excluded_fields(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            key: _without_hash_excluded_fields(child)
+            for key, child in value.items()
+            if key not in _EXPERIMENT_HASH_EXCLUDED_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_hash_excluded_fields(child) for child in value]
+    if isinstance(value, tuple):
+        return tuple(_without_hash_excluded_fields(child) for child in value)
+    return value
+
+
+def experiment_dict_hash(config: Mapping[str, Any]) -> str:
+    """Hash experiment-defining fields, excluding operational settings."""
+    config_for_hash = _without_hash_excluded_fields(config)
+    return dict_hash(_normalize_config_paths(config_for_hash))
 
 
 def make_result_config(config: Mapping[str, Any]) -> dict[str, Any]:
     """Keep experiment inputs only and serialize filesystem paths portably."""
-    result = {
-        key: value
-        for key, value in config.items()
-        if key not in _RESULT_CONFIG_EXCLUDED_KEYS
-    }
-    for key in _RESULT_CONFIG_PATH_KEYS & result.keys():
-        value = result[key]
-        if isinstance(value, Path) or (
-            isinstance(value, str) and Path(value).is_absolute()
-        ):
-            result[key] = project_relative_path(value)
-    return result
+    return _normalize_config_paths(
+        {
+            key: value
+            for key, value in config.items()
+            if key not in _RESULT_CONFIG_EXCLUDED_KEYS
+        }
+    )
 
 
 def make_default_res_fname(config: dict[str, Any]) -> str:
@@ -334,7 +378,7 @@ def run_simple_fragile_weights(
     log.info("adapter: %s", adapter)
     log.info("additional_meta: %s", additional_meta)
 
-    launch_config = dict(additional_meta or {})
+    launch_config = make_result_config(additional_meta or {})
     launch_config.update(asdict(experiment_config))
     run_fragile_weight_iterations(
         adapter,
@@ -361,6 +405,11 @@ def main() -> None:
         "--streaming-cache-dir", type=Path, default=Path(".dataset_cache")
     )
     parser.add_argument("--streaming-cache-rounding", type=int, default=1000)
+    parser.add_argument(
+        "--datasets-config",
+        type=Path,
+        help="JSON or JSON.zst file with calibration/activation/evaluation datasets",
+    )
 
     parser.add_argument("--mode", choices=sorted(MODEL_ADAPTER_DICT), default="llm")
 
@@ -437,7 +486,12 @@ def main() -> None:
 
     full_config = util.config_to_dict(args)
     experiment_config = FragileWeightsConfig.from_config(full_config)
-    result_config = make_result_config(full_config)
+    if args.datasets_config is not None:
+        datasets = util.load_json(args.datasets_config)
+        if not isinstance(datasets, dict):
+            raise TypeError("--datasets-config must contain a JSON object")
+        full_config["datasets"] = datasets
+    result_config = make_result_config(materialize_dataset_config(full_config))
 
     res_fname = args.out_file
     if res_fname is None:
@@ -451,7 +505,7 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     log.info("creating model")
-    adapter = MODEL_ADAPTER_DICT[args.mode].from_config(args)
+    adapter = MODEL_ADAPTER_DICT[args.mode].from_config(result_config)
 
     run_simple_fragile_weights(
         adapter,

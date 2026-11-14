@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Self, TypedDict, cast
 
 import torch
@@ -33,22 +32,11 @@ class StableDiffusionBatch(TypedDict):
 
 @dataclass(frozen=True)
 class StableDiffusionAdapterConfig:
-    dataset: str
-    dataset_name: str | None
-    dataset_split: str
-    image_column: str
-    caption_column: str
-    streaming: bool
-    streaming_cache_dir: Path
-    streaming_cache_rounding: int
+    calibration: TextToImageDataloaderParams
+    activations: TextToImageDataloaderParams | None
+    evaluation: TextToImageDataloaderParams | None
     height: int
     width: int
-    calib_samples: int
-    calib_bs: int
-    act_samples: int
-    act_bs: int
-    eval_samples: int
-    eval_bs: int
     act_topk_k: int | None
     all_grads_on_collection: bool
     seed: int
@@ -58,71 +46,43 @@ class StableDiffusionAdapterConfig:
         cls, config: Mapping[str, Any] | object
     ) -> StableDiffusionAdapterConfig:
         values = util.config_to_dict(config)
+        datasets = values["datasets"]
+        calibration = datasets["calibration"]
+        if calibration is None:
+            raise ValueError("calibration dataset cannot be disabled")
+        activations = datasets["activations"]
+        evaluation = datasets["evaluation"]
         result = cls(
-            dataset=str(values.get("dataset", "reach-vb/pokemon-blip-captions")),
-            dataset_name=values.get("dataset_name"),
-            dataset_split=str(values.get("dataset_split", "train")),
-            image_column=str(values.get("image_column", "image")),
-            caption_column=str(values.get("caption_column", "text")),
-            streaming=bool(values.get("streaming", False)),
-            streaming_cache_dir=Path(
-                values.get("streaming_cache_dir", ".dataset_cache")
+            calibration=TextToImageDataloaderParams.from_config(calibration),
+            activations=(
+                None
+                if activations is None
+                else TextToImageDataloaderParams.from_config(activations)
             ),
-            streaming_cache_rounding=int(values.get("streaming_cache_rounding", 1000)),
-            height=int(values.get("height", 512)),
-            width=int(values.get("width", 512)),
-            calib_samples=int(values["calib_samples"]),
-            calib_bs=int(values["calib_bs"]),
-            act_samples=int(values["act_samples"]),
-            act_bs=int(values["act_bs"]),
-            eval_samples=int(values["eval_samples"]),
-            eval_bs=int(values["eval_bs"]),
+            evaluation=(
+                None
+                if evaluation is None
+                else TextToImageDataloaderParams.from_config(evaluation)
+            ),
+            height=int(values["height"]),
+            width=int(values["width"]),
             act_topk_k=values["act_topk_k"],
-            all_grads_on_collection=bool(values.get("all_grads_on_collection", False)),
-            seed=int(values.get("seed", 0)),
+            all_grads_on_collection=bool(values["all_grads_on_collection"]),
+            seed=int(values["seed"]),
         )
         result.validate()
         log.info("StableDiffusionAdapterConfig: %s", result)
         return result
 
-    def dataloader_params(
-        self, *, offset: int, n_samples: int, batch_size: int
-    ) -> TextToImageDataloaderParams:
-        return TextToImageDataloaderParams(
-            path=self.dataset,
-            name=self.dataset_name,
-            split=self.dataset_split,
-            image_column=self.image_column,
-            caption_column=self.caption_column,
-            offset=offset,
-            n_samples=n_samples,
-            batch_size=batch_size,
-            seed=self.seed,
-            streaming=self.streaming,
-            streaming_cache_dir=self.streaming_cache_dir,
-            streaming_cache_rounding=self.streaming_cache_rounding,
-        )
-
     def validate(self) -> None:
-        if self.calib_samples < 1:
-            raise ValueError("calib_samples must be positive")
-        for name, value in (
-            ("calib_bs", self.calib_bs),
-            ("act_bs", self.act_bs),
-            ("eval_bs", self.eval_bs),
-        ):
-            if value < 1:
-                raise ValueError(f"{name} must be positive")
-        if self.act_samples < 0 or self.eval_samples < 0:
-            raise ValueError("act_samples and eval_samples cannot be negative")
+        if not self.calibration.n_samples:
+            raise ValueError("calibration dataset must contain samples")
         if self.height < 8 or self.width < 8:
             raise ValueError("height and width must be at least 8")
         if self.height % 8 or self.width % 8:
             raise ValueError("height and width must be divisible by 8")
-        if self.act_samples and self.act_topk_k is None:
+        if self.activations is not None and self.act_topk_k is None:
             raise ValueError("act_topk_k is required when act collection is enabled")
-        if self.streaming_cache_rounding < 1:
-            raise ValueError("streaming_cache_rounding must be positive")
 
 
 def stable_diffusion_dim_reduction(
@@ -242,32 +202,20 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
         act_dataloader = None
         self.eval_dataloader = None
         if load_dataset:
-            grad_samples = self._make_samples(
-                config.dataloader_params(
-                    offset=0,
-                    n_samples=config.calib_samples,
-                    batch_size=config.calib_bs,
-                )
+            grad_samples = self._make_samples(config.calibration)
+            grad_dataloader = _make_dataloader(
+                grad_samples, config.calibration.batch_size
             )
-            grad_dataloader = _make_dataloader(grad_samples, config.calib_bs)
-            if config.act_samples:
-                act_samples = self._make_samples(
-                    config.dataloader_params(
-                        offset=config.calib_samples,
-                        n_samples=config.act_samples,
-                        batch_size=config.act_bs,
-                    )
+            if config.activations is not None:
+                act_samples = self._make_samples(config.activations)
+                act_dataloader = _make_dataloader(
+                    act_samples, config.activations.batch_size
                 )
-                act_dataloader = _make_dataloader(act_samples, config.act_bs)
-            if config.eval_samples:
-                eval_samples = self._make_samples(
-                    config.dataloader_params(
-                        offset=config.calib_samples + config.act_samples,
-                        n_samples=config.eval_samples,
-                        batch_size=config.eval_bs,
-                    )
+            if config.evaluation is not None:
+                eval_samples = self._make_samples(config.evaluation)
+                self.eval_dataloader = _make_dataloader(
+                    eval_samples, config.evaluation.batch_size
                 )
-                self.eval_dataloader = _make_dataloader(eval_samples, config.eval_bs)
         super().__init__(
             full_model=self.pipeline,
             target_model=self.pipeline.unet,
@@ -290,14 +238,14 @@ class StableDiffusionModelAdapter(BaseModelAdapter):
     ) -> Self:
         values = util.config_to_dict(config)
         adapter_config = StableDiffusionAdapterConfig.from_config(values)
-        dtype = util.torch_dtype(values.get("dtype", "float32"))
+        dtype = util.torch_dtype(values["dtype"])
         pipeline: Any = StableDiffusionPipeline.from_pretrained(
-            str(values.get("model", "stable-diffusion-v1-5/stable-diffusion-v1-5")),
+            str(values["model"]),
             dtype=dtype,
             safety_checker=None,
             requires_safety_checker=False,
         )
-        requested_device = str(values.get("device_map", "auto"))
+        requested_device = str(values["device_map"])
         if requested_device == "auto":
             if torch.backends.mps.is_available():
                 requested_device = "mps"

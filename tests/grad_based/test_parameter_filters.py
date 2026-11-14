@@ -1,4 +1,5 @@
 import pytest
+import torch
 import torch.nn as nn
 from transformers import (
     AutoModelForCausalLM,
@@ -82,6 +83,35 @@ def test_all_norms_filter_selects_batch_norm_parameters():
     model = nn.Sequential(nn.Conv2d(3, 8, kernel_size=3), nn.BatchNorm2d(8))
 
     assert FILTERS["all_norms"].resolve(model) == ("1.weight", "1.bias")
+
+
+def test_all_no_norms_filter_excludes_batch_norm_parameters():
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, kernel_size=3),
+        nn.BatchNorm2d(8),
+        nn.Flatten(),
+        nn.Linear(8, 2),
+    )
+
+    selected = ParamFilter.from_config({"filter": "all_no_norms"}).resolve(model)
+
+    assert selected == ("0.weight", "0.bias", "3.weight", "3.bias")
+
+
+def test_all_no_norms_no_sinks_filter_excludes_both():
+    class ModelWithSinks(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+            self.norm = nn.LayerNorm(4)
+            self.sinks = nn.Parameter(torch.ones(2))
+
+    model = ModelWithSinks()
+    selected = ParamFilter.from_config({"filter": "all_no_norms_no_sinks"}).resolve(
+        model
+    )
+
+    assert selected == ("proj.weight", "proj.bias")
 
 
 def test_linear_conv_no_bias_excludes_norms_and_biases():

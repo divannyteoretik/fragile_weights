@@ -21,6 +21,7 @@ from fragile_weights.common import util
 from fragile_weights.common.util import log
 from fragile_weights.grad_based import EXPERIMENT_FAMILY
 from fragile_weights.grad_based.base.grad_helpers import MaskArtifact
+from fragile_weights.grad_based.dataset_config import materialize_dataset_config
 from fragile_weights.grad_based.experiments.experiments_common import (
     COMMON_ADAPTER_CONFIG,
     GRAD_SCORE_FNS,
@@ -56,10 +57,14 @@ LLM_MODELS = [
     #    "openai/gpt-oss-20b",
     #   "meta-models/Muse-Glimmer-30B",
 ]
+LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
 DENSE_FRACTIONS = [0.001, 0.01]
+DENSE_SCORE_FNS = [*GRAD_SCORE_FNS, "abs_w"]
+DENSE_FILTERS = ["all", "all_no_norms_no_sinks"]
+ABLATION_SCORE_FNS = {"abs_grad_x_w", "abs_w"}
 MNIST_DENSE_FRACTIONS = [*DENSE_FRACTIONS, 0.05]
 SCHEDULES = {"single": {"iterations": 1}}
 
@@ -74,6 +79,21 @@ MNIST_TRAIN_GRID = {
     "seed": list(range(5)),
 }
 MNIST_CHECKPOINT_ACCURACIES = (0.70, 0.80)
+
+
+def load_metrics_complete(
+    path: Path, iterations: int
+) -> FragileWeightsLaunchResult | None:
+    """Load a complete metrics result without requiring its mask artifacts."""
+    if not path.is_file():
+        return None
+    try:
+        result = FragileWeightsLaunchResult.load(path)
+    except (OSError, ValueError):
+        return None
+    if not result.history or result.history[-1].iteration != iterations:
+        return None
+    return result
 
 
 def get_mnist_configs() -> dict[str, dict[str, Any]]:
@@ -91,16 +111,22 @@ def get_mnist_configs() -> dict[str, dict[str, Any]]:
         accuracy = float(checkpoint_path.stem.removeprefix("accuracy_"))
         if accuracy not in MNIST_CHECKPOINT_ACCURACIES:
             continue
-        configs[f"mnist__{checkpoint_name}"] = {
-            **COMMON_ADAPTER_CONFIG,
-            "type": "mnistmlp",
-            "model": project_relative_path(checkpoint_path),
-            "dtype": "float32",
-            "dataset": "ylecun/mnist",
-            "hidden_size": 256,
-            "negative_slope": 0.0,
-            "seed": seed,
-        }
+        configs[f"mnist__{checkpoint_name}"] = materialize_dataset_config(
+            {
+                **COMMON_ADAPTER_CONFIG,
+                "type": "mnistmlp",
+                "model": project_relative_path(checkpoint_path),
+                "dtype": "float32",
+                "dataset": "ylecun/mnist",
+                "dataset_name": None,
+                "dataset_split": "train",
+                "image_column": "image",
+                "label_column": "label",
+                "hidden_size": 256,
+                "negative_slope": 0.0,
+                "seed": seed,
+            }
+        )
     return configs
 
 
@@ -113,7 +139,6 @@ def get_experiment_adapter_configs(
         vit_models=VIT_MODELS,
         resnet_models=RESNET_MODELS,
     )
-    configs = {}
     if args.add_mnist:
         configs.update(get_mnist_configs())
     if not configs:
@@ -126,7 +151,8 @@ def make_params_grid(
 ) -> dict[str, Any]:
     return {
         "adapter_config": dict(adapter_configs),
-        "grad_score_fn": GRAD_SCORE_FNS,
+        "grad_score_fn": DENSE_SCORE_FNS,
+        "filter": DENSE_FILTERS,
         "schedule": SCHEDULES,
         "dense_fraction_per_iter": MNIST_DENSE_FRACTIONS,
     }
@@ -138,6 +164,8 @@ def dense_experiment(
     grad_score_fn: str,
     dense_fraction_per_iter: float,
     iterations: int,
+    dense_relative_to_whole_model: bool = False,
+    filenames_only: bool = False,
 ) -> Path:
     """Run a dense removal and compare its mask with control masks."""
     seed = int(adapter_config.get("seed", 0))
@@ -146,6 +174,7 @@ def dense_experiment(
         iterations=iterations,
         sparse_k_per_iter=0,
         dense_fraction_per_iter=dense_fraction_per_iter,
+        dense_relative_to_whole_model=dense_relative_to_whole_model,
         score=grad_score_fn,
         seed=seed,
         save_mask_artifact=True,
@@ -158,6 +187,41 @@ def dense_experiment(
         out_dir /= "mnist"
     out_dir.mkdir(parents=True, exist_ok=True)
     result_path = out_dir / f"{make_default_res_fname(launch_config)}.zst"
+    controls = [("inverse", True, None)] + [
+        (variant, inverse, random_seed)
+        for variant, inverse in (("random", False), ("random_inverse", True))
+        for random_seed in range(N_RANDOM_LAUNCHES)
+    ]
+    result_basename = result_path.name.removesuffix(".json.zst")
+    control_paths = []
+    for variant, inverse, random_seed in controls:
+        suffix = variant if random_seed is None else f"{variant}_{random_seed}"
+        control_paths.append(
+            (
+                variant,
+                inverse,
+                random_seed,
+                result_path.with_name(f"{result_basename}__{suffix}.json.zst"),
+            )
+        )
+
+    if filenames_only:
+        print(result_path)
+        for _, _, _, path in control_paths:
+            print(path)
+        return result_path
+
+    metrics_result = load_metrics_complete(result_path, iterations)
+    if metrics_result is not None and all(
+        load_metrics_complete(path, iterations) is not None
+        for _, _, _, path in control_paths
+    ):
+        log.info(
+            "reusing completed dense-mask experiment and controls: %s",
+            result_path,
+        )
+        return result_path
+
     result = FragileWeightsLaunchResult.load_completed(result_path, iterations)
     if result is not None:
         log.info("reusing completed dense-mask experiment: %s", result_path)
@@ -183,16 +247,9 @@ def dense_experiment(
         raise ValueError("mask artifact has no directory; cannot reload masks")
     mask_artifact = MaskArtifact.load(mask_artifact_ref.directory)
 
-    controls = [("inverse", True, None)] + [
-        (variant, inverse, random_seed)
-        for variant, inverse in (("random", False), ("random_inverse", True))
-        for random_seed in range(N_RANDOM_LAUNCHES)
-    ]
-    result_basename = result_path.name.removesuffix(".json.zst")
-    for variant, inverse, random_seed in controls:
+    for variant, inverse, random_seed, path in control_paths:
         suffix = variant if random_seed is None else f"{variant}_{random_seed}"
-        path = result_path.with_name(f"{result_basename}__{suffix}.json.zst")
-        completed_control = FragileWeightsLaunchResult.load_completed(path, iterations)
+        completed_control = load_metrics_complete(path, iterations)
         if completed_control is not None:
             log.info("skipping completed mask control: %s", path)
             continue
@@ -250,9 +307,26 @@ def dense_experiment(
     return result_path
 
 
-def dense_experiment_from_grid(experiment_info: dict[str, Any]) -> None:
+def dense_experiment_from_grid(
+    experiment_info: dict[str, Any], *, filenames_only: bool = False
+) -> None:
     params = experiment_info["experiment_params"]
-    adapter_config = params["adapter_config"]
+    adapter_config = {
+        **params["adapter_config"],
+        "filter": str(params["filter"]),
+    }
+    grad_score_fn = str(params["grad_score_fn"])
+    if adapter_config["filter"] == "all_no_norms_no_sinks":
+        if adapter_config["type"] == "mnistmlp":
+            log.info("skipping no-norm ablation for MNIST MLP")
+            return
+        if grad_score_fn not in ABLATION_SCORE_FNS:
+            log.info(
+                "skipping score=%s for filter=all_no_norms_no_sinks",
+                grad_score_fn,
+            )
+            return
+
     dense_fraction = float(params["dense_fraction_per_iter"])
     allowed_fractions = (
         MNIST_DENSE_FRACTIONS
@@ -270,9 +344,11 @@ def dense_experiment_from_grid(experiment_info: dict[str, Any]) -> None:
     schedule = params["schedule"]
     dense_experiment(
         adapter_config,
-        grad_score_fn=str(params["grad_score_fn"]),
+        grad_score_fn=grad_score_fn,
         dense_fraction_per_iter=dense_fraction,
         iterations=int(schedule["iterations"]),
+        dense_relative_to_whole_model=True,
+        filenames_only=filenames_only,
     )
 
 
@@ -280,20 +356,44 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--add-mnist", action="store_true")
     parser.add_argument(
+        "--filenames-only",
+        action="store_true",
+        help="print expected result filenames without running experiments",
+    )
+    parser.add_argument(
         "--device-map", choices=["cuda", "auto", "cpu", "mps"], default="auto"
     )
     parser.add_argument(
-        "--dtype", choices=["float32", "float16", "bfloat16"], default="bfloat16"
+        "--dtype",
+        choices=["float32", "float16", "bfloat16"],
+        help="override the adapter default dtype",
     )
-    parser.add_argument("--streaming-cache-rounding", type=int, default=1000)
+    parser.add_argument("--streaming", action="store_true")
+    parser.add_argument(
+        "--streaming-cache-rounding",
+        type=int,
+        help="override the adapter default streaming-cache rounding",
+    )
     args = parser.parse_args()
 
     COMMON_ADAPTER_CONFIG["device_map"] = args.device_map
-    COMMON_ADAPTER_CONFIG["dtype"] = args.dtype
-    COMMON_ADAPTER_CONFIG["streaming_cache_rounding"] = args.streaming_cache_rounding
+    COMMON_ADAPTER_CONFIG["streaming"] = args.streaming
+    if args.dtype is not None:
+        COMMON_ADAPTER_CONFIG["dtype"] = args.dtype
+    if args.streaming_cache_rounding is not None:
+        COMMON_ADAPTER_CONFIG["streaming_cache_rounding"] = (
+            args.streaming_cache_rounding
+        )
 
     params_grid = make_params_grid(get_experiment_adapter_configs(args))
-    util.grid_search_named(params_grid, dense_experiment_from_grid)
+
+    def run_grid_point(experiment_info: dict[str, Any]) -> None:
+        dense_experiment_from_grid(
+            experiment_info,
+            filenames_only=args.filenames_only,
+        )
+
+    util.grid_search_named(params_grid, run_grid_point)
 
 
 if __name__ == "__main__":

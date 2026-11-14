@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch.nn as nn
@@ -24,12 +24,6 @@ from fragile_weights.common.llm_util import (
     transformer_dim_reduction,
 )
 from fragile_weights.common.util import log
-from fragile_weights.config.dataset_configs import (
-    ACT_CODEPARROT_PARAMS,
-    CALIB_CODEPARROT_PARAMS,
-    LLM_EVAL_ACC_TASKS,
-    LLM_EVAL_PPL_TASKS,
-)
 from fragile_weights.grad_based.base.model_adapter import BaseModelAdapter
 from fragile_weights.grad_based.base.parameter_filters import ParamFilter
 
@@ -42,13 +36,10 @@ class LLMModelAdapterConfig:
     calib_dataloader_params: LLMDataloaderParams
 
     act_topk_k: int | None
-    act_dataloader_params: LLMDataloaderParams | None = ACT_CODEPARROT_PARAMS
-
-    eval_ppl_dataloader_params: tuple[LLMDataloaderParams, ...] = tuple(
-        LLM_EVAL_PPL_TASKS
-    )
-    accuracy_tasks: tuple[str, ...] = tuple(LLM_EVAL_ACC_TASKS)
-    accuracy_samples: int | None = None
+    act_dataloader_params: LLMDataloaderParams | None
+    eval_ppl_dataloader_params: tuple[LLMDataloaderParams, ...]
+    accuracy_tasks: tuple[str, ...]
+    accuracy_samples: int | None
 
     def __post_init__(self) -> None:
         if self.act_topk_k is None and self.act_dataloader_params is not None:
@@ -60,48 +51,25 @@ class LLMModelAdapterConfig:
         """Create a config from a mapping, Namespace, or SimpleNamespace."""
 
         values = util.config_to_dict(config)
+        datasets = values["datasets"]
+        calibration = datasets["calibration"]
+        if calibration is None:
+            raise ValueError("calibration dataset cannot be disabled")
+        activation = datasets["activations"]
+        evaluation = datasets["evaluation"]
+        if not isinstance(evaluation, list):
+            raise TypeError("LLM evaluation datasets must be a list")
 
-        act_params = ACT_CODEPARROT_PARAMS
-        new_max_length = int(values["act_max_length"])
-        new_n_samples = int(values["act_samples"])
-        if new_n_samples > 0:
-            act_params = replace(
-                ACT_CODEPARROT_PARAMS,
-                n_samples=new_n_samples,
-                max_length=new_max_length,
-            )
-        else:
-            act_params = None
-
-        calib_params = CALIB_CODEPARROT_PARAMS
-        new_max_length = int(values["calib_max_length"])
-        new_n_samples = int(values["calib_samples"])
-        if new_n_samples > 0:
-            calib_params = replace(
-                CALIB_CODEPARROT_PARAMS,
-                n_samples=new_n_samples,
-                max_length=new_max_length,
-            )
-        else:
-            raise ValueError("calib_samples must be positive")
-
-        eval_params = tuple(LLM_EVAL_PPL_TASKS)
-        new_max_length = int(values["eval_max_length"])
-        new_n_samples = int(values["eval_samples"])
+        calib_params = LLMDataloaderParams.from_config(calibration)
+        act_params = (
+            None if activation is None else LLMDataloaderParams.from_config(activation)
+        )
+        eval_params = tuple(
+            LLMDataloaderParams.from_config(item) for item in evaluation
+        )
         accuracy_tasks = tuple(values["accuracy_tasks"])
-        accuracy_samples = None
-        if new_n_samples > 0:
-            eval_params = tuple(
-                replace(
-                    task,
-                    n_samples=new_n_samples,
-                    max_length=new_max_length,
-                )
-                for task in LLM_EVAL_PPL_TASKS
-            )
-            accuracy_samples = new_n_samples
-        else:
-            eval_params = ()
+        accuracy_samples = eval_params[0].n_samples if eval_params else None
+        if not eval_params:
             accuracy_tasks = ()
 
         res = cls(
