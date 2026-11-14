@@ -54,20 +54,21 @@ VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 
 FILTERS = ["all"]
+SPARSE_SCORE_FNS = [*GRAD_SCORE_FNS, "abs_w"]
 ADDITIONAL_LAUNCH_GRIDS = [
     (
         {"llm", "vit"},
-        GRAD_SCORE_FNS,
+        SPARSE_SCORE_FNS,
         ["transformer_block"],
     ),
     (
         {"llm", "vit"},
-        GRAD_SCORE_FNS,
+        SPARSE_SCORE_FNS,
         ["mlp_down", "transformer_block_linear_no_bias"],
     ),
     (
         {"resnet"},
-        GRAD_SCORE_FNS,
+        SPARSE_SCORE_FNS,
         ["resnet_block_conv_no_bias", "linear_conv_no_bias"],
     ),
 ]
@@ -76,12 +77,13 @@ N_RANDOM_LAUNCHES = 3
 IMAGE_EVAL_SAMPLES = 2000
 RANDOMIZE_X_FACTORS = [1, 2]
 RANDOMIZED_FILTERS = {"all"}
+RANDOMIZED_SCORES = set(GRAD_SCORE_FNS)
 
 
 def make_params_grid(
     adapter_configs: Mapping[str, dict[str, Any]],
     *,
-    scores: Sequence[str] = GRAD_SCORE_FNS,
+    scores: Sequence[str] = SPARSE_SCORE_FNS,
     filters: Sequence[str] = FILTERS,
 ) -> dict[str, Any]:
     """Build the named parameter grid consumed by ``grid_search_named``."""
@@ -133,8 +135,10 @@ def sparse_experiment(experiment_info: dict[str, Any]) -> None:
         )
         del adapter
 
-    if param_filter not in RANDOMIZED_FILTERS:
-        util.log.info("skipping random controls for filter=%s", param_filter)
+    if score not in RANDOMIZED_SCORES or param_filter not in RANDOMIZED_FILTERS:
+        util.log.info(
+            "skipping random controls for score=%s filter=%s", score, param_filter
+        )
         return
 
     random_dir = res_dir / "random"

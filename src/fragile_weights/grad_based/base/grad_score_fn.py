@@ -24,3 +24,8 @@ GRAD_SCORE_FN: dict[str, Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] =
     # mirror diagnostic.
     "pos_grad": lambda g, w: g,
 }
+
+# Score functions require collected gradients unless explicitly marked otherwise.
+# Keep this separate from GRAD_SCORE_FN so existing callable lookups stay unchanged.
+GRAD_SCORE_REQUIRES_GRAD = {name: True for name in GRAD_SCORE_FN}
+GRAD_SCORE_REQUIRES_GRAD["abs_w"] = False

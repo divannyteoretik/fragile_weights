@@ -32,7 +32,10 @@ from fragile_weights.grad_based.base.grad_helpers import (
     make_dense_global_topk_mask_generator,
     select_sparse_global_topk,
 )
-from fragile_weights.grad_based.base.grad_score_fn import GRAD_SCORE_FN
+from fragile_weights.grad_based.base.grad_score_fn import (
+    GRAD_SCORE_FN,
+    GRAD_SCORE_REQUIRES_GRAD,
+)
 from fragile_weights.grad_based.base.model_adapter import ModelAdapter
 from fragile_weights.grad_based.base.parameter_filters import get_parameter_infos
 from fragile_weights.grad_based.dataset_config import materialize_dataset_config
@@ -207,7 +210,9 @@ def new_fragile_weights_iteration(
     sparse_removed_params = None
     dense_removed_params = None
 
-    adapter.collect_grads()
+    gradient_required = GRAD_SCORE_REQUIRES_GRAD[experiment_config.score]
+    if gradient_required:
+        adapter.collect_grads()
 
     target_model = adapter.target_model
 
@@ -226,6 +231,7 @@ def new_fragile_weights_iteration(
             k=k_dense,
             select="remove",
             chunk_size=experiment_config.score_chunk_size,
+            gradient_required=gradient_required,
         )
 
         save_dir = None
@@ -259,6 +265,7 @@ def new_fragile_weights_iteration(
             GRAD_SCORE_FN[experiment_config.score],
             k=experiment_config.sparse_k_per_iter,
             chunk_size=experiment_config.score_chunk_size,
+            gradient_required=gradient_required,
         )
         apply_sparse_removals(target_model, sparse_removed_params)
         rm_param_stats = get_sparse_param_removal_info(sparse_removed_params)

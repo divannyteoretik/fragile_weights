@@ -109,13 +109,18 @@ def select_sparse_global_topk(
     *,
     k: int,
     chunk_size: int = 4_000_000,
+    gradient_required: bool = True,
 ) -> list[WeightInfo]:
     """Chunked exact global top-k with O(k * number-of-chunks) candidates."""
     parameters = dict(model.named_parameters())
     parameter_infos = get_parameter_infos(model)
     candidates: list[tuple[torch.Tensor, torch.Tensor, str]] = []
     for name, chunk_start, chunk_end, scores, eligible in _iter_eligible_scores(
-        model, parameter_names, score_fn, chunk_size
+        model,
+        parameter_names,
+        score_fn,
+        chunk_size,
+        gradient_required=gradient_required,
     ):
         eligible_count = int(eligible.sum())
         if eligible_count == 0:
@@ -158,7 +163,8 @@ def select_sparse_global_topk(
                 flat_index = int(candidate_indices[local])
                 parameter = parameters[name]
                 gradient = parameter.grad
-                assert gradient is not None, "grad disappeared"
+                if gradient_required and gradient is None:
+                    raise RuntimeError("grad disappeared")
                 selected.append(
                     WeightInfo(
                         parameter_info=parameter_infos[name],
@@ -166,7 +172,11 @@ def select_sparse_global_topk(
                             map(int, np.unravel_index(flat_index, parameter.shape))
                         ),
                         score=float(score),
-                        gradient=float(gradient.reshape(-1)[flat_index]),
+                        gradient=(
+                            float(gradient.reshape(-1)[flat_index])
+                            if gradient is not None
+                            else None
+                        ),
                         weight_before=float(parameter.detach().reshape(-1)[flat_index]),
                     )
                 )
@@ -680,6 +690,8 @@ def _iter_eligible_scores(
     parameter_names: tuple[str, ...],
     score_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     chunk_size: int,
+    *,
+    gradient_required: bool = True,
 ):
     """Yield `(name, start, end, scores, eligible)` per chunk.
 
@@ -691,10 +703,16 @@ def _iter_eligible_scores(
     parameters = dict(model.named_parameters())
     for name in parameter_names:
         parameter = parameters[name]
-        if parameter.grad is None:
+        if gradient_required and parameter.grad is None:
             continue
         weight = parameter.detach().reshape(-1)
-        grad = parameter.grad.detach().reshape(-1)
+        # Gradient-free score functions ignore their first argument. Reusing the
+        # weight view avoids allocating a model-sized dummy gradient.
+        grad = (
+            parameter.grad.detach().reshape(-1)
+            if parameter.grad is not None
+            else weight
+        )
         numel = parameter.numel()
         for start in range(0, numel, chunk_size):
             end = min(start + chunk_size, numel)
@@ -734,6 +752,7 @@ def get_global_topk_threshold(
     chunk_size: int = 4_000_000,
     n_bins: int = 1 << 16,
     max_rounds: int = 64,
+    gradient_required: bool = True,
 ) -> float:
     """Exact k-th largest score via bounded-memory histogram refinement.
 
@@ -749,7 +768,13 @@ def get_global_topk_threshold(
     """
 
     def scan():
-        return _iter_eligible_scores(model, parameter_names, score_fn, chunk_size)
+        return _iter_eligible_scores(
+            model,
+            parameter_names,
+            score_fn,
+            chunk_size,
+            gradient_required=gradient_required,
+        )
 
     n_finite = 0
     lo = math.inf
@@ -838,6 +863,7 @@ def make_dense_global_topk_mask_generator(
     k: int,
     select: str = "keep",
     chunk_size: int = 4_000_000,
+    gradient_required: bool = True,
     # dir_suffix: str = "",
 ) -> Generator[MaskTensorRecord, None, None]:
     """
@@ -855,11 +881,16 @@ def make_dense_global_topk_mask_generator(
         score_fn=score_fn,
         k=k,
         chunk_size=chunk_size,
+        gradient_required=gradient_required,
     )
 
     greater = 0
     for _, _, _, scores, valid in _iter_eligible_scores(
-        model, parameter_names, score_fn, chunk_size
+        model,
+        parameter_names,
+        score_fn,
+        chunk_size,
+        gradient_required=gradient_required,
     ):
         s = scores[valid]
         if s.numel():
@@ -880,9 +911,13 @@ def make_dense_global_topk_mask_generator(
         # WARNING: we emit a record even when this calibration pass produced
         # no gradient to get true inverse over the selected parameter scope.
         selected = np.zeros(numel, dtype=bool)
-        if parameter.grad is not None:
+        if parameter.grad is not None or not gradient_required:
             weight = parameter.detach().reshape(-1)
-            grad = parameter.grad.detach().reshape(-1)
+            grad = (
+                parameter.grad.detach().reshape(-1)
+                if parameter.grad is not None
+                else weight
+            )
             ties: torch.Tensor | None = None
             for start in range(0, numel, chunk_size):
                 end = min(start + chunk_size, numel)
