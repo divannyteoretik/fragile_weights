@@ -68,7 +68,14 @@ class LLMModelAdapterConfig:
             LLMDataloaderParams.from_config(item) for item in evaluation
         )
         accuracy_tasks = tuple(values["accuracy_tasks"])
-        accuracy_samples = eval_params[0].n_samples if eval_params else None
+        configured_accuracy_samples = values.get("accuracy_samples")
+        accuracy_samples = (
+            int(configured_accuracy_samples)
+            if configured_accuracy_samples is not None
+            else (eval_params[0].n_samples if eval_params else None)
+        )
+        if accuracy_samples is not None and accuracy_samples < 1:
+            raise ValueError("accuracy_samples must be positive")
         if not eval_params:
             accuracy_tasks = ()
 
