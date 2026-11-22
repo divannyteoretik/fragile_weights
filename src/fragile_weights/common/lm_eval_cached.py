@@ -486,6 +486,42 @@ def almost_simple_evaluate(
         return None
 
 
+def _make_hflm(
+    model: nn.Module,
+    tokenizer: PreTrainedTokenizer | PreTrainedTokenizerFast | None = None,
+):
+    """Wrap an already-loaded model without re-parsing custom quantization.
+
+    lm-eval converts dictionary-valued ``config.quantization_config`` through
+    Transformers' AutoQuantizationConfig even when it was given an existing
+    model. ModelOpt checkpoints use their own loader and are not registered in
+    that auto-config mapping, so the unnecessary conversion fails.
+
+    The problem was discovered on thinkingmachines/Inkling-2-Mini
+    """
+    config = getattr(model, "config", None)
+    quantization_config = getattr(config, "quantization_config", None)
+    is_modelopt = (
+        isinstance(quantization_config, dict)
+        and quantization_config.get("quant_method") == "modelopt"
+    )
+    if not is_modelopt:
+        return lm_eval.models.huggingface.HFLM(
+            pretrained=model,
+            tokenizer=tokenizer,
+        )
+
+    assert config is not None
+    config.quantization_config = None
+    try:
+        return lm_eval.models.huggingface.HFLM(
+            pretrained=model,
+            tokenizer=tokenizer,
+        )
+    finally:
+        config.quantization_config = quantization_config
+
+
 # WARNING: this function assumes that we run the same tasks over and over again
 # (with the same seed)
 # Global cache variables
@@ -508,10 +544,7 @@ def eval_tasks_cached(
         tasks = list(tasks)
 
     # passing tokenizer eliminates a few http requests to HF
-    model_eval_wrapped = lm_eval.models.huggingface.HFLM(
-        pretrained=model,
-        tokenizer=tokenizer,
-    )
+    model_eval_wrapped = _make_hflm(model, tokenizer)
 
     if TASK_MGR_CACHE is None:
         start = time.time()
@@ -550,7 +583,7 @@ def eval_tasks_cached(
 # It doesn't seem a lot until we repeat evaluation hundreds of times.
 # Thus, we use `eval_tasks_cached` instead.
 def eval_tasks(model, tasks, limit=None):
-    model_eval_wrapped = lm_eval.models.huggingface.HFLM(pretrained=model)
+    model_eval_wrapped = _make_hflm(model)
     results = simple_evaluate(
         model=model_eval_wrapped,
         tasks=tasks,
