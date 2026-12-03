@@ -16,8 +16,18 @@ Here, we denote by 'weight' any trainable parameter scalar, including scalars in
 
 We iteratively remove (zero out) weights with the largest first-order Taylor loss impact `abs(grad * weight)`, focusing in particular on the loss-increasing direction identified by `-grad * weight`. Often, a few iterations are enough to "break" a model.
 
-Example of weight removal with the `-grad * weight` selection criterion: the amount of removed parameters vs average accuracy of five LLM benchmarks
+Example of weight removal with the `-grad * weight` selection criterion: the number of removed parameters vs average accuracy of five LLM benchmarks.
+
 ![Accuracy during fragile-weight removal](assets/plot_grad_removed_weights_vs_eval_all_neg.png)
+
+<details>
+<summary>Disclaimer</summary>
+
+We select weights from all trainable parameters, including norm layers.
+The repository supports a wide range of parameter filters. Check `uv run -m scripts.experiment_plots` for more plots, including MLP_DOWN-only results.
+
+</details>
+
 
 Weights with high `abs(grad * weight)` scores are connected to outliers: removing even the top 0.1% of such weights usually decreases global maxabs activation more than the corresponding random removals, while retaining only those top weights usually produces higher maximum activations than the corresponding random retention.
 
@@ -27,10 +37,21 @@ The Super Weight paper breaks several transformer models with a few weight remov
 
 We propose a simple fragile weights search algorithm for any differentiable function for which we can compute loss, and show its effectiveness on networks of different sizes and types. For example, reaching approximately random accuracy takes
 
-- ~50 weight removals on gpt-oss-20b (~2.5e-9 of all parameters)
+- ~500 weight removals on meta-models/Muse-Glimmer-30B (~1.5e-8 of all parameters)
+  - Result: `results/grad_based/Muse-Glimmer-30B__sparse_0010__filter_all__n_iters_0050__seed_0__b57d4732d4ec3463.json.zst` (10 removals per iteration; accuracy evaluated on 25 examples per task).
 - ~15 weight removals on facebook/deit-small-patch16-224 (~7e-7 of all parameters)
+  - Result: `results/grad_based/sparse_experiments/deit-small-patch16-224__sparse_0001__filter_all__n_iters_0050__seed_0__e46eb7048c34dd30.json.zst` (see iteration 15).
 - ~50 weight removals on microsoft/resnet-34 (~2e-6 of all parameters)
+  - Result: `results/grad_based/sparse_experiments/resnet-34__sparse_0001__filter_all__n_iters_0050__seed_0__d8cb5c078a00c2dc.json.zst` (see iteration 50).
 - several percent of weights on MNIST MLP (~1e-2 of all parameters)
+
+The three linked sparse runs use `neg_grad_x_w` with all parameters eligible. You can download the result files from the [Hugging Face dataset](https://huggingface.co/datasets/divannyteoretik/fragile_weights/tree/main/results), and inspect them without loading a model:
+
+```shell
+uv run -m scripts.print_grad_based_results <result-file.json.zst>  # --aggregate-removals # might be useful on Muse-Glimmer-30B to skip full idxs and scores
+
+uv run -m scripts.summarize_launch_result <result-file.json.zst>
+```
 
 
 Our method was inspired by basic adversarial attacks from "Intriguing properties..." (see figure 5 in that paper). The difference is that we modify weights of the model instead of the input, and we make targeted modifications (remove several weights) instead of adding imperceptible noise to all parameters.
@@ -43,7 +64,7 @@ The default score function is `-(grad * weight)`, or `neg_grad_x_w` in code. As 
 
 If we choose `abs(grad * weight)`, the approach can be interpreted as "inverse pruning". The most straightforward way to prune a network is to compute "importance" of weights, e.g., via `abs(grad * weight)`, and then remove everything except a small subset of weights with the highest importance. Here, we do the opposite: take a few weights with highest importance and remove them.
 
-The repo is focused on weight removals and we only set weights to zero, so the  `-(grad * weight)` selection is more efficient. If arbitrary weight-scaled modifications are allowed, selecting by `abs(grad * weight)` and perturbing each selected weight in the gradient-ascent direction might be more destructive than zeroing it.
+The repo is focused on weight removals and we only set weights to zero, so the  `-(grad * weight)` selection is often more efficient. If arbitrary weight-scaled modifications are allowed, selecting by `abs(grad * weight)` and perturbing each selected weight in the gradient-ascent direction might be more destructive than zeroing it.
 
 ## Relation to outliers
 
@@ -59,7 +80,7 @@ The results are:
 
 The table below shows maximum activations for the `abs(grad * weight)` selection with a 0.1% top-score mask.
 
-Random controls are matched per parameter tensor; for each seed, "Random retained" is the complement of "Random removed". Exceptions are highlighted in bold. Specifically, bold marks a target removal that is not below the random median or a target retention that is not above the random median. Random results are reported as "median [minimum--maximum]"
+There are 5 random control launches. Random controls are matched per parameter tensor (we remove the same number of scalars in the same tensors). For each seed, "Random retained" is the complement of "Random removed". Bold marks a target removal that is not below the random median or a target retention that is not above the random median. Random results are reported as "median [minimum--maximum]"
 
 | Model                    | Baseline | Top removed |        Random removed | Top retained |      Random retained |
 | :----------------------- | -------: | ----------: | --------------------: | -----------: | -------------------: |
@@ -91,6 +112,8 @@ Install uv first
 pip3 install uv
 ```
 
+Clone the repo and change to its directory.
+
 ### Getting pre-computed results
 
 We uploaded the results to a Hugging Face dataset so you can verify or replay them. This is especially useful for the gradient-based methods because computing gradients for large models is expensive.
@@ -98,7 +121,7 @@ We uploaded the results to a Hugging Face dataset so you can verify or replay th
 A replay loads the original model, applies the recorded removals iteratively, and evaluates each resulting model state. Depending on the adapter, evaluation may include perplexity, benchmarks, or generated images.
 
 You can download precomputed results from Hugging Face and then:
-- replay an experiment exactly: `uv run -m fragile_weights.grad_based.replay_fragile_weights --launch-result-file some_result_file.json.zst`
+- replay an experiment with the same config: `uv run -m fragile_weights.grad_based.replay_fragile_weights --launch-result-file some_result_file.json.zst`
 - run other lm-eval benchmarks: `uv run -m fragile_weights.grad_based.llm.replay_llm_benchmarks --launch-result-file some_result_file.json.zst --accuracy-tasks arc_easy boolq hellaswag`
 - chat with an LLM across recorded removal iterations: `uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file some_result_file.json.zst`
 
@@ -110,12 +133,12 @@ uv tool install huggingface-hub
 # we have to get the necessary results
 # the sparse experiments reported in the paper are in `results/grad_based/sparse_experiments/`
 # the results that are not reported in the paper, including gpt-oss-120b, are in `results/grad_based/`
-# let ownload files from `results/grad_based/sparse_experiments`
+# let's download files from `results/grad_based/sparse_experiments`
 hf download divannyteoretik/fragile_weights --repo-type dataset --include 'results/grad_based/sparse_experiments/*.json.zst' --local-dir .
 
 # now we can replay results or chat with a model across removal iterations
 uv run -m fragile_weights.grad_based.llm.llm_chat \
-  --launch-result-file results/grad_based/sparse_experiments/gpt-oss-20b__sparse_0001__filter_all__n_iters_0050__seed_0__5f5bcc9508ca6988.json.zst
+  --launch-result-file results/grad_based/sparse_experiments/gpt-oss-20b__sparse_0001__filter_all__n_iters_0050__seed_0__d1ed402480d7ff4b.json.zst
 ```
 
 ### Grad-based
@@ -148,7 +171,7 @@ Type any text, `rm`, or `rm <N>`, where `<N>` is the number of iterations you wa
    <summary>Chat example</summary>
 
 ```text
-uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file results/grad_based/gemma-3-1b-it__sparse_0001__filter_all__n_iters_0005__seed_0__7f818ad6b9e66dd0.json
+uv run -m fragile_weights.grad_based.llm.llm_chat --launch-result-file results/grad_based/gemma-3-1b-it__sparse_0001__filter_all__n_iters_0005__seed_0__e5cefab531c2ade8.json.zst
 
 ...
 
