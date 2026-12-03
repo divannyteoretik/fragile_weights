@@ -95,7 +95,26 @@ def max_global_activation(collector: Any) -> float | None:
     return max(finite_values, default=None)
 
 
-def compact_result(result: Mapping[str, Any], path: Path) -> dict[str, Any]:
+def aggregate_sparse_removals(removals: Any) -> dict[str, int]:
+    """Count sparse removals by parameter name."""
+    aggregated: dict[str, int] = {}
+    if not isinstance(removals, list):
+        return aggregated
+    for removal in removals:
+        if not isinstance(removal, Mapping):
+            continue
+        parameter_info = removal.get("parameter_info")
+        if not isinstance(parameter_info, Mapping):
+            continue
+        layer_name = parameter_info.get("parameter_name")
+        if isinstance(layer_name, str):
+            aggregated[layer_name] = aggregated.get(layer_name, 0) + 1
+    return aggregated
+
+
+def compact_result(
+    result: Mapping[str, Any], path: Path, *, aggregate_removals: bool = False
+) -> dict[str, Any]:
     """Build a result view without large collector/removal-stat objects."""
     config = result.get("config")
     config_mapping = config if isinstance(config, Mapping) else {}
@@ -125,6 +144,10 @@ def compact_result(result: Mapping[str, Any], path: Path) -> dict[str, Any]:
                     "eval_result",
                 }
             }
+            if aggregate_removals:
+                compact_step["sparse_removed_params"] = aggregate_sparse_removals(
+                    step.get("sparse_removed_params")
+                )
             compact_step["evaluation"] = evaluation_summary(
                 step.get("eval_result"), model_type=model_type
             )
@@ -160,9 +183,9 @@ def parse_args() -> argparse.Namespace:
         help="result JSON files or directories",
     )
     parser.add_argument(
-        "--compact",
+        "--aggregate-removals",
         action="store_true",
-        help="emit one compact JSON object per line instead of an indented array",
+        help="replace sparse_removed_params with removal counts by layer",
     )
     return parser.parse_args()
 
@@ -180,20 +203,16 @@ def main() -> None:
     if not paths:
         raise ValueError("no JSON result files found")
 
-    if args.compact:
-        for path in paths:
-            print(
-                json.dumps(
-                    compact_result(load_result(path), path), separators=(",", ":")
-                )
-            )
-        return
-
     print("[")
     for index, path in enumerate(paths):
         if index:
             print(",")
-        rendered = json.dumps(compact_result(load_result(path), path), indent=2)
+        rendered = json.dumps(
+            compact_result(
+                load_result(path), path, aggregate_removals=args.aggregate_removals
+            ),
+            indent=2,
+        )
         # Indent each object so the streamed output is also one valid JSON array.
         print("\n".join(f"  {line}" for line in rendered.splitlines()), end="")
     print("\n]")

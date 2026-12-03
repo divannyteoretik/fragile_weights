@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print per-parameter weight-removal statistics for a launch result."""
+"""Print removal statistics and per-iteration evaluation for a launch result."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from scripts.print_grad_based_results import evaluation_summary
 from scripts.result_frames import ResultFrames, load_result_frames
 
 
@@ -109,6 +110,18 @@ def print_stats(
     )
 
 
+def evaluation_for_display(
+    eval_result: object,
+    *,
+    model_type: str,
+    aggregate: bool = True,
+) -> object:
+    """Aggregate LLM task accuracy and perplexity unless explicitly disabled."""
+    if aggregate and model_type.lower() == "llm":
+        return evaluation_summary(eval_result, model_type=model_type)
+    return eval_result
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("launch_file", type=Path, help="launch-result JSON file")
@@ -122,6 +135,16 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="include removals through this iteration (inclusive)",
     )
+    parser.add_argument(
+        "--no-eval-aggregation",
+        action="store_false",
+        dest="eval_aggregation",
+        help=(
+            "print raw per-task LLM accuracy and per-dataset perplexity instead "
+            "of their averages"
+        ),
+    )
+    parser.set_defaults(eval_aggregation=True)
     return parser.parse_args()
 
 
@@ -164,12 +187,19 @@ def main() -> None:
 
     print("\nEvaluation by iteration")
     for row in iterations.itertuples(index=False):
-        if row.eval_result is None:
+        evaluation = evaluation_for_display(
+            row.eval_result,
+            model_type=str(row.model_type),
+            aggregate=args.eval_aggregation,
+        )
+        if evaluation is None:
             values = "unavailable"
-        else:
+        elif isinstance(evaluation, dict):
             values = ", ".join(
-                f"{key}={value}" for key, value in row.eval_result.items()
+                f"{key}={value}" for key, value in evaluation.items()
             )
+        else:
+            values = str(evaluation)
         print(f"  Iteration {row.iteration}: {values}")
 
     if args.per_iteration:
