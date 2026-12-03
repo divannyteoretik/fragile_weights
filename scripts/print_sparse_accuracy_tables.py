@@ -2,15 +2,19 @@
 """Print tables summarizing sparse-intervention accuracy and perplexity.
 
 The tables compare activation- and gradient-based MLP-DOWN methods and
-parameter scopes. Intervention cells contain the most damaging observed value
-(minimum accuracy or maximum perplexity) and its first iteration. By default,
-the tables are aggregated from the iteration-level CSV files in assets/derived.
+parameter scopes. Checkpoints can be selected by minimum accuracy, maximum
+held-out mean log-perplexity, or final iteration; accuracy and perplexity
+tables report metrics at the same selected checkpoints. For tied minimum
+accuracies, the
+tables preserve both the earliest iteration and the iteration selected by
+highest mean log-perplexity. By default, the tables are aggregated from the
+iteration-level CSV files in assets/derived.
 """
 
 from __future__ import annotations
 
 import argparse
-import re
+import math
 import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -28,7 +32,7 @@ from scripts.result_tables import (
 )
 from scripts.table_output import render_markdown_table
 
-GRAD_SCORES = ("abs_grad_x_w", "neg_grad_x_w")
+GRAD_SCORES = ("abs_w", "abs_grad_x_w", "neg_grad_x_w")
 SCOPES = (
     "mlp_down",
     "transformer_block_linear_no_bias",
@@ -48,7 +52,6 @@ SCOPE_HEADERS = {
     "linear_conv_no_bias": "Linear/convolution",
     "all": "All parameters",
 }
-RANDOM_CHOICE_BASELINE = 0.4
 BASELINE_KEY = ("baseline", "baseline")
 DEFAULT_GRAD_CACHE = Path("assets/derived/grad_based/sparse_experiments.csv.gz")
 DEFAULT_ACT_CACHE = Path(
@@ -60,6 +63,7 @@ DEFAULT_ACT_CACHE = Path(
 class MinimumAccuracy:
     accuracy: float
     iteration: int
+    perplexity_iteration: int | None = None
 
 
 @dataclass(frozen=True)
@@ -72,17 +76,90 @@ def model_display_name(model: str) -> str:
     return model.rstrip("/").rsplit("/", 1)[-1]
 
 
-def minimum_accuracy(points: Iterable[tuple[int, float]]) -> MinimumAccuracy:
-    """Return the lowest value, breaking ties by the earliest iteration."""
-    usable = [
-        (int(iteration), float(value))
-        for iteration, value in points
-        if iteration > 0
-    ]
+def minimum_accuracy(
+    points: Iterable[tuple[int, float] | tuple[int, float, float | None]],
+    *,
+    selection: str = "accuracy",
+) -> MinimumAccuracy:
+    """Select an intervention checkpoint by accuracy or held-out perplexity.
+
+    ``accuracy`` selects by ``(accuracy, iteration)`` and also records the
+    highest-mean-log-perplexity checkpoint among exact accuracy ties.
+    ``ppl`` selects the highest-mean-log-perplexity checkpoint across the
+    complete trajectory, breaking exact ties by the later iteration, and
+    returns the accuracy measured at that checkpoint. If no checkpoint has a
+    usable perplexity value, ``ppl`` falls back to minimum accuracy; this is
+    needed for modalities, such as image classification, without perplexity.
+    ``last-iter`` selects the evaluated checkpoint with the largest iteration.
+    """
+    if selection not in {"accuracy", "ppl", "last-iter"}:
+        raise ValueError(f"unknown minimum-selection mode: {selection!r}")
+    usable: list[tuple[int, float, float | None]] = []
+    for point in points:
+        iteration, value = point[:2]
+        mean_log_perplexity = point[2] if len(point) == 3 else None
+        if iteration > 0:
+            usable.append(
+                (
+                    int(iteration),
+                    float(value),
+                    None
+                    if mean_log_perplexity is None
+                    else float(mean_log_perplexity),
+                )
+            )
     if not usable:
         raise ValueError("result has no evaluated intervention iterations")
-    iteration, accuracy = min(usable, key=lambda item: (item[1], item[0]))
-    return MinimumAccuracy(accuracy=accuracy, iteration=iteration)
+
+    if selection == "last-iter":
+        iteration, accuracy, _ = max(usable, key=lambda item: item[0])
+        return MinimumAccuracy(accuracy=accuracy, iteration=iteration)
+
+    ppl_usable = [
+        point
+        for point in usable
+        if point[2] is not None and not math.isnan(point[2])
+    ]
+    if selection == "ppl" and ppl_usable:
+        iteration, accuracy, _ = max(
+            ppl_usable,
+            key=lambda item: (float(item[2]), item[0]),
+        )
+        return MinimumAccuracy(accuracy=accuracy, iteration=iteration)
+
+    first_iteration, accuracy, _ = min(
+        usable, key=lambda item: (item[1], item[0])
+    )
+    tied = [point for point in usable if point[1] == accuracy]
+    if all(
+        mean_log_perplexity is not None
+        and not math.isnan(mean_log_perplexity)
+        for _, _, mean_log_perplexity in tied
+    ):
+        perplexity_iteration, _, _ = min(
+            tied,
+            key=lambda item: (-float(item[2]), item[0]),
+        )
+    else:
+        perplexity_iteration = None
+
+    return MinimumAccuracy(
+        accuracy=accuracy,
+        iteration=first_iteration,
+        perplexity_iteration=perplexity_iteration,
+    )
+
+
+def _mean_log_perplexity(row: pd.Series, columns: Iterable[str]) -> float | None:
+    logs: list[float] = []
+    for column in columns:
+        try:
+            perplexity = float(row[column])
+        except (TypeError, ValueError):
+            continue
+        if not math.isnan(perplexity) and perplexity > 0:
+            logs.append(math.log(perplexity))
+    return sum(logs) / len(logs) if logs else None
 
 
 def maximum_perplexity(
@@ -98,6 +175,23 @@ def maximum_perplexity(
         raise ValueError("result has no evaluated intervention iterations")
     iteration, perplexity = max(usable, key=lambda item: (item[1], -item[0]))
     return MaximumPerplexity(perplexity=perplexity, iteration=iteration)
+
+
+def perplexity_at_iteration(
+    points: Iterable[tuple[int, float]], iteration: int
+) -> MaximumPerplexity:
+    """Return perplexity at a previously selected checkpoint iteration."""
+    matches = [
+        float(value)
+        for point_iteration, value in points
+        if point_iteration == iteration
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected one perplexity value at iteration {iteration}; "
+            f"found {len(matches)}"
+        )
+    return MaximumPerplexity(perplexity=matches[0], iteration=iteration)
 
 
 def _insert_unique(
@@ -121,6 +215,8 @@ def gradient_results_from_table(
     model_types: Iterable[str],
     scopes: Iterable[str],
     calib_samples: int,
+    min_selection: str = "accuracy",
+    selected_checkpoints: Mapping[tuple[str, str, str], MinimumAccuracy] | None = None,
 ) -> dict[tuple[str, str, str], MinimumAccuracy | MaximumPerplexity]:
     metric_column = metric
     required = {
@@ -129,7 +225,7 @@ def gradient_results_from_table(
         "model_type",
         "config.filter",
         "config.score",
-        "config.calib_samples",
+        "config.datasets.calibration.n_samples",
         "iteration",
         metric_column,
     }
@@ -143,9 +239,9 @@ def gradient_results_from_table(
         frame["model_type"].isin(model_types)
         & frame["config.filter"].isin(scopes)
         & frame["config.score"].isin(GRAD_SCORES)
-        & pd.to_numeric(frame["config.calib_samples"], errors="coerce").eq(
-            calib_samples
-        )
+        & pd.to_numeric(
+            frame["config.datasets.calibration.n_samples"], errors="coerce"
+        ).eq(calib_samples)
         & frame[metric_column].notna()
     ]
     if "replay_randomize" in selected.columns:
@@ -156,25 +252,48 @@ def gradient_results_from_table(
     ] = {}
     for source_path, launch in selected.groupby("source_path", sort=False):
         first = launch.iloc[0]
-        points = list(
-            zip(
-                pd.to_numeric(launch["iteration"], errors="raise").astype(int),
-                pd.to_numeric(launch[metric_column], errors="raise").astype(float),
-                strict=True,
-            )
-        )
+        iterations = pd.to_numeric(
+            launch["iteration"], errors="raise"
+        ).astype(int)
+        values = pd.to_numeric(
+            launch[metric_column], errors="raise"
+        ).astype(float)
+        if metric == "accuracy":
+            perplexity_columns = [
+                column
+                for column in launch.columns
+                if column.startswith("perplexity.")
+            ]
+            points = [
+                (
+                    int(iteration),
+                    float(value),
+                    _mean_log_perplexity(row, perplexity_columns),
+                )
+                for iteration, value, (_, row) in zip(
+                    iterations, values, launch.iterrows(), strict=True
+                )
+            ]
+        else:
+            points = list(zip(iterations, values, strict=True))
         intervention_points = [point for point in points if point[0] > 0]
         if not intervention_points:
             continue
-        value = (
-            minimum_accuracy(intervention_points)
-            if metric == "accuracy"
-            else maximum_perplexity(intervention_points)
-        )
         model = model_display_name(str(first["model"]))
         scope = str(first["config.filter"])
         score = str(first["config.score"])
-        _insert_unique(results, (model, scope, score), value, Path(source_path))
+        key = (model, scope, score)
+        if metric == "accuracy":
+            value = minimum_accuracy(
+                intervention_points, selection=min_selection
+            )
+        elif selected_checkpoints is None:
+            value = maximum_perplexity(intervention_points)
+        else:
+            value = perplexity_at_iteration(
+                intervention_points, selected_checkpoints[key].iteration
+            )
+        _insert_unique(results, key, value, Path(source_path))
 
         if scope == "all" and score == "abs_grad_x_w":
             baseline_points = [point for point in points if point[0] == 0]
@@ -183,7 +302,7 @@ def gradient_results_from_table(
                     f"{source_path} must contain exactly one evaluated "
                     f"iteration-zero baseline; found {len(baseline_points)}"
                 )
-            iteration, baseline = baseline_points[0]
+            iteration, baseline = baseline_points[0][:2]
             baseline_value = (
                 MinimumAccuracy(baseline, iteration)
                 if metric == "accuracy"
@@ -199,7 +318,12 @@ def gradient_results_from_table(
 
 
 def activation_results_from_table(
-    frame: pd.DataFrame, *, metric: str, calib_samples: int
+    frame: pd.DataFrame,
+    *,
+    metric: str,
+    calib_samples: int,
+    min_selection: str = "accuracy",
+    selected_checkpoints: Mapping[tuple[str, str], MinimumAccuracy] | None = None,
 ) -> dict[tuple[str, str], MinimumAccuracy | MaximumPerplexity]:
     required = {"source_path", "model", "iteration", metric}
     missing_columns = required - set(frame.columns)
@@ -229,34 +353,72 @@ def activation_results_from_table(
     results: dict[tuple[str, str], MinimumAccuracy | MaximumPerplexity] = {}
     for source_path, launch in selected.groupby("source_path", sort=False):
         first = launch.iloc[0]
-        points = list(
-            zip(
-                pd.to_numeric(launch["iteration"], errors="raise").astype(int),
-                pd.to_numeric(launch[metric], errors="raise").astype(float),
-                strict=True,
-            )
-        )
+        iterations = pd.to_numeric(
+            launch["iteration"], errors="raise"
+        ).astype(int)
+        values = pd.to_numeric(launch[metric], errors="raise").astype(float)
+        if metric == "accuracy":
+            perplexity_columns = [
+                column
+                for column in launch.columns
+                if column.startswith("perplexity.")
+            ]
+            points = [
+                (
+                    int(iteration),
+                    float(value),
+                    _mean_log_perplexity(row, perplexity_columns),
+                )
+                for iteration, value, (_, row) in zip(
+                    iterations, values, launch.iterrows(), strict=True
+                )
+            ]
+        else:
+            points = list(zip(iterations, values, strict=True))
         intervention_points = [point for point in points if point[0] > 0]
         if not intervention_points:
             continue
-        value = (
-            minimum_accuracy(intervention_points)
-            if metric == "accuracy"
-            else maximum_perplexity(intervention_points)
-        )
         key = (
             model_display_name(str(first["model"])),
             str(first[method_column]),
         )
+        if metric == "accuracy":
+            value = minimum_accuracy(
+                intervention_points, selection=min_selection
+            )
+        elif selected_checkpoints is None:
+            value = maximum_perplexity(intervention_points)
+        else:
+            value = perplexity_at_iteration(
+                intervention_points, selected_checkpoints[key].iteration
+            )
         _insert_unique(results, key, value, Path(source_path))
     return results
 
 
-def format_cell(value: MinimumAccuracy | None, *, bold: bool = False) -> str:
+def format_cell(
+    value: MinimumAccuracy | None,
+    *,
+    show_iteration: bool = True,
+) -> str:
     if value is None:
         return "--"
-    rendered = f"{value.accuracy:.3f} ({value.iteration})"
-    return rf"\textbf{{{rendered}}}" if bold else rendered
+    rendered = f"{value.accuracy:.3f}"
+    if show_iteration:
+        iterations = str(value.iteration)
+        if (
+            value.perplexity_iteration is not None
+            and value.perplexity_iteration != value.iteration
+        ):
+            iterations += f"/{value.perplexity_iteration}"
+        rendered += f" ({iterations})"
+    return rendered
+
+
+def format_accuracy_only(value: MinimumAccuracy | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value.accuracy:.2f}"
 
 
 def format_initial(value: MinimumAccuracy | None) -> str:
@@ -270,38 +432,27 @@ def format_perplexity(perplexity: float) -> str:
 
 
 def format_perplexity_cell(
-    value: MaximumPerplexity | None, *, bold: bool = False
+    value: MaximumPerplexity | None,
+    *,
+    show_iteration: bool = True,
 ) -> str:
     if value is None:
         return "--"
-    rendered = f"{format_perplexity(value.perplexity)} ({value.iteration})"
-    return rf"\textbf{{{rendered}}}" if bold else rendered
+    rendered = format_perplexity(value.perplexity)
+    if show_iteration:
+        rendered += f" ({value.iteration})"
+    return rendered
 
 
 def format_initial_perplexity(value: MaximumPerplexity | None) -> str:
     return "--" if value is None else format_perplexity(value.perplexity)
 
 
-def beats_other_family(
-    candidate: MinimumAccuracy | None,
-    references: Iterable[MinimumAccuracy | None],
-    *,
-    random_choice_baseline: float = RANDOM_CHOICE_BASELINE,
-) -> bool:
-    """Return whether a result beats every non-broken result in another family."""
-    values = list(references)
-    if candidate is None or not values or any(value is None for value in values):
-        return False
-    reference_minimum = min(value.accuracy for value in values if value is not None)
-    return (
-        candidate.accuracy < reference_minimum
-        and reference_minimum > random_choice_baseline
-    )
-
-
 def mlp_down_table(
     activation: Mapping[tuple[str, str], MinimumAccuracy],
     gradient: Mapping[tuple[str, str, str], MinimumAccuracy],
+    *,
+    show_iterations: bool = True,
 ) -> pd.DataFrame:
     models = sorted(
         {model for model, _ in activation}
@@ -313,23 +464,24 @@ def mlp_down_table(
         baseline = gradient.get((model, *BASELINE_KEY))
         swi = activation.get((model, "swi"))
         mwi = activation.get((model, "mwi"))
+        weight_value = gradient.get((model, "mlp_down", "abs_w"))
         abs_value = gradient.get((model, "mlp_down", "abs_grad_x_w"))
         signed_value = gradient.get((model, "mlp_down", "neg_grad_x_w"))
-        gradient_values = (abs_value, signed_value)
         rows.append(
             {
                 "model": model_display_name(model),
                 "baseline": format_initial(baseline),
-                "swi": format_cell(
-                    swi,
-                    bold=beats_other_family(swi, gradient_values),
+                "swi": format_cell(swi, show_iteration=show_iterations),
+                "mwi": format_cell(mwi, show_iteration=show_iterations),
+                "weight": format_cell(
+                    weight_value, show_iteration=show_iterations
                 ),
-                "mwi": format_cell(
-                    mwi,
-                    bold=beats_other_family(mwi, gradient_values),
+                "grad_abs": format_cell(
+                    abs_value, show_iteration=show_iterations
                 ),
-                "grad_abs": format_cell(abs_value),
-                "grad_signed": format_cell(signed_value),
+                "grad_signed": format_cell(
+                    signed_value, show_iteration=show_iterations
+                ),
             }
         )
     return pd.DataFrame(
@@ -339,6 +491,7 @@ def mlp_down_table(
             "baseline",
             "swi",
             "mwi",
+            "weight",
             "grad_abs",
             "grad_signed",
         ),
@@ -349,8 +502,8 @@ def gradient_scope_table(
     gradient: Mapping[tuple[str, str, str], MinimumAccuracy],
     *,
     scopes: Iterable[str] = SCOPES,
-    random_choice_baseline: float = RANDOM_CHOICE_BASELINE,
 ) -> pd.DataFrame:
+    """Build the scope comparison with checkpoint iterations for every score."""
     scopes = tuple(scopes)
     models = sorted(
         {model for model, scope, _ in gradient if scope in scopes},
@@ -360,42 +513,30 @@ def gradient_scope_table(
     for model in models:
         row = {
             "model": model_display_name(model),
-            "baseline": format_initial(gradient.get((model, *BASELINE_KEY))),
+            "baseline": format_accuracy_only(
+                gradient.get((model, *BASELINE_KEY))
+            ),
         }
         for scope in scopes:
+            weight_value = gradient.get((model, scope, "abs_w"))
             abs_value = gradient.get((model, scope, "abs_grad_x_w"))
             signed_value = gradient.get((model, scope, "neg_grad_x_w"))
-            abs_cell = format_cell(
-                abs_value,
-                bold=beats_other_family(
-                    abs_value,
-                    (signed_value,),
-                    random_choice_baseline=random_choice_baseline,
-                ),
+            row[scope] = " / ".join(
+                (
+                    format_cell(weight_value),
+                    format_cell(abs_value),
+                    format_cell(signed_value),
+                )
             )
-            signed_cell = format_cell(signed_value)
-            row[scope] = f"{abs_cell} / {signed_cell}"
         rows.append(row)
     return pd.DataFrame(rows, columns=("model", "baseline", *scopes))
-
-
-def perplexity_beats(
-    candidate: MaximumPerplexity | None,
-    references: Iterable[MaximumPerplexity | None],
-) -> bool:
-    values = list(references)
-    return (
-        candidate is not None
-        and bool(values)
-        and all(value is not None for value in values)
-        and candidate.perplexity
-        > max(value.perplexity for value in values if value is not None)
-    )
 
 
 def mlp_down_perplexity_table(
     activation: Mapping[tuple[str, str], MaximumPerplexity],
     gradient: Mapping[tuple[str, str, str], MaximumPerplexity],
+    *,
+    show_iterations: bool = True,
 ) -> pd.DataFrame:
     models = sorted(
         {model for model, _ in activation}
@@ -406,9 +547,9 @@ def mlp_down_perplexity_table(
     for model in models:
         swi = activation.get((model, "swi"))
         mwi = activation.get((model, "mwi"))
+        weight_value = gradient.get((model, "mlp_down", "abs_w"))
         abs_value = gradient.get((model, "mlp_down", "abs_grad_x_w"))
         signed_value = gradient.get((model, "mlp_down", "neg_grad_x_w"))
-        gradient_values = (abs_value, signed_value)
         rows.append(
             {
                 "model": model_display_name(model),
@@ -416,18 +557,33 @@ def mlp_down_perplexity_table(
                     gradient.get((model, *BASELINE_KEY))
                 ),
                 "swi": format_perplexity_cell(
-                    swi, bold=perplexity_beats(swi, gradient_values)
+                    swi, show_iteration=show_iterations
                 ),
                 "mwi": format_perplexity_cell(
-                    mwi, bold=perplexity_beats(mwi, gradient_values)
+                    mwi, show_iteration=show_iterations
                 ),
-                "grad_abs": format_perplexity_cell(abs_value),
-                "grad_signed": format_perplexity_cell(signed_value),
+                "weight": format_perplexity_cell(
+                    weight_value, show_iteration=show_iterations
+                ),
+                "grad_abs": format_perplexity_cell(
+                    abs_value, show_iteration=show_iterations
+                ),
+                "grad_signed": format_perplexity_cell(
+                    signed_value, show_iteration=show_iterations
+                ),
             }
         )
     return pd.DataFrame(
         rows,
-        columns=("model", "baseline", "swi", "mwi", "grad_abs", "grad_signed"),
+        columns=(
+            "model",
+            "baseline",
+            "swi",
+            "mwi",
+            "weight",
+            "grad_abs",
+            "grad_signed",
+        ),
     )
 
 
@@ -435,6 +591,7 @@ def gradient_perplexity_scope_table(
     gradient: Mapping[tuple[str, str, str], MaximumPerplexity],
     *,
     scopes: Iterable[str] = SCOPES,
+    show_iterations: bool = True,
 ) -> pd.DataFrame:
     scopes = tuple(scopes)
     models = sorted(
@@ -455,10 +612,11 @@ def gradient_perplexity_scope_table(
             row[scope] = " / ".join(
                 (
                     format_perplexity_cell(
-                        abs_value,
-                        bold=perplexity_beats(abs_value, (signed_value,)),
+                        abs_value, show_iteration=show_iterations
                     ),
-                    format_perplexity_cell(signed_value),
+                    format_perplexity_cell(
+                        signed_value, show_iteration=show_iterations
+                    ),
                 )
             )
         rows.append(row)
@@ -468,6 +626,8 @@ def gradient_perplexity_scope_table(
 def vision_scope_table(
     vit_gradient: Mapping[tuple[str, str, str], MinimumAccuracy],
     resnet_gradient: Mapping[tuple[str, str, str], MinimumAccuracy],
+    *,
+    show_iterations: bool = True,
 ) -> pd.DataFrame:
     rows: list[dict[str, str]] = []
     for gradient, scopes in (
@@ -481,6 +641,7 @@ def vision_scope_table(
         for model in models:
             initial = format_initial(gradient.get((model, *BASELINE_KEY)))
             for scope in scopes:
+                weight_value = gradient.get((model, scope, "abs_w"))
                 abs_value = gradient.get((model, scope, "abs_grad_x_w"))
                 signed_value = gradient.get((model, scope, "neg_grad_x_w"))
                 rows.append(
@@ -488,26 +649,32 @@ def vision_scope_table(
                         "model": model_display_name(model),
                         "scope": SCOPE_HEADERS[scope],
                         "baseline": initial,
-                        "grad_abs": format_cell(
-                            abs_value,
-                            bold=beats_other_family(
-                                abs_value,
-                                (signed_value,),
-                                random_choice_baseline=0.001,
-                            ),
+                        "weight": format_cell(
+                            weight_value, show_iteration=show_iterations
                         ),
-                        "grad_signed": format_cell(signed_value),
+                        "grad_abs": format_cell(
+                            abs_value, show_iteration=show_iterations
+                        ),
+                        "grad_signed": format_cell(
+                            signed_value, show_iteration=show_iterations
+                        ),
                     }
                 )
     return pd.DataFrame(
         rows,
-        columns=("model", "scope", "baseline", "grad_abs", "grad_signed"),
+        columns=(
+            "model",
+            "scope",
+            "baseline",
+            "weight",
+            "grad_abs",
+            "grad_signed",
+        ),
     )
 
 
 def _markdown_cell(value: Any) -> str:
-    rendered = str(value).replace("\n", " ").replace("|", r"\|")
-    return re.sub(r"\\textbf\{([^{}]*)\}", r"**\1**", rendered)
+    return str(value).replace("\n", " ").replace("|", r"\|")
 
 
 def dataframe_to_markdown(
@@ -545,17 +712,54 @@ def render_tables(
     ] | None = None,
     *,
     latex: bool = False,
+    min_selection: str = "accuracy",
 ) -> str:
-    mlp = mlp_down_table(activation, gradient)
+    show_iterations = min_selection != "last-iter"
+    mlp = mlp_down_table(activation, gradient, show_iterations=True)
     scopes = gradient_scope_table(gradient)
-    vision_scopes = vision_scope_table(vit_gradient, resnet_gradient)
-    ppl_mlp = mlp_down_perplexity_table(
-        activation_perplexity or {}, gradient_perplexity or {}
+    vision_scopes = vision_scope_table(
+        vit_gradient, resnet_gradient, show_iterations=show_iterations
     )
-    ppl_scopes = gradient_perplexity_scope_table(gradient_perplexity or {})
+    ppl_mlp = mlp_down_perplexity_table(
+        activation_perplexity or {},
+        gradient_perplexity or {},
+        show_iterations=show_iterations,
+    )
+    ppl_scopes = gradient_perplexity_scope_table(
+        gradient_perplexity or {}, show_iterations=show_iterations
+    )
     if not latex:
+        accuracy_note = {
+            "accuracy": (
+                "Accuracy-cell iterations are `earliest/highest-log-PPL` when "
+                "the two tied-minimum selections differ."
+            ),
+            "ppl": (
+                "Accuracy cells use the checkpoint with maximum held-out mean "
+                "log-PPL; modalities without PPL fall back to minimum accuracy."
+            ),
+            "last-iter": (
+                "Accuracy cells use the final evaluated intervention checkpoint."
+            ),
+        }[min_selection]
+        accuracy_title = {
+            "accuracy": "minimum accuracy",
+            "ppl": "accuracy at max-PPL checkpoint",
+            "last-iter": "accuracy at final checkpoint",
+        }[min_selection]
+        vision_accuracy_title = {
+            "accuracy": "minimum accuracy",
+            "ppl": "minimum accuracy (PPL unavailable)",
+            "last-iter": "accuracy at final checkpoint",
+        }[min_selection]
+        checkpoint_title = {
+            "accuracy": "minimum-accuracy checkpoint",
+            "ppl": "max-PPL checkpoint",
+            "last-iter": "final checkpoint",
+        }[min_selection]
         return "\n\n".join(
             (
+                accuracy_note,
                 dataframe_to_markdown(
                     mlp,
                     headers=(
@@ -563,11 +767,12 @@ def render_tables(
                         "Initial",
                         "SWI",
                         "MWI",
+                        "$|w_i|$",
                         "$|g_i \\cdot w_i|$",
                         "$-(g_i \\cdot w_i)$",
                     ),
-                    alignments=("l", "r", "r", "r", "r", "r"),
-                    title="MLP-DOWN minimum accuracy",
+                    alignments=("l", "r", "r", "r", "r", "r", "r"),
+                    title=f"MLP-DOWN {accuracy_title}",
                 ),
                 dataframe_to_markdown(
                     scopes,
@@ -580,7 +785,7 @@ def render_tables(
                         "All parameters",
                     ),
                     alignments=("l", "r", "r", "r", "r", "r"),
-                    title="Gradient scope minimum accuracy",
+                    title=f"Gradient scope {accuracy_title}",
                 ),
                 dataframe_to_markdown(
                     ppl_mlp,
@@ -589,11 +794,12 @@ def render_tables(
                         "Initial",
                         "SWI",
                         "MWI",
+                        "$|w_i|$",
                         "$|g_i \\cdot w_i|$",
                         "$-(g_i \\cdot w_i)$",
                     ),
-                    alignments=("l", "r", "r", "r", "r", "r"),
-                    title="MLP-DOWN maximum perplexity",
+                    alignments=("l", "r", "r", "r", "r", "r", "r"),
+                    title=f"MLP-DOWN perplexity at {checkpoint_title}",
                 ),
                 dataframe_to_markdown(
                     ppl_scopes,
@@ -606,7 +812,7 @@ def render_tables(
                         "All parameters",
                     ),
                     alignments=("l", "r", "r", "r", "r", "r"),
-                    title="Gradient scope maximum perplexity",
+                    title=f"Gradient scope perplexity at {checkpoint_title}",
                 ),
                 dataframe_to_markdown(
                     vision_scopes,
@@ -614,14 +820,70 @@ def render_tables(
                         "Model",
                         "Scope",
                         "Initial",
+                        "$|w_i|$",
                         "$|g_i \\cdot w_i|$",
                         "$-(g_i \\cdot w_i)$",
                     ),
-                    alignments=("l", "l", "r", "r", "r"),
-                    title="Vision scope minimum accuracy",
+                    alignments=("l", "l", "r", "r", "r", "r"),
+                    title=f"Vision scope {vision_accuracy_title}",
                 ),
             )
         )
+
+    if min_selection == "ppl":
+        llm_accuracy_caption = (
+            "Accuracy at the checkpoint selected by maximum held-out mean "
+            "log-perplexity across the evaluation corpora"
+        )
+        accuracy_iteration_caption = (
+            "Each cell reports accuracy followed by the selected iteration in "
+            "parentheses. "
+        )
+        ppl_checkpoint_caption = (
+            "the checkpoint selected by maximum held-out mean log-perplexity"
+        )
+        vision_accuracy_caption = "Minimum observed ImageNet accuracy"
+        vision_iteration_caption = (
+            "Image classification has no perplexity, so PPL checkpoint "
+            "selection falls back to minimum accuracy. Intervention columns "
+            "report the minimum accuracy and its earliest iteration in "
+            "parentheses. "
+        )
+    elif min_selection == "last-iter":
+        llm_accuracy_caption = "Mean accuracy at the final evaluated checkpoint"
+        accuracy_iteration_caption = (
+            "Each value reports accuracy followed by the final evaluated "
+            "iteration in parentheses. "
+        )
+        ppl_checkpoint_caption = "the final evaluated checkpoint"
+        vision_accuracy_caption = (
+            "ImageNet accuracy at the final evaluated checkpoint"
+        )
+        vision_iteration_caption = (
+            "Intervention columns report accuracy at the final evaluated "
+            "checkpoint. "
+        )
+    else:
+        llm_accuracy_caption = "Minimum observed mean accuracy"
+        accuracy_iteration_caption = (
+            "Each cell reports accuracy followed in parentheses by the earliest "
+            "minimum iteration and, after a slash when different, the tied "
+            "minimum selected by highest mean log-perplexity. "
+        )
+        ppl_checkpoint_caption = (
+            "the checkpoint selected by minimum observed accuracy"
+        )
+        vision_accuracy_caption = "Minimum observed ImageNet accuracy"
+        vision_iteration_caption = (
+            "Intervention columns report the minimum accuracy and its earliest "
+            "iteration in parentheses. "
+        )
+
+    scope_accuracy_caption = (
+        "Mean accuracy after 50 interventions"
+        if min_selection == "last-iter"
+        else f"{llm_accuracy_caption} under parameter removal"
+    )
 
     first = dataframe_to_latex(
         mlp,
@@ -630,22 +892,25 @@ def render_tables(
             "Initial",
             "SWI",
             "MWI",
+            "$|w_i|$",
             "$|g_i \\cdot w_i|$",
             "$-(g_i \\cdot w_i)$",
         ),
-        alignments=("l", "r", "r", "r", "r", "r"),
-        raw_columns=("baseline", "swi", "mwi", "grad_abs", "grad_signed"),
+        alignments=("l", "r", "r", "r", "r", "r", "r"),
+        raw_columns=(
+            "baseline",
+            "swi",
+            "mwi",
+            "weight",
+            "grad_abs",
+            "grad_signed",
+        ),
         escape_headers=False,
         caption=(
-            "Minimum observed mean accuracy for MLP-DOWN interventions. Initial "
+            f"{llm_accuracy_caption} for MLP-DOWN interventions. Initial "
             "accuracy is the common accuracy of the unmodified model, reported "
             "from the all-parameter $|g_i \\cdot w_i|$ launch. "
-            "Each cell reports accuracy followed by the iteration of its first "
-            "occurrence in parentheses. An activation-based value is bold when "
-            "it is strictly lower than both gradient-based values, provided the "
-            "best gradient-based value is above the approximate random-choice "
-            "baseline of 0.4 (in other words, we don't compare values when both of "
-            "them are less or equal to 0.4). MWI removes a complete row per iteration; "
+            f"{accuracy_iteration_caption}MWI removes a complete row per iteration; "
             "the other methods remove one scalar parameter."
         ),
         label="tab:sparse-mlp-down-min-accuracy",
@@ -663,17 +928,12 @@ def render_tables(
         alignments=("l", "r", "r", "r", "r", "r"),
         raw_columns=("baseline", *SCOPES),
         caption=(
-            "Minimum observed mean accuracy under gradient-based parameter "
-            "removal. Initial accuracy is the common accuracy of the unmodified "
-            "model, reported from the all-parameter $|g_i \\cdot w_i|$ launch. "
-            "Each intervention cell "
-            "reports "
-            "$|g_i \\cdot w_i|$ / "
-            "$-(g_i \\cdot w_i)$ selection, with the iteration of the first "
-            "minimum in parentheses. An absolute-score value is bold when it is "
-            "strictly lower than the corresponding signed-score value and the "
-            "signed-score value is above the approximate random-choice baseline "
-            "of 0.4."
+            f"{scope_accuracy_caption}. Initial "
+            "accuracy is the common accuracy of the unmodified model, reported "
+            "from the all-parameter $|g_i \\cdot w_i|$ launch. Each intervention "
+            "cell reports $|w_i|$ / $|g_i \\cdot w_i|$ / "
+            "$-(g_i \\cdot w_i)$ selection. "
+            f"{accuracy_iteration_caption}"
         ),
         label="tab:sparse-gradient-scope-min-accuracy",
     )
@@ -684,22 +944,28 @@ def render_tables(
             "Initial",
             "SWI",
             "MWI",
+            "$|w_i|$",
             "$|g_i \\cdot w_i|$",
             "$-(g_i \\cdot w_i)$",
         ),
-        alignments=("l", "r", "r", "r", "r", "r"),
-        raw_columns=("baseline", "swi", "mwi", "grad_abs", "grad_signed"),
+        alignments=("l", "r", "r", "r", "r", "r", "r"),
+        raw_columns=(
+            "baseline",
+            "swi",
+            "mwi",
+            "weight",
+            "grad_abs",
+            "grad_signed",
+        ),
         escape_headers=False,
         caption=(
-            "Maximum observed mean perplexity for MLP-DOWN interventions. "
-            "Initial perplexity is the common perplexity of the unmodified model, "
-            "reported from the all-parameter $|g_i \\cdot w_i|$ launch. Each "
-            "cell reports "
-            "perplexity followed by the iteration of its first occurrence in "
-            "parentheses. An activation-based value is bold when it is "
-            "strictly higher than both gradient-based values. MWI removes a "
-            "complete row per iteration; the other methods remove one scalar "
-            "parameter."
+            f"Mean perplexity at {ppl_checkpoint_caption} for MLP-DOWN "
+            "interventions. Initial perplexity is the common perplexity of the "
+            "unmodified model, reported from the all-parameter "
+            "$|g_i \\cdot w_i|$ launch. Each cell reports perplexity followed "
+            "by the same selected iteration as the corresponding accuracy "
+            "table. MWI removes a complete row per iteration; the other methods "
+            "remove one scalar parameter."
         ),
         label="tab:sparse-mlp-down-max-perplexity",
     )
@@ -716,14 +982,12 @@ def render_tables(
         alignments=("l", "r", "r", "r", "r", "r"),
         raw_columns=("baseline", *SCOPES),
         caption=(
-            "Maximum observed mean perplexity under gradient-based parameter "
-            "removal. Initial perplexity is the common perplexity of the "
-            "unmodified model, reported from the all-parameter "
-            "$|g_i \\cdot w_i|$ launch. Each intervention "
-            "cell reports $|g_i \\cdot w_i|$ / $-(g_i \\cdot w_i)$ selection, "
-            "with the iteration of the first maximum in parentheses. An "
-            "absolute-score value is bold when it is strictly higher than the "
-            "corresponding signed-score value."
+            f"Mean perplexity at {ppl_checkpoint_caption} under gradient-based "
+            "parameter removal. Initial perplexity is the common perplexity of "
+            "the unmodified model, reported from the all-parameter "
+            "$|g_i \\cdot w_i|$ launch. Each intervention cell reports "
+            "$|g_i \\cdot w_i|$ / $-(g_i \\cdot w_i)$ selection at the same "
+            "selected iteration as the corresponding accuracy table."
         ),
         label="tab:sparse-gradient-scope-max-perplexity",
     )
@@ -733,30 +997,42 @@ def render_tables(
             "Model",
             "Scope",
             "Initial",
+            "$|w_i|$",
             "$|g_i \\cdot w_i|$",
             "$-(g_i \\cdot w_i)$",
         ),
-        alignments=("l", "l", "r", "r", "r"),
-        raw_columns=("baseline", "grad_abs", "grad_signed"),
+        alignments=("l", "l", "r", "r", "r", "r"),
+        raw_columns=("baseline", "weight", "grad_abs", "grad_signed"),
         escape_headers=False,
         caption=(
-            "Minimum observed ImageNet accuracy under gradient-based parameter "
-            "removal. Initial accuracy is the common accuracy of the unmodified "
-            "model, reported from the all-parameter $|g_i \\cdot w_i|$ launch. "
-            "Intervention columns "
-            "report the minimum accuracy, with the iteration of its first "
-            "occurrence in parentheses. An absolute-score value is bold when it "
-            "is strictly lower than the corresponding signed-score value and "
-            "the signed-score value is above the random-choice accuracy of "
-            "0.001."
+            f"{vision_accuracy_caption} under score-based parameter removal. "
+            "Initial accuracy is the common accuracy of the unmodified model, "
+            "reported from the all-parameter $|g_i \\cdot w_i|$ launch. "
+            f"{vision_iteration_caption}"
         ),
-        label="tab:sparse-vision-scope-min-accuracy",
+        label=(
+            "tab:sparse-vision-scope-final-accuracy"
+            if min_selection == "last-iter"
+            else "tab:sparse-vision-scope-min-accuracy"
+        ),
     )
-    return "\n\n".join((first, second, third, fourth, fifth))
+    return "\n\n".join(
+        (
+            first,
+            second,
+            third,
+            fourth,
+            fifth,
+        )
+    )
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workers", type=int,
+        help="parallel parsing workers (default: CPU count; use 1 for sequential parsing)",
+    )
     parser.add_argument(
         "--grad-dir",
         type=Path,
@@ -772,6 +1048,17 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=8,
         help="include launches with this calibration-set size (default: 8)",
+    )
+    parser.add_argument(
+        "--llm-acc-selection",
+        dest="min_selection",
+        choices=("accuracy", "ppl", "last-iter"),
+        default="accuracy",
+        help=(
+            "select accuracy-table checkpoints by minimum accuracy, maximum "
+            "held-out mean log-perplexity, or final iteration "
+            "(default: accuracy)"
+        ),
     )
     parser.add_argument(
         "--grad-cache",
@@ -826,14 +1113,14 @@ def main() -> None:
             raise FileNotFoundError(
                 "--no-cache requires raw gradient and activation result files"
             )
-        gradient_table = build_gradient_result_table(grad_paths)
-        activation_table = build_activation_result_table(act_paths)
+        gradient_table = build_gradient_result_table(grad_paths, workers=args.workers)
+        activation_table = build_activation_result_table(act_paths, workers=args.workers)
     else:
         gradient_table = load_or_build_gradient_result_table(
-            grad_paths, args.grad_cache, rebuild=args.rebuild_cache
+            grad_paths, args.grad_cache, rebuild=args.rebuild_cache, workers=args.workers
         )
         activation_table = load_or_build_activation_result_table(
-            act_paths, args.act_cache, rebuild=args.rebuild_cache
+            act_paths, args.act_cache, rebuild=args.rebuild_cache, workers=args.workers
         )
 
     gradient = gradient_results_from_table(
@@ -842,6 +1129,7 @@ def main() -> None:
         model_types=("llm",),
         scopes=SCOPES,
         calib_samples=args.calib_samples,
+        min_selection=args.min_selection,
     )
     gradient_perplexity = gradient_results_from_table(
         gradient_table,
@@ -849,6 +1137,7 @@ def main() -> None:
         model_types=("llm",),
         scopes=SCOPES,
         calib_samples=args.calib_samples,
+        selected_checkpoints=gradient,
     )
     vit_gradient = gradient_results_from_table(
         gradient_table,
@@ -856,6 +1145,7 @@ def main() -> None:
         model_types=("vit",),
         scopes=SCOPES,
         calib_samples=args.calib_samples,
+        min_selection=args.min_selection,
     )
     resnet_gradient = gradient_results_from_table(
         gradient_table,
@@ -863,16 +1153,19 @@ def main() -> None:
         model_types=("resnet",),
         scopes=RESNET_SCOPES,
         calib_samples=args.calib_samples,
+        min_selection=args.min_selection,
     )
     activation = activation_results_from_table(
         activation_table,
         metric="accuracy",
         calib_samples=args.calib_samples,
+        min_selection=args.min_selection,
     )
     activation_perplexity = activation_results_from_table(
         activation_table,
         metric="perplexity",
         calib_samples=args.calib_samples,
+        selected_checkpoints=activation,
     )
     rendered = render_tables(
         activation,
@@ -882,6 +1175,7 @@ def main() -> None:
         activation_perplexity,
         gradient_perplexity,
         latex=args.latex,
+        min_selection=args.min_selection,
     ) + "\n"
     if args.output is None:
         sys.stdout.write(rendered)

@@ -2,22 +2,46 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+try:
+    from tqdm.auto import tqdm
+except ImportError:
+    def tqdm(iterable: Any, **_: Any) -> Any:
+        return iterable
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CACHE_METADATA_COLUMNS = ("source_path", "source_size", "source_mtime_ns")
+CACHE_METADATA_COLUMNS = (
+    "source_path",
+    "source_size",
+    "source_mtime_ns",
+    "source_digest",
+)
 
 
 def _source_path(path: Path) -> str:
     """Return a path relative to the repository root."""
     return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+
+
+def _source_digest(path: Path) -> str:
+    """Return a portable content fingerprint for a result file."""
+    digest = hashlib.blake2b(digest_size=16)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _source_metadata(path: Path) -> dict[str, Any]:
@@ -26,6 +50,7 @@ def _source_metadata(path: Path) -> dict[str, Any]:
         "source_path": _source_path(path),
         "source_size": stat.st_size,
         "source_mtime_ns": stat.st_mtime_ns,
+        "source_digest": _source_digest(path),
     }
 
 
@@ -171,7 +196,7 @@ def _act_metrics(eval_result: Any) -> dict[str, float]:
     return metrics
 
 
-def build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
+def _build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
     """Parse gradient-based launches into one row per iteration."""
     from fragile_weights.common import util
 
@@ -245,7 +270,7 @@ def build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
                 if maximum is not None:
                     row["max_activation"] = maximum
             rows.append(row)
-    return pd.DataFrame.from_records(rows).convert_dtypes()
+    return pd.DataFrame.from_records(rows).convert_dtypes(convert_integer=False)
 
 
 def _act_max_activation(activation_info: Any) -> float | None:
@@ -258,7 +283,7 @@ def _act_max_activation(activation_info: Any) -> float | None:
     return abs(float(value)) if value is not None else None
 
 
-def build_activation_result_table(paths: Sequence[Path]) -> pd.DataFrame:
+def _build_activation_result_table(paths: Sequence[Path]) -> pd.DataFrame:
     """Parse activation-based launches into one row per iteration."""
     from fragile_weights.common import util
 
@@ -301,7 +326,52 @@ def build_activation_result_table(paths: Sequence[Path]) -> pd.DataFrame:
             if maximum is not None:
                 row["max_activation"] = maximum
             rows.append(row)
-    return pd.DataFrame.from_records(rows).convert_dtypes()
+    return pd.DataFrame.from_records(rows).convert_dtypes(convert_integer=False)
+
+
+def _parse_result_file(path: Path, *, builder: Any) -> list[dict[str, Any]]:
+    """Return compact rows only, never the full decoded launch."""
+    try:
+        return builder([path]).to_dict(orient="records")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to parse result file: {path}") from exc
+
+
+def _build_result_table(
+    paths: Sequence[Path], *, builder: Any, workers: int | None
+) -> pd.DataFrame:
+    if workers is not None and workers < 1:
+        raise ValueError("workers must be a positive integer")
+    if not paths:
+        return builder(paths)
+    if workers == 1 or len(paths) == 1:
+        rows = [
+            row
+            for path in paths
+            for row in _parse_result_file(path, builder=builder)
+        ]
+        return pd.DataFrame.from_records(rows).convert_dtypes(convert_integer=False)
+    rows: list[dict[str, Any]] = []
+    # map preserves input order; only the parent constructs and writes the cache.
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        batches = executor.map(partial(_parse_result_file, builder=builder), paths)
+        for batch in tqdm(batches, total=len(paths), desc="Parsing results", unit="file"):
+            rows.extend(batch)
+    return pd.DataFrame.from_records(rows).convert_dtypes(convert_integer=False)
+
+
+def build_gradient_result_table(
+    paths: Sequence[Path], *, workers: int | None = None
+) -> pd.DataFrame:
+    """Parse launches in parallel; None uses the executor's CPU-count default."""
+    return _build_result_table(paths, builder=_build_gradient_result_table, workers=workers)
+
+
+def build_activation_result_table(
+    paths: Sequence[Path], *, workers: int | None = None
+) -> pd.DataFrame:
+    """Parse activation launches in parallel, or sequentially with workers=1."""
+    return _build_result_table(paths, builder=_build_activation_result_table, workers=workers)
 
 
 def _write_cache(frame: pd.DataFrame, cache_path: Path) -> None:
@@ -331,7 +401,10 @@ def _load_or_build_table(
     *,
     builder: Any,
     rebuild: bool,
+    workers: int | None = None,
 ) -> pd.DataFrame:
+    if workers is not None and workers < 1:
+        raise ValueError("workers must be a positive integer")
     requested_paths = {_source_path(Path(path)): Path(path).resolve() for path in paths}
     existing_paths = {
         source: path for source, path in requested_paths.items() if path.is_file()
@@ -343,11 +416,17 @@ def _load_or_build_table(
             raise FileNotFoundError(f"source result files do not exist: {sorted(missing)}")
         if not existing_paths:
             raise FileNotFoundError(f"result cache does not exist: {cache_path}")
-        frame = builder(sorted(existing_paths.values()))
+        frame = builder(sorted(existing_paths.values()), workers=workers)
         _write_cache(frame, cache_path)
         return frame
 
     frame = pd.read_csv(cache_path, compression="gzip")
+    missing_columns = set(CACHE_METADATA_COLUMNS) - set(frame.columns)
+    if missing_columns:
+        raise ValueError(
+            f"result cache is missing metadata columns: {sorted(missing_columns)}; "
+            "rebuild the cache with --rebuild-cache"
+        )
     if not requested_paths:
         return frame
 
@@ -357,23 +436,46 @@ def _load_or_build_table(
         .set_index("source_path")
     )
     changed_paths = []
+    metadata_updates: dict[str, dict[str, Any]] = {}
     for source, path in existing_paths.items():
         stat = path.stat()
         if source not in cached_metadata.index:
             changed_paths.append(path)
             continue
         metadata = cached_metadata.loc[source]
+        same_size = int(metadata["source_size"]) == stat.st_size
+        same_mtime = int(metadata["source_mtime_ns"]) == stat.st_mtime_ns
+        if same_size and same_mtime:
+            continue
+
+        cached_digest = metadata["source_digest"]
+        current_digest = _source_digest(path) if same_size else None
         if (
-            int(metadata["source_size"]) != stat.st_size
-            or int(metadata["source_mtime_ns"]) != stat.st_mtime_ns
+            current_digest is not None
+            and pd.notna(cached_digest)
+            and str(cached_digest) == current_digest
         ):
+            metadata_updates[source] = {
+                "source_size": stat.st_size,
+                "source_mtime_ns": stat.st_mtime_ns,
+                "source_digest": current_digest,
+            }
+        else:
             changed_paths.append(path)
 
     if changed_paths:
         changed_sources = {_source_path(path) for path in changed_paths}
         retained = frame.loc[~frame["source_path"].isin(changed_sources)]
-        updated = builder(sorted(changed_paths))
+        updated = builder(sorted(changed_paths), workers=workers)
         frame = pd.concat([retained, updated], ignore_index=True, sort=False)
+
+    if metadata_updates:
+        for source, values in metadata_updates.items():
+            mask = frame["source_path"].eq(source)
+            for column, value in values.items():
+                frame.loc[mask, column] = value
+
+    if changed_paths or metadata_updates:
         _write_cache(frame, cache_path)
 
     selected = frame.loc[frame["source_path"].isin(requested_paths)].copy()
@@ -392,24 +494,28 @@ def cached_source_paths(cache_path: Path) -> list[Path]:
 
 
 def load_or_build_gradient_result_table(
-    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False
+    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False,
+    workers: int | None = None,
 ) -> pd.DataFrame:
     return _load_or_build_table(
         paths,
         cache_path,
         builder=build_gradient_result_table,
         rebuild=rebuild,
+        workers=workers,
     )
 
 
 def load_or_build_activation_result_table(
-    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False
+    paths: Sequence[Path], cache_path: Path, *, rebuild: bool = False,
+    workers: int | None = None,
 ) -> pd.DataFrame:
     return _load_or_build_table(
         paths,
         cache_path,
         builder=build_activation_result_table,
         rebuild=rebuild,
+        workers=workers,
     )
 
 

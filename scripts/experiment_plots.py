@@ -24,6 +24,7 @@ GRAD_CACHE = DERIVED_ROOT / "grad_based/sparse_experiments.csv.gz"
 DENSE_CACHE = DERIVED_ROOT / "grad_based/dense_masks.csv.gz"
 ACT_CACHE = DERIVED_ROOT / "act_based/exp_03_breaking_models.csv.gz"
 SCORES = {
+    "abs_w": "absw",
     "abs_grad_x_w": "abs",
     "neg_grad_x_w": "neg",
 }
@@ -64,8 +65,19 @@ def run_plot_command(
     subprocess.run(command, check=True)
 
 
+def unique_result_files(paths: list[Path]) -> list[Path]:
+    """Prefer .json.zst when both compressed and plain copies exist."""
+    selected: dict[Path, Path] = {}
+    for path in sorted(paths):
+        key = path.with_suffix("") if path.name.endswith(".json.zst") else path
+        previous = selected.get(key)
+        if previous is None or path.name.endswith(".json.zst"):
+            selected[key] = path
+    return sorted(selected.values())
+
+
 def grad_files() -> list[Path]:
-    paths = sorted(GRAD_ROOT.glob("*.json*"))
+    paths = unique_result_files(list(GRAD_ROOT.glob("*.json*")))
     if paths:
         return paths
     return [
@@ -75,7 +87,7 @@ def grad_files() -> list[Path]:
 
 def random_files(factor: int) -> list[Path]:
     root = GRAD_ROOT / "random"
-    paths = sorted(root.glob(f"*random_x{factor}*"))
+    paths = unique_result_files(list(root.glob(f"*random_x{factor}*")))
     if paths:
         return paths
     return [
@@ -87,7 +99,7 @@ def random_files(factor: int) -> list[Path]:
 
 def image_files() -> list[Path]:
     """Return only top-level ResNet and DeiT launch files."""
-    paths = sorted(
+    paths = unique_result_files(
         [
             *GRAD_ROOT.glob("resnet-*.json*"),
             *GRAD_ROOT.glob("deit-*.json*"),
@@ -106,7 +118,7 @@ def image_files() -> list[Path]:
 def random_image_files(factor: int) -> list[Path]:
     """Return only random-replay ResNet and DeiT launch files."""
     root = GRAD_ROOT / "random"
-    paths = sorted(
+    paths = unique_result_files(
         [
             *root.glob(f"resnet-*random_x{factor}*"),
             *root.glob(f"deit-*random_x{factor}*"),
@@ -128,22 +140,16 @@ def output(name: str) -> list[str]:
 
 
 def all_grad_files() -> list[Path]:
-    return sorted(
-        {
-            *GRAD_ROOT.rglob("*.json"),
-            *GRAD_ROOT.rglob("*.json.zst"),
-        }
+    return unique_result_files(
+        [*GRAD_ROOT.rglob("*.json"), *GRAD_ROOT.rglob("*.json.zst")]
     )
 
 
 def all_dense_files() -> list[Path]:
     if not DENSE_ROOT.is_dir():
         return []
-    return sorted(
-        {
-            *DENSE_ROOT.rglob("*.json"),
-            *DENSE_ROOT.rglob("*.json.zst"),
-        }
+    return unique_result_files(
+        [*DENSE_ROOT.rglob("*.json"), *DENSE_ROOT.rglob("*.json.zst")]
     )
 
 
@@ -178,7 +184,9 @@ def build_result_caches(*, rebuild: bool) -> None:
         print(f"activation result cache: {ACT_CACHE}", flush=True)
 
 
-def generate_plots(*, pgf: bool, rebuild_cache: bool, use_cache: bool) -> None:
+def generate_plots(
+    *, pgf: bool, rebuild_cache: bool, use_cache: bool
+) -> None:
     if use_cache:
         build_result_caches(rebuild=rebuild_cache)
 

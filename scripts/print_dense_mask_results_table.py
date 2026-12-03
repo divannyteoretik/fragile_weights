@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Print maximum-activation tables from dense-mask experiment results.
+"""Print aggregate maximum-activation results from dense-mask experiments.
 
-Tables are printed as Markdown by default; pass ``--print-latex-tables`` for
-LaTeX. MNIST results are read from the ``mnist`` subdirectory of
-``--results-dir`` and training seeds are grouped by default. ``--relative``
-divides activations by each launch's iteration-zero value.
+The aggregate summaries are printed first, followed by the full per-model
+tables. Output is Markdown by default; pass ``--print-latex-tables`` for LaTeX.
+MNIST results are read from the ``mnist`` subdirectory of ``--results-dir`` and
+training seeds are grouped by default. ``--relative`` divides activations by
+each launch's iteration-zero value.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ def load_results(
     *,
     cache: Path | None = DEFAULT_CACHE,
     rebuild_cache: bool = False,
+    workers: int | None = None,
 ) -> pd.DataFrame:
     """Load root and ``mnist/`` launches and select activation observations."""
     mnist_results_dir = results_dir / "mnist"
@@ -54,10 +56,10 @@ def load_results(
         raise FileNotFoundError("--rebuild-cache requires raw dense-mask results")
 
     iterations = (
-        build_gradient_result_table(paths)
+        build_gradient_result_table(paths, workers=workers)
         if cache is None
         else load_or_build_gradient_result_table(
-            paths, cache, rebuild=rebuild_cache
+            paths, cache, rebuild=rebuild_cache, workers=workers
         )
     )
     iterations = iterations.assign(
@@ -194,8 +196,12 @@ def summarize_variant(values: pd.Series, *, include_range: bool) -> str:
     median = format_activation(float(np.median(numeric)))
     if not include_range:
         return median
-    minimum = format_activation(float(numeric.min()))
-    maximum = format_activation(float(numeric.max()))
+    minimum_value = float(numeric.min())
+    maximum_value = float(numeric.max())
+    if minimum_value == maximum_value:
+        return median
+    minimum = format_activation(minimum_value)
+    maximum = format_activation(maximum_value)
     return f"{median} [{minimum}--{maximum}]"
 
 
@@ -280,6 +286,72 @@ def table_rows(
                 rf"\textbf{{{row[index]}}}" if latex else f"**{row[index]}**"
             )
         rows.append(row)
+    return rows
+
+
+def aggregate_rows(
+    results: pd.DataFrame,
+    *,
+    is_mnist: bool,
+    ratio_statistic: str,
+) -> list[list[str]]:
+    """Summarize target--random comparisons over model-level medians."""
+    if ratio_statistic not in {"mean", "median"}:
+        raise ValueError(f"unknown ratio statistic: {ratio_statistic!r}")
+    population_mask = results["model_type"].eq("mnistmlp")
+    subset = results.loc[population_mask == is_mnist]
+    rows: list[list[str]] = []
+    for score in COMPARISON_SCORES:
+        score_results = subset.loc[subset["score"].eq(score)]
+        for fraction in sorted(score_results["fraction"].unique()):
+            fraction_results = score_results.loc[
+                score_results["fraction"].eq(fraction)
+            ]
+            model_variant_medians = fraction_results.groupby(
+                ["model", "variant"], sort=False
+            )["activation"].median().unstack()
+
+            def comparison(
+                target: str, random: str, *, target_is_lower: bool
+            ) -> tuple[str, str]:
+                if (
+                    target not in model_variant_medians
+                    or random not in model_variant_medians
+                ):
+                    return "0/0", "--"
+                paired = model_variant_medians[[target, random]].dropna()
+                paired = paired.loc[paired[random].ne(0)]
+                ratios = paired[target] / paired[random]
+                successes = ratios.lt(1) if target_is_lower else ratios.gt(1)
+                count = f"{int(successes.sum())}/{len(ratios)}"
+                aggregate = (
+                    ratios.mean()
+                    if ratio_statistic == "mean"
+                    else ratios.median()
+                )
+                ratio = (
+                    "--"
+                    if ratios.empty
+                    else format_activation(float(aggregate))
+                )
+                return count, ratio
+
+            removal_count, removal_ratio = comparison(
+                "usual", "random", target_is_lower=True
+            )
+            retention_count, retention_ratio = comparison(
+                "inverse", "random_inverse", target_is_lower=False
+            )
+            rows.append(
+                [
+                    score_label(score),
+                    f"{100 * float(fraction):g}%",
+                    removal_count,
+                    removal_ratio,
+                    retention_count,
+                    retention_ratio,
+                ]
+            )
     return rows
 
 
@@ -408,7 +480,8 @@ def print_latex_table(
         f"{100 * fraction:g}\\% top-score mask{population_suffix}. "
         "Random controls are matched per parameter tensor; for each seed, "
         "Random retained is the complement of Random removed. Repeated "
-        "observations are reported as median [minimum--maximum]. Bold marks a "
+        "observations are reported as median [minimum--maximum]; when all "
+        "observations are equal, only the single value is shown. Bold marks a "
         "target removal that is not below the random median or a target "
         "retention that is not above the random median."
     )
@@ -482,7 +555,8 @@ def print_score_comparison_table(
         f"{metric} after removing or retaining the target parameters selected "
         f"by each score with a {100 * fraction:g}\\% top-score mask"
         f"{population_suffix}. Repeated observations are reported as median "
-        "[minimum--maximum]."
+        "[minimum--maximum]; when all observations are equal, only the single "
+        "value is shown."
     )
     print(
         dataframe_to_latex(
@@ -500,8 +574,74 @@ def print_score_comparison_table(
     print()
 
 
+def summary_headers(ratio_statistic: str) -> tuple[str, ...]:
+    statistic = ratio_statistic.capitalize()
+    return (
+        "Score",
+        "Mask",
+        "Removal: target $<$ random",
+        f"{statistic} removal target / random",
+        "Retention: target $>$ random",
+        f"{statistic} retention target / random",
+    )
+
+
+def print_aggregate_table(
+    rows: list[list[str]],
+    *,
+    is_mnist: bool,
+    latex: bool,
+    ratio_statistic: str,
+) -> None:
+    """Print one compact target--random summary for a model population."""
+    population = "MNIST configurations" if is_mnist else "non-MNIST models"
+    headers = summary_headers(ratio_statistic)
+    statistic = "arithmetic mean" if ratio_statistic == "mean" else "median"
+    explanation = (
+        "Each model is represented by the median over repeated observations. "
+        f"Counts and {statistic} ratios include only models with both target "
+        "and random results; denominators therefore show the available coverage."
+    )
+    if not latex:
+        print(f"\n### Dense-mask target--random summary ({population})\n")
+        print(explanation + "\n")
+        print(
+            render_markdown_table(
+                headers,
+                rows,
+                alignments=["left", *("right" for _ in headers[1:])],
+            )
+        )
+        return
+
+    table = pd.DataFrame(rows, columns=headers)
+    table["Mask"] = table["Mask"].str.replace("%", r"\%", regex=False)
+    for column in headers[1:]:
+        table[column] = table[column].str.replace(
+            "\N{NARROW NO-BREAK SPACE}", r"\,", regex=False
+        )
+    print(
+        dataframe_to_latex(
+            table,
+            alignments=["l", *("r" for _ in headers[1:])],
+            raw_columns=headers,
+            escape_headers=False,
+            caption=(
+                f"Aggregate fixed-fraction activation results for {population}. "
+                f"{explanation} Full per-model results are printed below and "
+                "are also available in the accompanying repository."
+            ),
+            label=(
+                "tab:dense-mask-summary-"
+                + ("mnist" if is_mnist else "non-mnist")
+            ),
+        )
+    )
+    print()
+
+
 def print_tables(results: pd.DataFrame, *, latex: bool, relative: bool) -> None:
-    """Print one table per population, score, and removal fraction."""
+    """Print one detailed table per population, score, and removal fraction."""
     for is_mnist in (False, True):
         population_mask = results["model_type"].eq("mnistmlp")
         population = results.loc[population_mask == is_mnist]
@@ -542,8 +682,31 @@ def print_tables(results: pd.DataFrame, *, latex: bool, relative: bool) -> None:
                 )
 
 
+def print_aggregate_tables(
+    results: pd.DataFrame, *, latex: bool, ratio_statistic: str
+) -> None:
+    """Print one summary table for each model population."""
+    for is_mnist in (False, True):
+        rows = aggregate_rows(
+            results,
+            is_mnist=is_mnist,
+            ratio_statistic=ratio_statistic,
+        )
+        if rows:
+            print_aggregate_table(
+                rows,
+                is_mnist=is_mnist,
+                latex=latex,
+                ratio_statistic=ratio_statistic,
+            )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--workers", type=int,
+        help="parallel parsing workers (default: CPU count; use 1 for sequential parsing)",
+    )
     parser.add_argument(
         "--results-dir",
         type=Path,
@@ -596,6 +759,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="print LaTeX tables instead of the default Markdown tables",
     )
+    parser.add_argument(
+        "--ratio-statistic",
+        choices=("mean", "median"),
+        default="mean",
+        help="statistic used to aggregate per-model target/random ratios",
+    )
     return parser.parse_args()
 
 
@@ -607,6 +776,7 @@ def main() -> None:
         args.results_dir,
         cache=args.cache,
         rebuild_cache=args.rebuild_cache,
+        workers=args.workers,
     )
     results = results.loc[results["parameter_filter"].eq(args.filter)].copy()
     if results.empty:
@@ -615,6 +785,11 @@ def main() -> None:
         results = make_relative(results)
     if not args.disable_groupbyseed:
         results = group_mnist_results_by_seed(results)
+    print_aggregate_tables(
+        results,
+        latex=args.print_latex_tables,
+        ratio_statistic=args.ratio_statistic,
+    )
     print_tables(
         results,
         latex=args.print_latex_tables,
