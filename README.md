@@ -23,7 +23,7 @@ Example of weight removal with the `-grad * weight` selection criterion: the num
 <details>
 <summary>Disclaimer</summary>
 
-We select weights from all trainable parameters, including norm layers.
+In this plot, we select weights from all trainable parameters, including norm layers.
 The repository supports a wide range of parameter filters. Check `uv run -m scripts.experiment_plots` for more plots, including MLP_DOWN-only results.
 
 </details>
