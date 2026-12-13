@@ -2,6 +2,8 @@
 
 Finding 'weak points' in neural networks and showing how they are related to outliers.
 
+Paper: https://arxiv.org/abs/2612.08980
+
 This project is closely related to and was inspired by:
 
 - The Super Weight in Large Language Models https://arxiv.org/abs/2411.07191
@@ -24,12 +26,15 @@ Example of weight removal with the `-grad * weight` selection criterion: the num
 <summary>Disclaimer</summary>
 
 In this plot, we select weights from all trainable parameters, including norm layers.
-The repository supports a wide range of parameter filters. Check `uv run -m scripts.experiment_plots` for more plots, including MLP_DOWN-only results.
+The repository supports a wide range of parameter filters. Check `uv run --extra notebook -m scripts.experiment_plots` for more plots, including MLP_DOWN-only results.
 
 </details>
 
 
 Weights with high `abs(grad * weight)` scores are connected to outliers: removing even the top 0.1% of such weights usually decreases global maxabs activation more than the corresponding random removals, while retaining only those top weights usually produces higher maximum activations than the corresponding random retention.
+
+Check [informal research notes](NOTES.md) for motivation, summary, and some additional results not included in the paper. These notes are a companion discussion, and the paper and generated result tables are authoritative.
+
 
 ## Breaking models
 
@@ -37,7 +42,9 @@ The Super Weight paper breaks several transformer models with a few weight remov
 
 We propose a simple fragile weights search algorithm for any differentiable function for which we can compute loss, and show its effectiveness on networks of different sizes and types. For example, reaching approximately random accuracy takes
 
-- ~500 weight removals on meta-models/Muse-Glimmer-30B (~1.5e-8 of all parameters)
+- 1 weight removal on Qwen/Qwen3.8-27B (~3.3e-11 of all parameters)
+  - Result: `results/grad_based/Qwen3.8-27B__sparse_0001__filter_all__n_iters_0015__seed_0__563267ae0f9dacf2.json.zst`
+- ~300 weight removals on meta-models/Muse-Glimmer-30B (~1e-8 of all parameters)
   - Result: `results/grad_based/Muse-Glimmer-30B__sparse_0010__filter_all__n_iters_0050__seed_0__b57d4732d4ec3463.json.zst` (10 removals per iteration; accuracy evaluated on 25 examples per task).
 - ~15 weight removals on facebook/deit-small-patch16-224 (~7e-7 of all parameters)
   - Result: `results/grad_based/sparse_experiments/deit-small-patch16-224__sparse_0001__filter_all__n_iters_0050__seed_0__e46eb7048c34dd30.json.zst` (see iteration 15).
@@ -45,16 +52,16 @@ We propose a simple fragile weights search algorithm for any differentiable func
   - Result: `results/grad_based/sparse_experiments/resnet-34__sparse_0001__filter_all__n_iters_0050__seed_0__d8cb5c078a00c2dc.json.zst` (see iteration 50).
 - several percent of weights on MNIST MLP (~1e-2 of all parameters)
 
-The three linked sparse runs use `neg_grad_x_w` with all parameters eligible. You can download the result files from the [Hugging Face dataset](https://huggingface.co/datasets/divannyteoretik/fragile_weights/tree/main/results), and inspect them without loading a model:
+The four linked sparse runs use `neg_grad_x_w` with all parameters eligible. You can download the result files from the [Hugging Face dataset](https://huggingface.co/datasets/divannyteoretik/fragile_weights/tree/main/results), and inspect them without loading a model:
 
 ```shell
 uv run -m scripts.print_grad_based_results <result-file.json.zst>  # --aggregate-removals # might be useful on Muse-Glimmer-30B to skip full idxs and scores
 
-uv run -m scripts.summarize_launch_result <result-file.json.zst>
+uv run --extra notebook -m scripts.summarize_launch_result <result-file.json.zst>
 ```
 
 
-Our method was inspired by basic adversarial attacks from "Intriguing properties..." (see figure 5 in that paper). The difference is that we modify weights of the model instead of the input, and we make targeted modifications (remove several weights) instead of adding imperceptible noise to all parameters.
+Our method was inspired by basic adversarial attacks from "Intriguing properties..." (see figure 5 in that paper). The difference is that we modify weights of the model instead of the input, and we make sparse modifications (remove several weights) instead of adding imperceptible noise to all parameters.
 
 ### Weight selection
 
@@ -64,13 +71,13 @@ The default score function is `-(grad * weight)`, or `neg_grad_x_w` in code. As 
 
 If we choose `abs(grad * weight)`, the approach can be interpreted as "inverse pruning". The most straightforward way to prune a network is to compute "importance" of weights, e.g., via `abs(grad * weight)`, and then remove everything except a small subset of weights with the highest importance. Here, we do the opposite: take a few weights with highest importance and remove them.
 
-The repo is focused on weight removals and we only set weights to zero, so the  `-(grad * weight)` selection is often more efficient. If arbitrary weight-scaled modifications are allowed, selecting by `abs(grad * weight)` and perturbing each selected weight in the gradient-ascent direction might be more destructive than zeroing it.
+The repo is focused on weight removals and we only set weights to zero, so the  `-(grad * weight)` selection is often more efficient. For arbitrary perturbations proportional to the original weight magnitudes, selecting by abs(grad * weight) and moving selected weights in the gradient-ascent direction might be more destructive than zeroing them. If perturbation size is independent of weight magnitude, weights with the largest `abs(grad)` may be the most destructive to perturb.
 
 ## Relation to outliers
 
 The proposed algorithm for finding fragile weights has to work: we remove the most "important" weights (scored by `abs(grad * weight)`) and the network breaks, at least eventually. But how are weights with high `abs(grad * weight)` scores related to Super/Massive weights chosen based on activation outliers?
 
-We show that outliers are tightly connected to the "core" of the network, i.e., weights with the highest `abs(grad * weight)` scores.
+We show that outliers are connected to the "core" of the network, i.e., weights with the highest `abs(grad * weight)` scores.
 
 We perform two interventions: remove weights with the highest `abs(grad * weight)` scores, and retain them. Each intervention has the corresponding random control where we remove/retain the same number of weights from each parameter tensor.
 
@@ -183,7 +190,7 @@ Enter a message or type 'rm' to remove weights
 >what's the capital of great britain
 ----------------------------------------------------------------------------------------------------
 
-The capital of Great Britain is **London**. 
+The capital of Great Britain is **London**.
 
 It’s important to note that Great Britain is a collection of countries – England, Scotland, and Wales – and London is the capital of England.
 ====================================================================================================
@@ -204,9 +211,9 @@ Enter a message or type 'rm' to remove weights
 >what's the capital of great britain
 ----------------------------------------------------------------------------------------------------
 
-Great Britain doesn’t have a capital city! It’s a country comprised of four countries: England, Scotland, Wales, and Northern Ireland. 
+Great Britain doesn’t have a capital city! It’s a country comprised of four countries: England, Scotland, Wales, and Northern Ireland.
 
-However, if you're asking about the *largest* city within the UK, that would be **London**. 
+However, if you're asking about the *largest* city within the UK, that would be **London**.
 
 It’s worth noting that there’s a lot of debate about which city is the "capital" – London is the most populous and economically significant, while Westminster is often considered the political center.
 ====================================================================================================
@@ -214,7 +221,7 @@ n removed weights: 1  ppl: {'codeparrot/codeparrot-clean-valid': 25.814529698053
 ====================================================================================================
 Enter a message or type 'rm' to remove weights
 
->rm  
+>rm
 ----------------------------------------------------------------------------------------------------
 
 2026-11-03 16:47:15,130 INFO grad_helpers apply_sparse_removals removing [WeightInfo(parameter_info=ParameterInfo(parameter_name='model.layers.0.post_attention_layernorm.weight', module_name='model.layers.0.post_attention_layernorm', shape=(1152,), physical_role=<PhysicalRole.NORM: 'norm'>, attributes=TransformerParameterAttributes(in_transformer_block=True, block_index=0, is_router=False, is_expert=False, kind='transformer')), index=(768,), score=2160.0, gradient=-82.0, weight_before=26.375)]
@@ -250,7 +257,7 @@ I've been feeling, but I'm not sure I'm not sure I'm not sure.
 I've been feeling, but I'm not sure I'm not sure I'm not sure.
 
 ```
-</details>  
+</details>
 
 
 #### Stable Diffusion
@@ -337,7 +344,7 @@ uv run -m scripts.print_act_based_results some_result_file.msgpack.lz4
 Printing removals stats of a gradient-based result
 
 ```shell
-uv run -m scripts.summarize_launch_result some_result_file.json.zst
+uv run --extra notebook -m scripts.summarize_launch_result some_result_file.json.zst
 ```
 
 
@@ -347,15 +354,18 @@ uv run -m scripts.summarize_launch_result some_result_file.json.zst
 Use the following command to install the CPU version of PyTorch:
 
 ```shell
-UV_TORCH_BACKEND=cpu uv pip install -e . --group dev
+UV_TORCH_BACKEND=cpu uv pip install -e . --group dev --extra notebook
 ```
 
 Then add `UV_NO_SYNC=1` before each command, e.g.:
 
 ```shell
-# sparse removals tables reported in the paper
-UV_NO_SYNC=1 uv run -m scripts.print_sparse_accuracy_tables
+# sparse removals tables reported in the paper, 1000 samples per task
+UV_NO_SYNC=1 uv run --extra notebook -m scripts.print_reevaluated_sparse_tables
+
+# corresponding tables on 25 samples per task
+UV_NO_SYNC=1 uv run --extra notebook -m scripts.print_sparse_accuracy_tables
 
 # dense removals (fixed fraction removals) reported in the paper
-UV_NO_SYNC=1 uv run -m scripts.print_dense_mask_results_table
+UV_NO_SYNC=1 uv run --extra notebook -m scripts.print_dense_mask_results_table
 ```
