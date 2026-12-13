@@ -105,6 +105,35 @@ def _numeric_mean(values: Sequence[Any]) -> float | None:
     return sum(numbers) / len(numbers) if numbers else None
 
 
+def _grad_n_params(history: Any) -> int | None:
+    """Read the model parameter count from iteration-zero metadata."""
+    if not isinstance(history, list):
+        return None
+    baselines = [step for step in history if step.get("iteration", 0) == 0]
+    if len(baselines) != 1:
+        return None
+    rm_stats = baselines[0].get("rm_param_stats")
+    rm_info = rm_stats.get("rm_info") if isinstance(rm_stats, Mapping) else None
+    if not isinstance(rm_info, Mapping) or not rm_info:
+        return None
+    total = 0
+    for removal in rm_info.values():
+        parameter_info = (
+            removal.get("parameter_info") if isinstance(removal, Mapping) else None
+        )
+        shape = (
+            parameter_info.get("shape")
+            if isinstance(parameter_info, Mapping)
+            else None
+        )
+        if not isinstance(shape, list) or not all(
+            isinstance(dimension, int) and dimension >= 0 for dimension in shape
+        ):
+            return None
+        total += math.prod(shape)
+    return total
+
+
 def _grad_metrics(eval_result: Any) -> dict[str, float]:
     if not isinstance(eval_result, Mapping):
         return {}
@@ -213,6 +242,9 @@ def _build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
             if isinstance(replay, Mapping)
             else config.get("seed")
         )
+        history = result.get("history")
+        if not isinstance(history, list):
+            raise ValueError(f"launch result has no history list: {path}")
         common: dict[str, Any] = {
             **_source_metadata(path),
             "launch": path.stem,
@@ -227,11 +259,9 @@ def _build_gradient_result_table(paths: Sequence[Path]) -> pd.DataFrame:
             "replay_x_factor": (
                 replay.get("x_factor") if isinstance(replay, Mapping) else None
             ),
+            "n_params": _grad_n_params(history),
         }
         _flatten_mapping(config, "config", common)
-        history = result.get("history")
-        if not isinstance(history, list):
-            raise ValueError(f"launch result has no history list: {path}")
         cumulative_removed = 0
         for step in sorted(history, key=lambda item: item.get("iteration", 0)):
             rm_stats = step.get("rm_param_stats")
@@ -402,6 +432,7 @@ def _load_or_build_table(
     builder: Any,
     rebuild: bool,
     workers: int | None = None,
+    required_columns: Sequence[str] = (),
 ) -> pd.DataFrame:
     if workers is not None and workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -436,8 +467,21 @@ def _load_or_build_table(
         .set_index("source_path")
     )
     changed_paths = []
+    missing_required_columns = set(required_columns) - set(frame.columns)
+    force_rebuild_sources = set(existing_paths) if missing_required_columns else {
+        source
+        for source in existing_paths
+        if source in cached_metadata.index
+        and any(
+            frame.loc[frame["source_path"].eq(source), column].isna().all()
+            for column in required_columns
+        )
+    }
     metadata_updates: dict[str, dict[str, Any]] = {}
     for source, path in existing_paths.items():
+        if source in force_rebuild_sources:
+            changed_paths.append(path)
+            continue
         stat = path.stat()
         if source not in cached_metadata.index:
             changed_paths.append(path)
@@ -503,6 +547,7 @@ def load_or_build_gradient_result_table(
         builder=build_gradient_result_table,
         rebuild=rebuild,
         workers=workers,
+        required_columns=("n_params",),
     )
 
 
