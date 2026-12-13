@@ -232,6 +232,7 @@ def main() -> None:
         ),
         ylimit=(args.ylimit[0], args.ylimit[1]) if args.ylimit is not None else None,
         add_pgf=args.add_pgf,
+        add_pdf=args.add_pdf,
     )
 
 

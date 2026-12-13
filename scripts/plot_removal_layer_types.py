@@ -52,6 +52,7 @@ def plot_distribution(
     title: str,
     xlabel: str,
     add_pgf: bool = False,
+    add_pdf: bool = False,
 ) -> None:
     """Write a horizontal percentage-bar plot."""
     distribution = distribution.sort_values()
@@ -78,7 +79,7 @@ def plot_distribution(
     axis.set_xlim(0, max(float(distribution.max()) + 4 * label_offset, 0.01))
     axis.set_title(title)
     figure.tight_layout()
-    save_figure(figure, output, add_pgf=add_pgf)
+    save_figure(figure, output, add_pgf=add_pgf, add_pdf=add_pdf)
 
 
 def parse_args() -> argparse.Namespace:
@@ -114,6 +115,7 @@ def main() -> None:
         title=f"Layer-type removals relative to model size ({scope})",
         xlabel="Fraction of all model weights",
         add_pgf=args.add_pgf,
+        add_pdf=args.add_pdf,
     )
     plot_distribution(
         removed_by_type / removed_by_type.sum(),
@@ -121,6 +123,7 @@ def main() -> None:
         title=f"Layer-type share of removed weights ({scope})",
         xlabel="Fraction of all removed weights",
         add_pgf=args.add_pgf,
+        add_pdf=args.add_pdf,
     )
 
 

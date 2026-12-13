@@ -28,6 +28,9 @@ SCORES = {
     "abs_grad_x_w": "abs",
     "neg_grad_x_w": "neg",
 }
+RANDOMIZED_SCORES = {
+    score: SCORES[score] for score in ("abs_grad_x_w", "neg_grad_x_w")
+}
 # Endpoint scopes shown as full curves in the main paper. Intermediate block
 # scopes remain summarized in tables rather than generated here.
 LLM_CURVE_SCOPES = (
@@ -42,6 +45,7 @@ def run_plot_command(
     args: list[str],
     *,
     pgf: bool,
+    pdf: bool,
     use_cache: bool,
 ) -> None:
     cache_args = (
@@ -61,6 +65,8 @@ def run_plot_command(
     ]
     if pgf:
         command.append("--add-pgf")
+    if pdf:
+        command.append("--add-pdf")
     print("+", " ".join(command), flush=True)
     subprocess.run(command, check=True)
 
@@ -185,7 +191,7 @@ def build_result_caches(*, rebuild: bool) -> None:
 
 
 def generate_plots(
-    *, pgf: bool, rebuild_cache: bool, use_cache: bool
+    *, pgf: bool, pdf: bool, rebuild_cache: bool, use_cache: bool
 ) -> None:
     if use_cache:
         build_result_caches(rebuild=rebuild_cache)
@@ -193,7 +199,14 @@ def generate_plots(
     def run_plot(
         script: str, files: list[Path], args: list[str], *, pgf: bool
     ) -> None:
-        run_plot_command(script, files, args, pgf=pgf, use_cache=use_cache)
+        run_plot_command(
+            script,
+            files,
+            args,
+            pgf=pgf,
+            pdf=pdf,
+            use_cache=use_cache,
+        )
 
     launches = grad_files()
 
@@ -231,7 +244,7 @@ def generate_plots(
 
     # Random-replay LLM plots.
     for factor in (1, 2):
-        for score, score_name in SCORES.items():
+        for score, score_name in RANDOMIZED_SCORES.items():
             run_plot(
                 "plot_removed_vs_eval.py",
                 random_files(factor),
@@ -277,7 +290,7 @@ def generate_plots(
 
     # Random-replay LLM perplexity plots.
     for factor in (1, 2):
-        for score, score_name in SCORES.items():
+        for score, score_name in RANDOMIZED_SCORES.items():
             run_plot(
                 "plot_removed_vs_eval.py",
                 random_files(factor),
@@ -336,19 +349,21 @@ def generate_plots(
         image_filter = [
             f"score={score}",
             "filter=all",
-            "calib_samples=8",
+            "datasets.calibration.n_samples=8",
         ]
         image_scale = ["--y-log-scale", "--ylimit", "0.0005", "1"]
-        # run_plot(
-        #     "plot_removed_vs_eval.py",
-        #     image_launches,
-        #     ["--filter", *image_filter]
-        #     + image_scale
-        #     + output(
-        #         f"plot_grad_removed_weights_vs_eval__img_all_{score_name}.png"
-        #     ),
-        #     pgf=pgf,
-        # )
+        run_plot(
+            "plot_removed_vs_eval.py",
+            image_launches,
+            ["--filter", *image_filter]
+            + image_scale
+            + output(
+                f"plot_grad_removed_weights_vs_eval__img_all_{score_name}.png"
+            ),
+            pgf=pgf,
+        )
+        if score not in RANDOMIZED_SCORES:
+            continue
         for factor in (1, 2):
             run_plot(
                 "plot_removed_vs_eval.py",
@@ -373,6 +388,12 @@ def parse_args() -> argparse.Namespace:
         help="also generate PGF files (or set PGF=1)",
     )
     parser.add_argument(
+        "--pdf",
+        action="store_true",
+        default=os.environ.get("PDF") == "1",
+        help="also generate PDF files (or set PDF=1)",
+    )
+    parser.add_argument(
         "--rebuild-cache",
         action="store_true",
         help="reparse all source results before generating plots",
@@ -391,6 +412,7 @@ def main() -> None:
         raise ValueError("--rebuild-cache cannot be used with --no-cache")
     generate_plots(
         pgf=args.pgf,
+        pdf=args.pdf,
         rebuild_cache=args.rebuild_cache,
         use_cache=not args.no_cache,
     )

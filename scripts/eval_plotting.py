@@ -100,18 +100,34 @@ def add_plot_output_args(
         action="store_true",
         help="also write the plot as a PGF file",
     )
+    parser.add_argument(
+        "--add-pdf",
+        action="store_true",
+        help="also write the plot as a PDF file",
+    )
 
 
-def save_figure(figure: Any, output: Path, *, add_pgf: bool) -> None:
-    """Save, close, and report a PNG and optional PGF figure."""
+def save_figure(
+    figure: Any,
+    output: Path,
+    *,
+    add_pgf: bool,
+    add_pdf: bool,
+) -> None:
+    """Save, close, and report the primary plot and optional PGF/PDF copies."""
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=200, bbox_inches="tight")
-    if add_pgf:
-        figure.savefig(output.with_suffix(".pgf"), bbox_inches="tight")
+    additional_outputs = []
+    if add_pgf and output.suffix.lower() != ".pgf":
+        additional_outputs.append(output.with_suffix(".pgf"))
+    if add_pdf and output.suffix.lower() != ".pdf":
+        additional_outputs.append(output.with_suffix(".pdf"))
+    for additional_output in additional_outputs:
+        figure.savefig(additional_output, bbox_inches="tight")
     plt.close(figure)
     print(output)
-    if add_pgf:
-        print(output.with_suffix(".pgf"))
+    for additional_output in additional_outputs:
+        print(additional_output)
 
 
 def model_family(model: str) -> str:
@@ -153,6 +169,7 @@ def plot_removed_vs_eval(
     llm_accuracy: bool = False,
     ylimit: tuple[float, float] | None = None,
     add_pgf: bool = False,
+    add_pdf: bool = False,
 ) -> None:
     """Plot cumulative removals against a metric.
 
@@ -253,4 +270,4 @@ def plot_removed_vs_eval(
     axis.legend(title="Launch", bbox_to_anchor=(1.02, 1), loc="upper left")
     figure.tight_layout()
 
-    save_figure(figure, output, add_pgf=add_pgf)
+    save_figure(figure, output, add_pgf=add_pgf, add_pdf=add_pdf)

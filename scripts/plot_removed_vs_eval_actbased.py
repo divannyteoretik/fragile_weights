@@ -142,6 +142,7 @@ def main() -> None:
         llm_accuracy=args.metric == "accuracy" and not args.relative,
         ylimit=(args.ylimit[0], args.ylimit[1]) if args.ylimit else None,
         add_pgf=args.add_pgf,
+        add_pdf=args.add_pdf,
     )
 
 
