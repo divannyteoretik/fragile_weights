@@ -19,6 +19,7 @@ from fragile_weights.common.llm_util import (
     eval_tasks_cached,
     get_llm_input_device,
     llm_loss,
+    make_llama_perplexity_batches,
     make_llm_padded_dataloader,
     perplexity,
     transformer_dim_reduction,
@@ -40,6 +41,7 @@ class LLMModelAdapterConfig:
     eval_ppl_dataloader_params: tuple[LLMDataloaderParams, ...]
     accuracy_tasks: tuple[str, ...]
     accuracy_samples: int | None
+    ppl_metrics: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if self.act_topk_k is None and self.act_dataloader_params is not None:
@@ -78,6 +80,12 @@ class LLMModelAdapterConfig:
             raise ValueError("accuracy_samples must be positive")
         if not eval_params:
             accuracy_tasks = ()
+        ppl_metrics = tuple(values.get("ppl_metrics", ("ppl", "ppl_llama")))
+        unsupported_metrics = set(ppl_metrics) - {"ppl", "ppl_llama"}
+        if unsupported_metrics:
+            raise ValueError(
+                f"unsupported perplexity metrics: {sorted(unsupported_metrics)}"
+            )
 
         res = cls(
             act_dataloader_params=act_params,
@@ -85,6 +93,7 @@ class LLMModelAdapterConfig:
             eval_ppl_dataloader_params=eval_params,
             accuracy_tasks=accuracy_tasks,
             accuracy_samples=accuracy_samples,
+            ppl_metrics=ppl_metrics,
             act_topk_k=values["act_topk_k"],
             all_grads_on_collection=values["all_grads_on_collection"],
         )
@@ -153,6 +162,7 @@ class LLMModelAdapter(BaseModelAdapter):
             )
 
         self.eval_ppl_dataloader_arr = []
+        self.eval_ppl_llama_batches_arr = []
         if self.config.eval_ppl_dataloader_params is not None:
             self.eval_ppl_dataloader_arr = [
                 make_llm_padded_dataloader(
@@ -161,6 +171,18 @@ class LLMModelAdapter(BaseModelAdapter):
                     device=input_device,
                 )
                 for task in self.config.eval_ppl_dataloader_params
+            ]
+            self.eval_ppl_llama_batches_arr = [
+                make_llama_perplexity_batches(
+                    dataloader,
+                    self.tokenizer,
+                    scored_length=task.max_length,
+                )
+                for task, dataloader in zip(
+                    self.config.eval_ppl_dataloader_params,
+                    self.eval_ppl_dataloader_arr,
+                    strict=True,
+                )
             ]
 
         super().__init__(
@@ -182,13 +204,30 @@ class LLMModelAdapter(BaseModelAdapter):
         ):
             return None
         ppl_results = {}
-        for task, dataloader in zip(
-            self.config.eval_ppl_dataloader_params, self.eval_ppl_dataloader_arr
+        ppl_llama_results = {}
+        for task, dataloader, llama_batches in zip(
+            self.config.eval_ppl_dataloader_params,
+            self.eval_ppl_dataloader_arr,
+            self.eval_ppl_llama_batches_arr,
+            strict=True,
         ):
             task_name = task.path
-            ppl_results[task_name] = perplexity(self.full_model, dataloader)
+            if "ppl" in self.config.ppl_metrics:
+                ppl_results[task_name] = perplexity(self.full_model, dataloader)
+            if "ppl_llama" in self.config.ppl_metrics:
+                ppl_llama_results[task_name] = perplexity(
+                    self.full_model,
+                    llama_batches,
+                    protocol="ppl_llama",
+                )
         mean_ppl = sum(ppl_results.values()) / len(ppl_results) if ppl_results else None
+        mean_ppl_llama = (
+            sum(ppl_llama_results.values()) / len(ppl_llama_results)
+            if ppl_llama_results
+            else None
+        )
         log.info(f"============= mean_ppl: {mean_ppl}")
+        log.info(f"============= mean_ppl_llama: {mean_ppl_llama}")
 
         acc_results_short: dict[str, dict[str, Any]] = {}
         if self.config.accuracy_tasks:
@@ -211,10 +250,12 @@ class LLMModelAdapter(BaseModelAdapter):
                 task_result["value"] for task_result in acc_results_short.values()
             ) / len(acc_results_short)
             log.info(f"============= mean_acc: {mean_acc}")
-        return {
-            "ppl": ppl_results,
-            "acc": acc_results_short,
-        }
+        result: dict[str, Any] = {"acc": acc_results_short}
+        if "ppl" in self.config.ppl_metrics:
+            result["ppl"] = ppl_results
+        if "ppl_llama" in self.config.ppl_metrics:
+            result["ppl_llama"] = ppl_llama_results
+        return result
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any] | object) -> "LLMModelAdapter":

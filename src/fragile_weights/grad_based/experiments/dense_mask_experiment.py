@@ -54,10 +54,10 @@ LLM_MODELS = [
     "google/gemma-2-2b",
     "google/gemma-2-9b",
     # "google/gemma-2-27b",
-    #    "openai/gpt-oss-20b",
-    #   "meta-models/Muse-Glimmer-30B",
+    "openai/gpt-oss-20b",
+    "meta-models/Muse-Glimmer-30B",
 ]
-LLM_MODELS = []
+# LLM_MODELS = []
 VIT_MODELS = ["facebook/deit-small-patch16-224"]
 RESNET_MODELS = ["microsoft/resnet-34"]
 

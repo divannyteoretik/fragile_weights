@@ -289,6 +289,7 @@ def run_fragile_weight_iterations(
     *,
     launch_config: Mapping[str, Any],
     result_path: Path | None = None,  # None is used only in tests
+    collect_baseline_activations: bool = True,
     **iteration_kwargs: Any,
 ) -> FragileWeightsLaunchResult:
     """Run baseline and per-iteration evaluation around a removal callback."""
@@ -347,7 +348,9 @@ def run_fragile_weight_iterations(
             sparse_removed_params=None,
             dense_removed_params=None,
             rm_param_stats=zeroth_rm_stats,
-            act_collector=adapter.collect_topk_act(),
+            act_collector=(
+                adapter.collect_topk_act() if collect_baseline_activations else None
+            ),
             eval_result=zeroth_eval,
         )
     )

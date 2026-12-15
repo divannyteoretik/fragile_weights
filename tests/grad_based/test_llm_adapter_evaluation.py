@@ -3,14 +3,22 @@ from types import SimpleNamespace
 import fragile_weights.grad_based.llm.llm_adapter as llm_adapter
 
 
-def make_adapter(*, ppl_tasks=(), accuracy_tasks=(), accuracy_samples=None):
+def make_adapter(
+    *,
+    ppl_tasks=(),
+    accuracy_tasks=(),
+    accuracy_samples=None,
+    ppl_metrics=("ppl", "ppl_llama"),
+):
     adapter = object.__new__(llm_adapter.LLMModelAdapter)
     adapter.config = SimpleNamespace(
         eval_ppl_dataloader_params=ppl_tasks,
         accuracy_tasks=accuracy_tasks,
         accuracy_samples=accuracy_samples,
+        ppl_metrics=ppl_metrics,
     )
     adapter.eval_ppl_dataloader_arr = [object() for _ in ppl_tasks]
+    adapter.eval_ppl_llama_batches_arr = [object() for _ in ppl_tasks]
     adapter.full_model = object()
     adapter.tokenizer = object()
     return adapter
@@ -19,9 +27,17 @@ def make_adapter(*, ppl_tasks=(), accuracy_tasks=(), accuracy_samples=None):
 def test_evaluate_supports_perplexity_only(monkeypatch):
     task = SimpleNamespace(path="wikitext")
     adapter = make_adapter(ppl_tasks=(task,))
-    monkeypatch.setattr(llm_adapter, "perplexity", lambda model, data: 12.5)
 
-    assert adapter.evaluate() == {"ppl": {"wikitext": 12.5}, "acc": {}}
+    def fake_perplexity(model, data, *, protocol="ppl"):
+        return 15.0 if protocol == "ppl_llama" else 12.5
+
+    monkeypatch.setattr(llm_adapter, "perplexity", fake_perplexity)
+
+    assert adapter.evaluate() == {
+        "ppl": {"wikitext": 12.5},
+        "ppl_llama": {"wikitext": 15.0},
+        "acc": {},
+    }
 
 
 def test_evaluate_supports_accuracy_only_and_compacts_results(monkeypatch):
@@ -46,6 +62,7 @@ def test_evaluate_supports_accuracy_only_and_compacts_results(monkeypatch):
 
     assert adapter.evaluate() == {
         "ppl": {},
+        "ppl_llama": {},
         "acc": {
             "arc_easy": {
                 "value": 0.6,

@@ -231,16 +231,83 @@ def make_llm_padded_dataloader(
     return DataLoader(ds, batch_size=dlp.batch_size, collate_fn=collate)  # ty: ignore[invalid-argument-type]
 
 
+def make_llama_perplexity_batches(
+    batches: Iterable[LLMBatch],
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    scored_length: int,
+) -> list[LLMBatch]:
+    """Rewindow selected tokens using llama-perplexity's default protocol.
+
+    The existing evaluation samples define the data selection. Their per-sample
+    BOS tokens and padding are removed, the selected tokens are concatenated,
+    one initial BOS is restored, and non-overlapping 2*scored_length windows
+    score only their latter half.
+    """
+    if scored_length < 1:
+        raise ValueError("scored_length must be positive")
+
+    token_ids: list[int] = []
+    device: torch.device | None = None
+    bos_token_id = tokenizer.bos_token_id
+    for batch in batches:
+        input_ids = batch["input_ids"]
+        attention_mask = batch["attention_mask"].bool()
+        device = input_ids.device
+        for row_ids, row_mask in zip(input_ids, attention_mask, strict=True):
+            values = row_ids[row_mask].tolist()
+            if bos_token_id is not None and values and values[0] == bos_token_id:
+                values = values[1:]
+            token_ids.extend(int(value) for value in values)
+
+    if bos_token_id is not None:
+        token_ids.insert(0, bos_token_id)
+    context_length = 2 * scored_length
+    n_windows = len(token_ids) // context_length
+    if n_windows < 1 or device is None:
+        raise ValueError(
+            f"llama-style perplexity requires at least {context_length} selected "
+            f"tokens, found {len(token_ids)}"
+        )
+
+    result: list[LLMBatch] = []
+    for window_number in range(n_windows):
+        start = window_number * context_length
+        window = torch.tensor(
+            token_ids[start : start + context_length],
+            dtype=torch.long,
+            device=device,
+        ).unsqueeze(0)
+        attention_mask = torch.ones_like(window)
+        loss_mask = torch.zeros_like(window, dtype=torch.bool)
+        loss_mask[..., scored_length:] = True
+        result.append(
+            {
+                "input_ids": window,
+                "attention_mask": attention_mask,
+                "loss_mask": loss_mask,
+            }
+        )
+    return result
+
+
 def llm_loss_and_tokens(
     model: nn.Module, input_data: dict[str, torch.Tensor]
 ) -> tuple[torch.Tensor, int]:
-    output = model(**input_data)
+    model_inputs = {
+        name: value for name, value in input_data.items() if name != "loss_mask"
+    }
+    output = model(**model_inputs)
     logits = output.logits[..., :-1, :].contiguous()
     labels = input_data["input_ids"][..., 1:].contiguous()
     valid = input_data["attention_mask"][..., 1:].bool().contiguous()
+    loss_mask = input_data.get("loss_mask")
+    if loss_mask is not None:
+        valid &= loss_mask[..., 1:].bool()
     flat_valid = valid.reshape(-1)
+    valid_logits = logits.reshape(-1, logits.shape[-1])[flat_valid]
     loss = nn.functional.cross_entropy(
-        logits.reshape(-1, logits.shape[-1])[flat_valid],
+        valid_logits,
         labels.reshape(-1)[flat_valid],
         reduction="sum",
     )
@@ -251,17 +318,40 @@ def llm_loss(model: nn.Module, input_data: dict[str, torch.Tensor]) -> torch.Ten
     return llm_loss_and_tokens(model, input_data)[0]
 
 
-def perplexity(model: nn.Module, batches: Iterable[LLMBatch]):
+def perplexity(
+    model: nn.Module,
+    batches: Iterable[LLMBatch],
+    *,
+    protocol: str = "ppl",
+):
     with torch.inference_mode():
         total_loss = np.float64(0.0)
         total_tokens = np.int64(0)
 
-        for batch in batches:
+        for batch_index, batch in enumerate(batches):
             loss, n_tokens = llm_loss_and_tokens(model, batch)
-            total_loss += float(loss)
+            loss_value = float(loss)
+            # batch_nll = loss_value / n_tokens
+            # log.info(
+            #     "PPL_DEBUG protocol=%s batch=%d tokens=%d nll=%.6f ppl=%.6g",
+            #     protocol,
+            #     batch_index,
+            #     n_tokens,
+            #     batch_nll,
+            #     np.exp(batch_nll),
+            # )
+            total_loss += loss_value
             total_tokens += n_tokens
 
-        return np.exp(total_loss / total_tokens)
+        aggregate_nll = total_loss / total_tokens
+        # log.info(
+        #     "PPL_DEBUG protocol=%s aggregate tokens=%d nll=%.6f ppl=%.6g",
+        #     protocol,
+        #     total_tokens,
+        #     aggregate_nll,
+        #     np.exp(aggregate_nll),
+        # )
+        return np.exp(aggregate_nll)
 
 
 def compute_perplexity(
@@ -278,20 +368,51 @@ def compute_perplexity(
     return perplexity(model, batches)
 
 
+def compute_llama_perplexity(
+    model: nn.Module,
+    tokenizer: PreTrainedTokenizerBase,
+    dlp: LLMDataloaderParams,
+):
+    batches = make_llm_padded_dataloader(
+        dlp,
+        tokenizer,
+        device=get_llm_input_device(model),
+    )
+    llama_batches = make_llama_perplexity_batches(
+        batches,
+        tokenizer,
+        scored_length=dlp.max_length,
+    )
+    return perplexity(model, llama_batches, protocol="ppl_llama")
+
+
 def eval_ppl_and_acc(
     model,
     tokenizer,
     n_samples,
-    acc_tasks: list[str],
+    acc_tasks: list[str] | tuple[str, ...] | None,
     ppl_tasks: list[LLMDataloaderParams],
+    ppl_metrics: tuple[str, ...] = ("ppl", "ppl_llama"),
 ):
     log.info("performing evaluation")
     start_time = time.time()
+    unsupported_metrics = set(ppl_metrics) - {"ppl", "ppl_llama"}
+    if unsupported_metrics:
+        raise ValueError(
+            f"unsupported perplexity metrics: {sorted(unsupported_metrics)}"
+        )
     ppl_results = {}
+    ppl_llama_results = {}
     for task in ppl_tasks:
-        ppl_results[task.path] = compute_perplexity(model, tokenizer, dlp=task)
+        if "ppl" in ppl_metrics:
+            ppl_results[task.path] = compute_perplexity(model, tokenizer, dlp=task)
+        if "ppl_llama" in ppl_metrics:
+            ppl_llama_results[task.path] = compute_llama_perplexity(
+                model, tokenizer, dlp=task
+            )
 
     log.info(f"============= ppl_results: {ppl_results}")
+    log.info(f"============= ppl_llama_results: {ppl_llama_results}")
     mean_ppl = sum(ppl_results.values()) / len(ppl_results) if ppl_results else None
     log.info(f"============= mean_ppl: {mean_ppl}")
 
@@ -306,6 +427,11 @@ def eval_ppl_and_acc(
         mean_acc = sum(acc_results_short.values()) / len(acc_results_short)
     res_short = {
         "ppl": mean_ppl,
+        "ppl_llama": (
+            sum(ppl_llama_results.values()) / len(ppl_llama_results)
+            if ppl_llama_results
+            else None
+        ),
         "acc": acc_results_short,
     }
     log.info(f"============= mean_acc: {mean_acc}")
@@ -313,8 +439,9 @@ def eval_ppl_and_acc(
     log.info(f"============= eval time: {end_time - start_time} seconds")
     log.info(f"============= eval results summary: {res_short}")
 
-    res = {
-        "ppl": ppl_results,
-        "acc": acc_results,
-    }
+    res = {"acc": acc_results}
+    if "ppl" in ppl_metrics:
+        res["ppl"] = ppl_results
+    if "ppl_llama" in ppl_metrics:
+        res["ppl_llama"] = ppl_llama_results
     return res

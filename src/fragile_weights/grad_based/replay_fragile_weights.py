@@ -94,13 +94,18 @@ def replay_fragile_weights_iteration(
             )
         removal_stats = get_sparse_param_removal_info(sparse_removals)
 
+    ppl_llama_only = bool(launch_result.config.get("ppl_llama_only", False))
     return FragileWeightsIterationResult(
         iteration=iteration,
         sparse_removed_params=sparse_removals,
         dense_removed_params=dense_removals,
         rm_param_stats=removal_stats,
         eval_result=adapter.evaluate(),
-        act_collector=adapter.collect_topk_act(),
+        act_collector=(
+            source_iteration_result.act_collector
+            if ppl_llama_only
+            else adapter.collect_topk_act()
+        ),
     )
 
 
@@ -158,6 +163,7 @@ def replay_result(
         randomize=randomize,
         x_factor=x_factor,
         seed=seed,
+        collect_baseline_activations=not bool(config.get("ppl_llama_only", False)),
         **iteration_kwargs,
     )
 
@@ -180,6 +186,11 @@ def main() -> None:
     parser.add_argument("--out-file", type=Path)
     parser.add_argument("--device-map", choices=["auto", "cpu", "cuda", "mps"])
     parser.add_argument("--dtype", choices=["float32", "float16", "bfloat16"])
+    parser.add_argument(
+        "--ppl-llama-only",
+        action="store_true",
+        help="compute only ppl_llama; skip legacy PPL and accuracy",
+    )
     args = parser.parse_args()
     if args.randomize_x_factor < 1:
         parser.error("--randomize-x-factor must be at least 1")
@@ -204,6 +215,13 @@ def main() -> None:
         value = getattr(args, key)
         if value is not None:
             load_config[key] = value
+    if args.ppl_llama_only:
+        load_config["ppl_metrics"] = ("ppl_llama",)
+        load_config["accuracy_tasks"] = ()
+        load_config["ppl_llama_only"] = True
+        datasets = dict(load_config.get("datasets", {}))
+        datasets["activations"] = None
+        load_config["datasets"] = datasets
     # CLI runs use 'mode'; grid runs use 'type'; older runs are LLMs.
     adapter_type = load_config.get("mode", load_config.get("type", "llm"))
     if adapter_type not in MODEL_ADAPTER_DICT:
